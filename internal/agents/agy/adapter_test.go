@@ -55,6 +55,7 @@ func neutralizeEnv(t *testing.T) string {
 		"RECARTO_WORKSPACE", "RECARTO_REPOS",
 		"RECARTO_SYNC_URL", "RECARTO_SYNC_KEY", "RECARTO_SYNC_REPO",
 		"RECARTO_SYNC_INTERVAL", "RECARTO_SYNC_TIMEOUT",
+		"RECARTO_LARGE_READ_TOKENS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -200,6 +201,10 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 	}
 	target := filepath.Join(repo, "big.go")
 	initTestRepo(t, repo, map[string]string{"big.go": sbA.String()})
+	infoA, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	a := openRepoApp(t, repo, nil)
 	ctx := context.Background()
@@ -228,12 +233,12 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 
 	ad := &Adapter{}
 	var postReadOut bytes.Buffer
-	err := ad.EnqueueRead(strings.NewReader(fmt.Sprintf(`{
+	err = ad.EnqueueRead(strings.NewReader(fmt.Sprintf(`{
 		"conversationId":"conv-read",
 		"cwd":%q,
 		"transcriptPath":%q,
 		"stepIdx":1,
-		"toolCall":{"id":"t1","name":"read_file","args":{"Path":"big.go"}}
+		"toolCall":{"id":"t1","name":"read_file","args":{"Path":"big.go","StartLine":1,"EndLine":500}}
 	}`, repo, shortTranscript)), &postReadOut)
 	if err != nil {
 		t.Fatal(err)
@@ -242,20 +247,22 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 		t.Fatalf("PostToolUse must emit {}: %q", postReadOut.String())
 	}
 
-	// Modify file on disk to version B (more lines, newer mtime) BEFORE PreInvocation drains.
+	// Modify file on disk to version B (510 lines, larger size, newer mtime) BEFORE PreInvocation drains.
 	var sbB strings.Builder
 	var transcriptB strings.Builder
-	transcriptB.WriteString("Showing lines 1-510 of 510\n")
+	transcriptB.WriteString("Showing lines 1-500 of 510\n")
 	for i := 1; i <= 510; i++ {
 		line := fmt.Sprintf("// line %03d: %s\n", i, strings.Repeat("b", 35))
 		sbB.WriteString(line)
-		fmt.Fprintf(&transcriptB, "%d: %s", i, line)
+		if i <= 500 {
+			fmt.Fprintf(&transcriptB, "%d: %s", i, line)
+		}
 	}
 	if err := os.WriteFile(target, []byte(sbB.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	future := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(target, future, future); err != nil {
+	mtimeB := infoA.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(target, mtimeB, mtimeB); err != nil {
 		t.Fatal(err)
 	}
 
@@ -267,11 +274,11 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 	if !strings.Contains(msg1, "big file bug") {
 		t.Errorf("expected anchored bug in PreInvocation: %s", msg1)
 	}
-	if !strings.Contains(msg1, "big.go is large") {
+	if !strings.Contains(msg1, "big.go is large") || !strings.Contains(msg1, "get_file_outline") {
 		t.Errorf("expected large-read nudge using version A's Showing lines total (500), got: %s", msg1)
 	}
 
-	// First read of version B must NOT be flagged as a repeat read because A was recorded under A's stamp.
+	// First read of version B (lines 1-500) must NOT be flagged as a repeat read because A was recorded under A's stamp.
 	line2, _ := json.Marshal(map[string]any{"step_index": 2, "content": transcriptB.String()})
 	if err := os.WriteFile(fullTranscript, append(line2, '\n'), 0o644); err != nil {
 		t.Fatal(err)
@@ -281,7 +288,7 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 		"cwd":%q,
 		"transcriptPath":%q,
 		"stepIdx":2,
-		"toolCall":{"id":"t2","name":"read_file","args":{"Path":"big.go"}}
+		"toolCall":{"id":"t2","name":"read_file","args":{"Path":"big.go","StartLine":1,"EndLine":500}}
 	}`, repo, shortTranscript)), io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -289,11 +296,14 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 	if err := ad.PreInvocation(ctx, agents.Opened(a), strings.NewReader(`{"conversationId":"conv-read","cwd":"`+repo+`"}`), &preOut2); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(preOut2.String(), "unchanged since") {
+	if strings.Contains(preOut2.String(), "already have") || strings.Contains(preOut2.String(), "not changed") {
 		t.Fatalf("first read of modified version B falsely flagged as repeat read: %s", preOut2.String())
 	}
+	if strings.TrimSpace(preOut2.String()) != "{}" {
+		t.Fatalf("first read of modified version B expected {}, got: %s", preOut2.String())
+	}
 
-	// Second read of version B MUST be flagged as a repeat read.
+	// Second read of version B (same range 1-500) MUST be flagged as a partial repeat read.
 	line3, _ := json.Marshal(map[string]any{"step_index": 3, "content": transcriptB.String()})
 	if err := os.WriteFile(fullTranscript, append(line3, '\n'), 0o644); err != nil {
 		t.Fatal(err)
@@ -303,7 +313,7 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 		"cwd":%q,
 		"transcriptPath":%q,
 		"stepIdx":3,
-		"toolCall":{"id":"t3","name":"read_file","args":{"Path":"big.go"}}
+		"toolCall":{"id":"t3","name":"read_file","args":{"Path":"big.go","StartLine":1,"EndLine":500}}
 	}`, repo, shortTranscript)), io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -311,8 +321,12 @@ func TestReadFileDeferredVersionStampAndTranscript(t *testing.T) {
 	if err := ad.PreInvocation(ctx, agents.Opened(a), strings.NewReader(`{"conversationId":"conv-read","cwd":"`+repo+`"}`), &preOut3); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(decodeInjectedMessage(t, preOut3.String()), "already have") {
-		t.Fatalf("second read of version B should be flagged as repeat read: %s", preOut3.String())
+	msg3 := decodeInjectedMessage(t, preOut3.String())
+	if !strings.Contains(msg3, "already have lines 1-500 of big.go") || !strings.Contains(msg3, "have not changed") {
+		t.Fatalf("second read of version B should be flagged as partial repeat read: %s", msg3)
+	}
+	if strings.Contains(msg3, "already have all of") {
+		t.Fatalf("partial read 1-500 of 510 misclassified as whole-file repeat: %s", msg3)
 	}
 }
 
@@ -320,24 +334,43 @@ func TestReadFilePartialNotMisclassifiedAfterShrinkAndMissingTranscript(t *testi
 	neutralizeEnv(t)
 	repo := t.TempDir()
 
-	// Version A has 100 lines (>16KB) and we read only lines 1-50.
-	var sbA, trA strings.Builder
+	// Version A has 100 lines (>16KB) with indexed symbols and we read only lines 1-50.
+	var sbA, trA, trANoHdr strings.Builder
 	trA.WriteString("Showing lines 1-50 of 100\n")
-	for i := 1; i <= 100; i++ {
+	headerLines := []string{"package main\n", "func Shrink() {}\n"}
+	for i, line := range headerLines {
+		sbA.WriteString(line)
+		fmt.Fprintf(&trA, "%d: %s", i+1, line)
+		fmt.Fprintf(&trANoHdr, "%d: %s", i+1, line)
+	}
+	for i := 3; i <= 100; i++ {
 		line := fmt.Sprintf("// %03d %s\n", i, strings.Repeat("z", 340))
 		sbA.WriteString(line)
 		if i <= 50 {
 			fmt.Fprintf(&trA, "%d: %s", i, line)
+			fmt.Fprintf(&trANoHdr, "%d: %s", i, line)
 		}
 	}
 	target := filepath.Join(repo, "shrink.go")
 	initTestRepo(t, repo, map[string]string{"shrink.go": sbA.String()})
+	infoA, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := openRepoApp(t, repo, nil)
 	ctx := context.Background()
+	if err := a.Graph.Reconcile(ctx, repo, graph.NewSource(repo)); err != nil {
+		t.Fatal(err)
+	}
+	syms, err := a.Graph.Outline(ctx, repo, "shrink.go")
+	if err != nil || len(syms) == 0 {
+		t.Fatalf("expected indexed symbols in shrink.go, got syms=%d err=%v", len(syms), err)
+	}
 
 	trPath := filepath.Join(t.TempDir(), "transcript_full.jsonl")
 	l1, _ := json.Marshal(map[string]any{"step_index": 1, "content": trA.String()})
-	if err := os.WriteFile(trPath, append(l1, '\n'), 0o644); err != nil {
+	l2, _ := json.Marshal(map[string]any{"step_index": 2, "content": trANoHdr.String()})
+	if err := os.WriteFile(trPath, append(append(l1, '\n'), append(l2, '\n')...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -351,6 +384,15 @@ func TestReadFilePartialNotMisclassifiedAfterShrinkAndMissingTranscript(t *testi
 	}`, repo, trPath)), io.Discard); err != nil {
 		t.Fatal(err)
 	}
+	if err := ad.EnqueueRead(strings.NewReader(fmt.Sprintf(`{
+		"conversationId":"conv-shrink-nohdr",
+		"cwd":%q,
+		"transcriptPath":%q,
+		"stepIdx":2,
+		"toolCall":{"id":"t2","name":"read_file","args":{"Path":"shrink.go","StartLine":1,"EndLine":50}}
+	}`, repo, trPath)), io.Discard); err != nil {
+		t.Fatal(err)
+	}
 
 	// Shrink file to 40 lines before PreInvocation.
 	var sbB strings.Builder
@@ -360,15 +402,38 @@ func TestReadFilePartialNotMisclassifiedAfterShrinkAndMissingTranscript(t *testi
 	if err := os.WriteFile(target, []byte(sbB.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	mtimeB := infoA.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(target, mtimeB, mtimeB); err != nil {
+		t.Fatal(err)
+	}
 
 	var out bytes.Buffer
 	if err := ad.PreInvocation(ctx, agents.Opened(a), strings.NewReader(`{"conversationId":"conv-shrink","cwd":"`+repo+`"}`), &out); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out.String(), "read all of") {
+	if strings.Contains(out.String(), "is large") || strings.Contains(out.String(), "get_file_outline") {
 		t.Fatalf("partial read 1-50 of 100 misclassified as whole file after shrink: %s", out.String())
 	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {} for conv-shrink, got: %s", out.String())
+	}
 
+	var outNoHdr bytes.Buffer
+	if err := ad.PreInvocation(ctx, agents.Opened(a), strings.NewReader(`{"conversationId":"conv-shrink-nohdr","cwd":"`+repo+`"}`), &outNoHdr); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(outNoHdr.String(), "is large") || strings.Contains(outNoHdr.String(), "get_file_outline") {
+		t.Fatalf("partial read without Showing lines header misclassified as whole file after shrink: %s", outNoHdr.String())
+	}
+	if strings.TrimSpace(outNoHdr.String()) != "{}" {
+		t.Fatalf("expected {} for conv-shrink-nohdr, got: %s", outNoHdr.String())
+	}
+
+	testMissingTranscriptDegradesCleanly(t, ctx, ad, a, repo)
+}
+
+func testMissingTranscriptDegradesCleanly(t *testing.T, ctx context.Context, ad *Adapter, a *app.App, repo string) {
+	t.Helper()
 	// Missing transcript degrades cleanly: anchored note surfaces, no false repeat-read or large-read nudge.
 	if _, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
 		Kind:  memory.KindDoNotRepeat,
@@ -378,13 +443,14 @@ func TestReadFilePartialNotMisclassifiedAfterShrinkAndMissingTranscript(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
+	missingTr := filepath.Join(t.TempDir(), "missing.jsonl")
 	if err := ad.EnqueueRead(strings.NewReader(fmt.Sprintf(`{
 		"conversationId":"conv-notr",
 		"cwd":%q,
 		"transcriptPath":%q,
-		"stepIdx":2,
-		"toolCall":{"id":"t2","name":"read_file","args":{"Path":"shrink.go"}}
-	}`, repo, filepath.Join(t.TempDir(), "missing.jsonl"))), io.Discard); err != nil {
+		"stepIdx":3,
+		"toolCall":{"id":"t3","name":"read_file","args":{"Path":"shrink.go"}}
+	}`, repo, missingTr)), io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var out2 bytes.Buffer
@@ -395,8 +461,26 @@ func TestReadFilePartialNotMisclassifiedAfterShrinkAndMissingTranscript(t *testi
 	if !strings.Contains(msg2, "anchored note") {
 		t.Fatalf("expected anchored note without transcript: %s", msg2)
 	}
-	if strings.Contains(msg2, "unchanged since") || strings.Contains(msg2, "read all of") {
+	if strings.Contains(msg2, "already have") || strings.Contains(msg2, "not changed") ||
+		strings.Contains(msg2, "is large") || strings.Contains(msg2, "get_file_outline") {
 		t.Fatalf("unexpected repeat/large nudge without transcript: %s", msg2)
+	}
+
+	if err := ad.EnqueueRead(strings.NewReader(fmt.Sprintf(`{
+		"conversationId":"conv-notr",
+		"cwd":%q,
+		"transcriptPath":%q,
+		"stepIdx":4,
+		"toolCall":{"id":"t4","name":"read_file","args":{"Path":"shrink.go"}}
+	}`, repo, missingTr)), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var out3 bytes.Buffer
+	if err := ad.PreInvocation(ctx, agents.Opened(a), strings.NewReader(`{"conversationId":"conv-notr","cwd":"`+repo+`"}`), &out3); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out3.String()) != "{}" {
+		t.Fatalf("second read without transcript expected {}, got: %s", out3.String())
 	}
 }
 
