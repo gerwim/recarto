@@ -28,18 +28,48 @@ func TestInitClaudeRepoScope(t *testing.T) {
 func TestInitAllAgentsRepoScope(t *testing.T) {
 	dir := t.TempDir()
 	var out bytes.Buffer
-	err := Init(&out, dir, "/bin/recarto", []string{"--agent", "claude,opencode,copilot", "--scope", "repo"})
+	err := Init(&out, dir, "/bin/recarto", []string{"--agent", "claude,opencode,copilot,agy", "--scope", "repo"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{".mcp.json", "opencode.json", filepath.Join(".github", "hooks", "recarto.json"), "AGENTS.md", filepath.Join(".opencode", "plugins", "recarto.js")} {
+	for _, f := range []string{
+		".mcp.json", "opencode.json", filepath.Join(".github", "hooks", "recarto.json"),
+		"AGENTS.md", filepath.Join(".opencode", "plugins", "recarto.js"),
+		filepath.Join(".agents", "mcp_config.json"), filepath.Join(".agents", "hooks.json"),
+	} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("missing %s: %v", f, err)
 		}
 	}
-	for _, want := range []string{"claude", "opencode", "copilot"} {
+	for _, want := range []string{"claude", "opencode", "copilot", "agy"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output should summarize %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestInitAgyUserScopeAndAliasNormalization(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := t.TempDir()
+	var out bytes.Buffer
+	err := Init(&out, dir, "/bin/recarto", []string{"--agent", "agy,antigravity", "--scope", "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "agents=agy)") {
+		t.Errorf("expected normalized & deduped agents=agy in header:\n%s", out.String())
+	}
+	if strings.Count(out.String(), "  agy ") != 1 {
+		t.Errorf("expected exactly 1 agy summary line:\n%s", out.String())
+	}
+	for _, rel := range []string{
+		filepath.Join(".gemini", "config", "mcp_config.json"),
+		filepath.Join(".gemini", "config", "hooks.json"),
+		filepath.Join(".gemini", "AGENTS.md"),
+	} {
+		if _, err := os.Stat(filepath.Join(home, rel)); err != nil {
+			t.Errorf("missing user-scope %s: %v", rel, err)
 		}
 	}
 }

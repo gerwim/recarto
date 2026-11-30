@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/gerwim/recarto/internal/agents"
+	"github.com/gerwim/recarto/internal/agents/agy"
 	"github.com/gerwim/recarto/internal/agents/claudecode"
 	"github.com/gerwim/recarto/internal/agents/copilot"
 	"github.com/gerwim/recarto/internal/agents/opencode"
@@ -47,7 +48,7 @@ func runHook(ctx context.Context, in io.Reader, out io.Writer, args []string) {
 	var mu sync.Mutex // the session start's tiers add to the lists side by side
 	var run warmRun
 	open := func(ev agents.Event) (*app.App, error) {
-		cfg := app.Config{Clock: hookClock, SkipWorkspace: ev.Kind != agents.KindSessionStart && ev.Kind != agents.KindStop}
+		cfg := app.Config{CWD: ev.WorkDir, Clock: hookClock, SkipWorkspace: ev.Kind != agents.KindSessionStart && ev.Kind != agents.KindStop}
 		var files, searched []string // the event acts only on these
 		switch {
 		case ev.Kind == agents.KindPostEdit:
@@ -68,15 +69,17 @@ func runHook(ctx context.Context, in io.Reader, out io.Writer, args []string) {
 		a, err = app.Open(cfg)
 		warm = err == nil && ev.Kind == agents.KindSessionStart
 		if err == nil && ev.Kind == agents.KindStop {
+			run.dir = ev.WorkDir
 			a.EndLater = func(id string) { run.end = id }
 		}
 		if warm {
+			run.dir = ev.WorkDir
 			run.session = ev.SessionID
 			a.StartIndex = func(wt string) (<-chan error, error) {
 				mu.Lock()
 				run.skip = append(run.skip, wt)
 				mu.Unlock()
-				return startIndex(wt)
+				return startIndex(ev.WorkDir, wt)
 			}
 			a.IndexIfCode = func(wt string) {
 				mu.Lock()
@@ -110,15 +113,24 @@ func runHook(ctx context.Context, in io.Reader, out io.Writer, args []string) {
 // agents.RunHook, which calls open only when the event can act.
 func hook(ctx context.Context, open func(agents.Event) (*app.App, error), in io.Reader, out io.Writer, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("hook: event required (session-start|post-read|post-edit|augment|stop|shell)")
+		return fmt.Errorf("hook: event required (session-start|post-read|post-edit|augment|stop|shell|pre-invocation)")
 	}
 	event := args[0]
 
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
-	agent := fs.String("agent", "claude", "agent host: claude|opencode|copilot")
+	agent := fs.String("agent", "claude", "agent host: claude|opencode|copilot|agy")
 	cmd := fs.String("cmd", "", "shell: the command this per-command hook was started for (Claude Code's if filter)")
 	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
+	}
+
+	if *agent == "agy" || *agent == "antigravity" {
+		switch event {
+		case "post-read":
+			return (&agy.Adapter{Clock: hookClock}).EnqueueRead(in, out)
+		case "pre-invocation":
+			return (&agy.Adapter{Clock: hookClock}).PreInvocation(ctx, open, in, out)
+		}
 	}
 
 	kind, err := agents.KindFromString(event)
@@ -158,6 +170,8 @@ func adapterFor(agent string) (agents.Adapter, error) {
 		return opencode.Adapter{}, nil
 	case "copilot":
 		return copilot.Adapter{}, nil
+	case "agy", "antigravity":
+		return &agy.Adapter{Clock: hookClock}, nil
 	}
-	return nil, fmt.Errorf("hook: unknown --agent %q (claude|opencode|copilot)", agent)
+	return nil, fmt.Errorf("hook: unknown --agent %q (claude|opencode|copilot|agy)", agent)
 }

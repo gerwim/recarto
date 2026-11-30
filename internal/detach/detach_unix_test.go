@@ -47,6 +47,15 @@ func TestDetachHelper(t *testing.T) {
 		os.Exit(0)
 	case "exit3":
 		os.Exit(3)
+	case "pwd":
+		wd, err := os.Getwd()
+		if err != nil {
+			os.Exit(1)
+		}
+		if err := os.WriteFile(os.Getenv("WD_OUT"), []byte(wd), 0o644); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
 	default:
 		t.Skip("helper process")
 	}
@@ -128,5 +137,33 @@ func TestStartWatchedReportsTheExit(t *testing.T) {
 		}
 	case <-time.After(hang):
 		t.Fatal("the process's exit never arrived")
+	}
+}
+
+func TestStartWatchedInSetsChildDir(t *testing.T) {
+	targetDir := t.TempDir()
+	outFile := filepath.Join(t.TempDir(), "wd.txt")
+	t.Setenv("RECARTO_DETACH_HELPER", "pwd")
+	t.Setenv("WD_OUT", outFile)
+	done, err := StartWatchedIn(targetDir, os.Args[0], "-test.run=^TestDetachHelper$")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("child failed: %v", err)
+		}
+	case <-time.After(hang):
+		t.Fatal("child never exited")
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReal, _ := filepath.EvalSymlinks(targetDir)
+	gotReal, _ := filepath.EvalSymlinks(string(got))
+	if gotReal != wantReal {
+		t.Fatalf("child cwd = %q, want %q", gotReal, wantReal)
 	}
 }

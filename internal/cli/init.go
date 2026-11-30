@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/agents"
+	"github.com/gerwim/recarto/internal/agents/agy"
 	"github.com/gerwim/recarto/internal/agents/claudecode"
 	"github.com/gerwim/recarto/internal/agents/copilot"
 	"github.com/gerwim/recarto/internal/agents/opencode"
@@ -17,13 +18,13 @@ import (
 // (default) or user. It registers the recarto binary as `binary` and is idempotent.
 func Init(out io.Writer, dir, binary string, args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	agentList := fs.String("agent", "", "comma list: claude,opencode,copilot (default: auto-detect)")
+	agentList := fs.String("agent", "", "comma list: claude,opencode,copilot,agy (default: auto-detect)")
 	scopeStr := fs.String("scope", "", "user|repo (default: repo)")
 	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
 	}
 
-	selected := splitCSV(*agentList)
+	selected := normalizeAgents(splitCSV(*agentList))
 	if len(selected) == 0 {
 		selected = agents.Detect()
 		if len(selected) == 0 {
@@ -68,6 +69,27 @@ func Init(out io.Writer, dir, binary string, args []string) error {
 // claudeCodeNote is claudecode.VersionNote. A var so tests can fake the Claude Code found.
 var claudeCodeNote = claudecode.VersionNote
 
+// normalizeAgents maps aliases (antigravity -> agy) and deduplicates while
+// preserving first-seen order.
+func normalizeAgents(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(list))
+	out := make([]string, 0, len(list))
+	for _, name := range list {
+		if name == "antigravity" {
+			name = "agy"
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
 // installAgent runs the installer for one agent host name.
 func installAgent(name string, p agents.Paths, binary string) (agents.InstallResult, error) {
 	switch name {
@@ -77,6 +99,8 @@ func installAgent(name string, p agents.Paths, binary string) (agents.InstallRes
 		return opencode.Install(p, binary)
 	case "copilot":
 		return copilot.Install(p, binary)
+	case "agy", "antigravity":
+		return agy.Install(p, binary)
 	}
-	return agents.InstallResult{}, fmt.Errorf("init: unknown agent %q (claude|opencode|copilot)", name)
+	return agents.InstallResult{}, fmt.Errorf("init: unknown agent %q (claude|opencode|copilot|agy)", name)
 }
