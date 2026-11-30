@@ -10,7 +10,13 @@ import "os/exec"
 // outside the caller's session (Unix) or console (Windows), so the host ending
 // its session does not stop it.
 func Start(name string, args ...string) error {
-	_, err := StartWatched(name, args...)
+	return StartIn("", name, args...)
+}
+
+// StartIn is Start with the child's working directory set to dir ("" keeps the
+// caller's working directory).
+func StartIn(dir, name string, args ...string) error {
+	_, err := StartWatchedIn(dir, name, args...)
 	return err
 }
 
@@ -18,7 +24,14 @@ func Start(name string, args ...string) error {
 // channel gets its Wait error (nil on exit status 0) once it ends, while the
 // caller still runs. The caller need not read it.
 func StartWatched(name string, args ...string) (<-chan error, error) {
+	return StartWatchedIn("", name, args...)
+}
+
+// StartWatchedIn is StartWatched with the child's working directory set to dir
+// ("" keeps the caller's working directory).
+func StartWatchedIn(dir, name string, args ...string) (<-chan error, error) {
 	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
 	cmd.SysProcAttr = sysProcAttr()
 	if err := cmd.Start(); err != nil {
 		return nil, err

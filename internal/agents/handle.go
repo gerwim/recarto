@@ -709,7 +709,9 @@ func dedupSurfaced(ctx context.Context, a *app.App, scope string, recs []*memory
 		if n, err := a.Ledger.Get(ctx, scope, metric); err == nil && n > 0 {
 			continue
 		}
-		_ = a.Ledger.Incr(ctx, scope, metric, 1)
+		if won, err := a.Ledger.Claim(ctx, scope, metric); err == nil && !won {
+			continue
+		}
 		out = append(out, r)
 	}
 	return out
@@ -747,13 +749,13 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 	first, last := ev.ReadFirst, ev.ReadLast
 	var msgs []string
 	if scope != "" && first >= 1 && last >= first && a.Features.On(features.RepeatedReads) {
-		repeat, err := readBefore(ctx, a, scope, file, first, last)
+		repeat, err := readBefore(ctx, a, scope, file, ev.ReadFileStamp, first, last)
 		if err != nil {
 			return Result{}, err
 		}
 		if repeat {
 			_ = a.Ledger.Incr(ctx, "lifetime", "repeated_reads_blocked", 1)
-			if coversFile(file, first, last) {
+			if coversFile(file, ev.ReadTotalLines, ev.ReadFileStamp, first, last) {
 				msgs = append(msgs, fmt.Sprintf("Recarto: you already have all of %s from an earlier read in this session, "+
 					"and it has not changed. Use that read instead of reading it again.", rel))
 			} else {
@@ -771,7 +773,7 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		if nudged == 0 && (!ranged || coversFile(file, first, last)) {
+		if nudged == 0 && (!ranged || coversFile(file, ev.ReadTotalLines, ev.ReadFileStamp, first, last)) {
 			// No symbols (or an outline error) means the graph has no cheaper view to offer.
 			if syms, err := target.Graph.Outline(ctx, target.Git.Worktree, rel); err == nil && len(syms) > 0 {
 				// Claimed last, so a read that can't be nudged never uses up the session's nudge.
@@ -908,8 +910,9 @@ func handleShell(ctx context.Context, a *app.App, ev Event) (Result, error) {
 	}
 	if len(ev.Patterns) > 0 && len(repos) > 0 && scope != "" && toolFeatures(a).On(features.GraphTools) {
 		if n, err := a.Ledger.Get(ctx, scope, "shell_search_nudged"); err == nil && n == 0 {
-			_ = a.Ledger.Incr(ctx, scope, "shell_search_nudged", 1)
-			msgs = append(msgs, shellSearchNudge)
+			if won, err := a.Ledger.Claim(ctx, scope, "shell_search_nudged"); err == nil && won {
+				msgs = append(msgs, shellSearchNudge)
+			}
 		}
 	}
 	all := a.AllRepos()

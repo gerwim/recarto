@@ -1,5 +1,5 @@
 // Package agents holds Recarto's agent-neutral lifecycle-hook engine. Host
-// adapters (claudecode, opencode, copilot) translate each tool's payloads to and
+// adapters (claudecode, opencode, copilot, agy) translate each tool's payloads to and
 // from the neutral Event/Result types; Handle runs the shared logic in between,
 // and the per-host installers register the MCP server, hooks, and instructions.
 package agents
@@ -27,11 +27,23 @@ const (
 	KindShell
 )
 
+// FileStamp records a file's size and mtime captured at read time for hosts
+// whose PostRead runs after a deferred interval (agy). When Known is false
+// (claude, opencode, copilot), readBefore stats the file at handle time. When
+// Known is true and Valid is false, stat failed at read time and repeat-read
+// tracking stays silent rather than attributing the read to a later file.
+type FileStamp struct {
+	Known   bool
+	Valid   bool
+	Size    int64
+	ModTime int64 // UnixNano
+}
+
 // Event is the agent-neutral hook input. Adapters populate the fields relevant to
 // the Kind; unused fields stay zero.
 type Event struct {
 	Kind      EventKind
-	Agent     string // sessions.agent: "claude-code" | "opencode" | "copilot"
+	Agent     string // sessions.agent: "claude-code" | "opencode" | "copilot" | "agy"
 	SessionID string
 	// AgentID names the conversation within the session the hook fired in when
 	// the host runs several under one session id (a Claude Code subagent's
@@ -66,6 +78,20 @@ type Event struct {
 	// when the host did not say (PostRead).
 	ReadRanged          bool
 	ReadFirst, ReadLast int
+
+	// WorkDir overrides the process working directory when opening the App and
+	// starting background warm runs, for hosts (Antigravity CLI) that launch
+	// hooks from their config directory instead of the user's workspace.
+	// "" keeps os.Getwd() (claude, opencode, copilot).
+	WorkDir string
+
+	// ReadTotalLines, when > 0, is the file's total line count reported by the
+	// read output header (e.g. agy's "Showing lines X-Y of Z"), used for
+	// whole-file coverage instead of reading the file's later line count on disk.
+	ReadTotalLines int
+
+	// ReadFileStamp pins the file version captured when a deferred read ran.
+	ReadFileStamp FileStamp
 }
 
 // Result is the agent-neutral hook output. Context is injected as the host's
@@ -132,7 +158,7 @@ func RunHook(ctx context.Context, open func(Event) (*app.App, error), ad Adapter
 			ev.SearchPaths = []string{p}
 		}
 	}
-	if idle(ev) || !wanted(ev, features.Load()) {
+	if idle(ev) || !Wanted(ev.Kind, features.Load()) {
 		return ad.Encode(kind, out, Result{})
 	}
 	a, err := open(ev)
@@ -154,10 +180,10 @@ func Opened(a *app.App) func(Event) (*app.App, error) {
 	return func(Event) (*app.App, error) { return a, nil }
 }
 
-// wanted reports whether f leaves on a feature of ev's hook. Handle checks each
-// feature itself; this only spares a hook with none on from opening a store.
-func wanted(ev Event, f features.Set) bool {
-	switch ev.Kind {
+// Wanted reports whether f leaves on a feature of kind's hook. Handle checks
+// each feature itself; this only spares a hook with none on from opening a store.
+func Wanted(kind EventKind, f features.Set) bool {
+	switch kind {
 	case KindPostRead:
 		return f.On(features.RepeatedReads) || f.On(features.LargeReads) ||
 			f.On(features.BugWarnings) || f.On(features.Guidance) || f.On(features.Todos)

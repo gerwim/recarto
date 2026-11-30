@@ -57,6 +57,7 @@ var Supported = []struct {
 	{"claude", []string{"claude"}},
 	{"opencode", []string{"opencode", "opencode2"}}, // OpenCode 2 also installs an opencode2 alias
 	{"copilot", []string{"copilot"}},
+	{"agy", []string{"agy"}},
 }
 
 // Detect returns the supported agent names whose CLI is found on PATH.
