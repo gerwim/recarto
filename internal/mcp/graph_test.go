@@ -707,7 +707,9 @@ func TestGetCodeSnippetBatchCapReportsSkipped(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\nfunc Alpha() {}\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.Graph.Reconcile(context.Background(), wt, graph.FSSource{Root: wt}); err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +748,9 @@ func TestGetGraphDeltaHandler(t *testing.T) {
 		wt, now-10_000, now-5_000, wt, now-1_000); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\nfunc A() {}\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\nfunc A() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.Graph.Reconcile(ctx, wt, graph.FSSource{Root: wt}); err != nil {
 		t.Fatal(err)
 	}
@@ -783,7 +787,9 @@ func TestSearchContentHandlerOffset(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\n// needle one\n// needle two\nfunc F() {}\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\n// needle one\n// needle two\nfunc F() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.Graph.Reconcile(context.Background(), wt, graph.FSSource{Root: wt}); err != nil {
 		t.Fatal(err)
 	}

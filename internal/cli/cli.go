@@ -141,11 +141,11 @@ func binaryPath() string {
 
 func usage(w io.Writer) error {
 	_, err := io.WriteString(w, `recarto <command>
-  init              configure agents (--agent claude,opencode,copilot  --scope user|repo)
+  init              configure agents (--agent claude,opencode,copilot,agy  --scope user|repo)
   config            turn features on or off: interactive in a terminal (or list|enable|disable|path)
   licenses          print Recarto's licence and the third-party notices
   serve             run the MCP server over stdio
-  hook <event>      run an agent hook (session-start|post-read|post-edit|augment|stop|shell) [--agent] [--cmd]
+  hook <event>      run an agent hook (session-start|post-read|post-edit|augment|stop|shell|pre-invocation) [--agent] [--cmd]
   status            repo id, branch, store size, indexed worktrees, memory counts, ledger
   doctor            health checks (db, WAL, integrity, git) (--quick: faster integrity check)
   repair            rebuild a corrupt store, salvaging memories (--path <store.db>)

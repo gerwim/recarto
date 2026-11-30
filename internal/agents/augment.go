@@ -185,21 +185,48 @@ func searchHint(ctx context.Context, a *app.App, scope string, repos []*app.Repo
 	if err != nil || len(listed) == 0 {
 		return "", err
 	}
-	bugs, printed, err := hintBugs(ctx, a, scope, repos, listed, size)
-	if err != nil {
-		return "", err
-	}
-
-	markSurfaced(ctx, a, scope, printed)
 	if scope != "" {
+		var matched []string
 		for p, ids := range pending {
 			if slices.ContainsFunc(listed, func(h hintHit) bool {
 				return slices.Contains(ids, h.r.Name) || slices.Contains(ids, h.r.QualifiedName)
 			}) {
-				// A lost mark only lets the pattern hint again.
-				_ = a.Ledger.Incr(ctx, scope, key+p, 1)
+				matched = append(matched, p)
 			}
 		}
+		slices.Sort(matched)
+		var won []string
+		for _, p := range matched {
+			if ok, err := a.Ledger.Claim(ctx, scope, key+p); err == nil && !ok {
+				_ = a.Ledger.Incr(ctx, "lifetime", "repeated_augments_blocked", 1)
+				continue
+			}
+			won = append(won, p)
+		}
+		if len(won) == 0 {
+			return "", nil
+		}
+		if len(won) < len(matched) {
+			var wonNames []string
+			for _, p := range patterns {
+				if !slices.Contains(won, p) {
+					continue
+				}
+				for _, id := range pending[p] {
+					if !slices.Contains(wonNames, id) {
+						wonNames = append(wonNames, id)
+					}
+				}
+			}
+			symbols, listed, size, err = hintSymbols(ctx, a, repos, wonNames)
+			if err != nil || len(listed) == 0 {
+				return "", err
+			}
+		}
+	}
+	bugs, err := hintBugs(ctx, a, scope, repos, listed, size)
+	if err != nil {
+		return "", err
 	}
 	return symbols + bugs, nil
 }
@@ -293,18 +320,18 @@ func hintSymbols(ctx context.Context, a *app.App, repos []*app.RepoContext, name
 }
 
 // hintBugs renders the bug section for the listed symbols, fitting it in what
-// size leaves of hintMax, and returns it with the ids it printed.
-func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoContext, listed []hintHit, size int) (string, []string, error) {
+// size leaves of hintMax, and claims each printed bug in scope's ledger.
+func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoContext, listed []hintHit, size int) (string, error) {
 	header := "\nKnown bugs in this code"
 	if toolFeatures(a).On(features.MemoryTools) {
 		header += " (recarto MCP tool `search_bugs` for detail)"
 	}
 	header += ":"
 	var b strings.Builder
-	var printed []string
+	var printed int
 	seen := map[string]bool{}
 	for _, rc := range repos {
-		if len(printed) == hintBugMax {
+		if printed == hintBugMax {
 			break
 		}
 		files, syms := hintAnchors(rc, listed)
@@ -313,10 +340,10 @@ func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoCo
 		}
 		bugs, err := rc.Engine.BugsForCode(ctx, rc.Git.Branch, files, syms)
 		if err != nil {
-			return "", nil, err
+			return "", err
 		}
 		for _, r := range bugs {
-			if len(printed) == hintBugMax {
+			if printed == hintBugMax {
 				break
 			}
 			if seen[r.ID] {
@@ -325,25 +352,30 @@ func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoCo
 			seen[r.ID] = true
 			ok, err := hintableBug(ctx, a, scope, rc, r)
 			if err != nil {
-				return "", nil, err
+				return "", err
 			}
 			line := "\n- ⚠ " + noteTitle(r)
 			need := len(line)
-			if len(printed) == 0 {
+			if printed == 0 {
 				need += len(header)
 			}
 			if !ok || size+need > hintMax {
 				continue // a shorter title may still fit
 			}
-			if len(printed) == 0 {
+			if scope != "" {
+				if won, err := a.Ledger.Claim(ctx, scope, shownMetric+r.ID); err == nil && !won {
+					continue
+				}
+			}
+			if printed == 0 {
 				b.WriteString(header)
 			}
 			b.WriteString(line)
 			size += need
-			printed = append(printed, r.ID)
+			printed++
 		}
 	}
-	return b.String(), printed, nil
+	return b.String(), nil
 }
 
 // hintAnchors returns the files and symbol names of rc's listed symbols, deduped.

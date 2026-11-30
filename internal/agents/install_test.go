@@ -114,16 +114,18 @@ func TestScopePathsRepoVsUser(t *testing.T) {
 	}
 }
 
-func TestDetectFindsOpenCode2Alias(t *testing.T) {
+func TestDetectFindsOpenCode2AliasAndAgy(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("PATH lookup needs an .exe on Windows")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "opencode2"), []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, exe := range []string{"opencode2", "agy"} {
+		if err := os.WriteFile(filepath.Join(dir, exe), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", dir)
-	if got := Detect(); !reflect.DeepEqual(got, []string{"opencode"}) {
-		t.Errorf("Detect() = %v, want [opencode]", got)
+	if got := Detect(); !reflect.DeepEqual(got, []string{"opencode", "agy"}) {
+		t.Errorf("Detect() = %v, want [opencode agy]", got)
 	}
 }

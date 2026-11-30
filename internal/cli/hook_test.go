@@ -118,6 +118,29 @@ func TestRunHookFailsOpen(t *testing.T) {
 	if out.Len() != 0 {
 		t.Errorf("panicking hook wrote %q", out.String())
 	}
+
+	// agy fails open across all 6 hook events with either empty stdout or {}.
+	agyPayloads := map[string]string{
+		"session-start":  `{"conversationId":"s","cwd":` + string(file) + `}`,
+		"post-read":      `{"conversationId":"s","cwd":` + string(file) + `,"stepIdx":1,"toolCall":{"name":"read_file","args":{"Path":` + string(file) + `}}}`,
+		"post-edit":      `{"conversationId":"s","cwd":` + string(file) + `,"stepIdx":2,"toolCall":{"name":"edit_file","args":{"Path":` + string(file) + `}}}`,
+		"shell":          `{"conversationId":"s","cwd":` + string(file) + `,"stepIdx":3,"toolCall":{"name":"run_command","args":{"CommandLine":"rg Foo"}}}`,
+		"pre-invocation": `{"conversationId":"s","cwd":` + string(file) + `}`,
+		"stop":           `{"conversationId":"s","cwd":` + string(file) + `}`,
+	}
+	for event, p := range agyPayloads {
+		var agyOut bytes.Buffer
+		runHook(context.Background(), strings.NewReader(p), &agyOut, []string{event, "--agent", "agy"})
+		got := strings.TrimSpace(agyOut.String())
+		if got != "" && got != "{}" {
+			t.Errorf("agy %s with no store: wrote %q, want empty or {}", event, agyOut.String())
+		}
+	}
+	var agyPanic bytes.Buffer
+	runHook(context.Background(), panicReader{}, &agyPanic, []string{"pre-invocation", "--agent", "agy"})
+	if got := strings.TrimSpace(agyPanic.String()); got != "" && got != "{}" {
+		t.Errorf("panicking agy hook wrote %q", agyPanic.String())
+	}
 }
 
 // An event whose files and search paths all lie outside every served repo
@@ -277,7 +300,7 @@ func TestRunHookSessionStartAttemptsOnce(t *testing.T) {
 	var started, skipped []string
 	prevIndex, prevWarm := startIndex, startWarm
 	t.Cleanup(func() { startIndex, startWarm = prevIndex, prevWarm })
-	startIndex = func(wt string) (<-chan error, error) {
+	startIndex = func(_, wt string) (<-chan error, error) {
 		started = append(started, wt)
 		done := make(chan error, 1)
 		done <- errors.New("git ls-files: exit status 1")
@@ -352,5 +375,77 @@ func TestRunHookSessionStartFromAFolderWithoutCode(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "lib") {
 		t.Errorf("block lacks the repo: %s", out.String())
+	}
+}
+
+func TestRunHookAgyWorkDirAndFastPaths(t *testing.T) {
+	for _, k := range []string{"RECARTO_WORKSPACE", "RECARTO_REPOS", "RECARTO_SYNC_URL", "RECARTO_SYNC_KEY"} {
+		t.Setenv(k, "")
+	}
+	cacheDir := t.TempDir()
+	t.Setenv("RECARTO_CACHE_DIR", cacheDir)
+	t.Setenv("RECARTO_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+
+	repo := t.TempDir()
+	initGitRepo(t, repo, map[string]string{"a.go": "package p\n\nfunc A() {}\n"})
+	configDir := t.TempDir() // simulates ~/.gemini/config outside the repo
+	t.Chdir(configDir)
+
+	var indexDir, warmDir string
+	prevIndex, prevWarm := startIndex, startWarm
+	t.Cleanup(func() { startIndex, startWarm = prevIndex, prevWarm })
+	startIndex = func(dir, wt string) (<-chan error, error) {
+		indexDir = dir
+		done := make(chan error, 1)
+		done <- nil
+		return done, nil
+	}
+	startWarm = func(w warmRun) error {
+		warmDir = w.dir
+		return nil
+	}
+
+	// SessionStart from configDir resolves repo from payload cwd and propagates it to startIndex/startWarm.
+	var ssOut bytes.Buffer
+	runHook(context.Background(), strings.NewReader(`{"conversationId":"agy-wd","cwd":"`+repo+`"}`), &ssOut, []string{"session-start", "--agent", "antigravity"})
+	if indexDir != repo || warmDir != repo {
+		t.Fatalf("resolved dirs: startIndex=%q startWarm=%q, want %q", indexDir, warmDir, repo)
+	}
+
+	// Fast paths: idle pre-invocation and non-search run_command open no store when cache dir is a file.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RECARTO_CACHE_DIR", blocker)
+	var preOut, shellOut bytes.Buffer
+	runHook(context.Background(), strings.NewReader(`{"conversationId":"agy-idle","cwd":"`+repo+`"}`), &preOut, []string{"pre-invocation", "--agent", "agy"})
+	if strings.TrimSpace(preOut.String()) != "{}" {
+		t.Errorf("idle pre-invocation = %q, want {}", preOut.String())
+	}
+	runHook(context.Background(), strings.NewReader(`{"conversationId":"agy-idle","cwd":"`+repo+`","toolCall":{"name":"run_command","args":{"CommandLine":"echo hello"}}}`), &shellOut, []string{"shell", "--agent", "agy"})
+	if strings.TrimSpace(shellOut.String()) != "{}" {
+		t.Errorf("non-search run_command = %q, want {}", shellOut.String())
+	}
+
+	// Stop from configDir using workspacePaths[0] fallback closes the session in repo's store.
+	t.Setenv("RECARTO_CACHE_DIR", cacheDir)
+	var stopOut bytes.Buffer
+	runHook(context.Background(), strings.NewReader(`{"conversationId":"agy-wd","workspacePaths":["`+repo+`"]}`), &stopOut, []string{"stop", "--agent", "agy"})
+	if strings.TrimSpace(stopOut.String()) != "{}" {
+		t.Errorf("stop = %q, want {}", stopOut.String())
+	}
+	a, err := app.Open(app.Config{CWD: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	var agentName string
+	var endedAt int64
+	if err := a.Store.DB.QueryRowContext(context.Background(), `SELECT agent, ended_at FROM sessions WHERE id='agy-wd'`).Scan(&agentName, &endedAt); err != nil {
+		t.Fatal(err)
+	}
+	if agentName != "agy" || endedAt == 0 {
+		t.Fatalf("session agy-wd: agent=%q ended_at=%d, want agy and non-zero", agentName, endedAt)
 	}
 }

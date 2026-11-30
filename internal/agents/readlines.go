@@ -50,17 +50,27 @@ func lineNumber(line, sep string) int {
 }
 
 // readBefore reports whether earlier reads in scope returned every line from
-// first to last of file as it is now, then records this read.
-func readBefore(ctx context.Context, a *app.App, scope, file string, first, last int) (bool, error) {
-	info, err := os.Stat(file)
-	if err != nil {
-		// Without a stamp the file can't be shown unchanged, so the advisory
-		// notice stays silent.
-		return false, nil
+// first to last of file at stamp (or as it is now when !stamp.Known), then
+// records this read.
+func readBefore(ctx context.Context, a *app.App, scope, file string, stamp FileStamp, first, last int) (bool, error) {
+	var size, mtime int64
+	if stamp.Known {
+		if !stamp.Valid {
+			return false, nil
+		}
+		size, mtime = stamp.Size, stamp.ModTime
+	} else {
+		info, err := os.Stat(file)
+		if err != nil {
+			// Without a stamp the file can't be shown unchanged, so the advisory
+			// notice stays silent.
+			return false, nil
+		}
+		size, mtime = info.Size(), info.ModTime().UnixNano()
 	}
 	// shortcut: size+mtime misses a same-size rewrite within one mtime tick on a
 	// coarse-mtime filesystem; switch to a content hash if that ever matters.
-	prefix := fmt.Sprintf("%s%s@%d.%d:", readMetric, file, info.Size(), info.ModTime().UnixNano())
+	prefix := fmt.Sprintf("%s%s@%d.%d:", readMetric, file, size, mtime)
 	earlier, err := a.Ledger.Metrics(ctx, scope, prefix)
 	if err != nil {
 		return false, err
@@ -99,10 +109,22 @@ func covered(metrics []string, prefix string, first, last int) bool {
 }
 
 // coversFile reports whether lines first..last are all of file. A file that
-// can't be read counts as not covered, so the read is treated as partial.
-func coversFile(file string, first, last int) bool {
+// can't be read or changed since a deferred read's stamp counts as not covered.
+func coversFile(file string, totalLines int, stamp FileStamp, first, last int) bool {
 	if first != 1 {
 		return false
+	}
+	if totalLines > 0 {
+		return last >= totalLines
+	}
+	if stamp.Known {
+		if !stamp.Valid {
+			return false
+		}
+		info, err := os.Stat(file)
+		if err != nil || info.Size() != stamp.Size || info.ModTime().UnixNano() != stamp.ModTime {
+			return false
+		}
 	}
 	n, err := fileLines(file)
 	return err == nil && last >= n

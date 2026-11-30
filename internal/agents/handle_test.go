@@ -1385,3 +1385,146 @@ func TestPrunedLateChangeIsInNeitherTheBlockNorTheTool(t *testing.T) {
 		t.Errorf("the tool in S12 = %v; want the pruned change gone", got)
 	}
 }
+
+func TestReadBeforeAndCoversFileWithFileStampAndTotalLines(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := context.Background()
+	f := filepath.Join(t.TempDir(), "file.go")
+	if err := os.WriteFile(f, []byte("a\nb\nc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	infoA, err := os.Stat(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stampA := FileStamp{Known: true, Valid: true, Size: infoA.Size(), ModTime: infoA.ModTime().UnixNano()}
+
+	// Invalid stamp stays silent.
+	before, err := readBefore(ctx, a, "s1", f, FileStamp{Known: true, Valid: false}, 1, 3)
+	if err != nil || before {
+		t.Fatalf("invalid stamp: before=%v err=%v, want false, nil", before, err)
+	}
+	if coversFile(f, 0, FileStamp{Known: true, Valid: false}, 1, 3) {
+		t.Errorf("coversFile should return false when stamp is Known && !Valid")
+	}
+
+	// Record 1-3 under stampA.
+	before, err = readBefore(ctx, a, "s1", f, stampA, 1, 3)
+	if err != nil || before {
+		t.Fatalf("first read under stampA: before=%v err=%v, want false, nil", before, err)
+	}
+
+	// Shrink file on disk to 2 lines and advance mtime: stamp drift guard must prevent false whole-file coverage.
+	if err := os.WriteFile(f, []byte("a\nb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mtimeShrunk := infoA.ModTime().Add(time.Second)
+	if err := os.Chtimes(f, mtimeShrunk, mtimeShrunk); err != nil {
+		t.Fatal(err)
+	}
+	if coversFile(f, 0, stampA, 1, 3) {
+		t.Errorf("coversFile should return false when disk file drifted from stampA and totalLines==0")
+	}
+	if coversFile(f, 4, stampA, 1, 3) {
+		t.Errorf("coversFile should return false when totalLines=4 exceeds 1-3 even after disk file shrunk")
+	}
+
+	// Grow file on disk to 4 lines and advance mtime.
+	if err := os.WriteFile(f, []byte("a\nb\nc\nd\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mtimeGrown := infoA.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(f, mtimeGrown, mtimeGrown); err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Stat(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stampB := FileStamp{Known: true, Valid: true, Size: infoB.Size(), ModTime: infoB.ModTime().UnixNano()}
+
+	// Explicit totalLines=3 from read output header -> coversFile returns true even after disk grew to 4 lines.
+	if !coversFile(f, 3, stampA, 1, 3) {
+		t.Errorf("coversFile should honor ReadTotalLines=3 even after disk file grew")
+	}
+	// First read under new version stampB is not a repeat of stampA.
+	before, err = readBefore(ctx, a, "s1", f, stampB, 1, 3)
+	if err != nil || before {
+		t.Fatalf("first read under stampB: before=%v err=%v, want false, nil", before, err)
+	}
+	// Reading under stampA again after disk changed is still detected as repeat of stampA.
+	before, err = readBefore(ctx, a, "s1", f, stampA, 1, 3)
+	if err != nil || !before {
+		t.Fatalf("second read under stampA: before=%v err=%v, want true, nil", before, err)
+	}
+}
+
+func TestConcurrentDedupSurfacedAndSearchHint(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := context.Background()
+	indexSource(t, a, "c.go", "package p\n\nfunc Alpha() {}\nfunc Beta() {}\n")
+	recordBug(t, a, "shared concurrent bug", "fix",
+		memory.Ref{Type: memory.RefFile, Value: "c.go"},
+		memory.Ref{Type: memory.RefSymbol, Value: "Alpha"},
+		memory.Ref{Type: memory.RefSymbol, Value: "Beta"},
+	)
+
+	// Overlapping KindShell calls with identical and partially overlapping patterns.
+	patterns := [][]string{{"Alpha"}, {"Alpha"}, {"Alpha", "Beta"}, {"Beta"}}
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]string, len(patterns))
+	for i, pats := range patterns {
+		wg.Add(1)
+		go func(idx int, p []string) {
+			defer wg.Done()
+			<-gate
+			res, err := Handle(ctx, a, Event{Kind: KindShell, SessionID: "s-conc", Patterns: p})
+			if err != nil {
+				t.Errorf("Handle shell %d: %v", idx, err)
+				return
+			}
+			results[idx] = res.Context
+		}(i, pats)
+	}
+	close(gate)
+	wg.Wait()
+
+	joined := strings.Join(results, "\n")
+	if got := strings.Count(joined, "shared concurrent bug"); got != 1 {
+		t.Errorf("shared bug surfaced %d times, want 1:\n%s", got, joined)
+	}
+	if got := strings.Count(joined, shellSearchNudge); got != 1 {
+		t.Errorf("shellSearchNudge surfaced %d times, want 1:\n%s", got, joined)
+	}
+	if !strings.Contains(joined, "Alpha") || !strings.Contains(joined, "Beta") {
+		t.Errorf("expected both Alpha and Beta symbol hints:\n%s", joined)
+	}
+
+	// Overlapping KindPostEdit calls on the same file surface anchored bug 0 more times (already claimed),
+	// and a fresh anchored note once.
+	recordBug(t, a, "edit concurrent bug", "fix2", memory.Ref{Type: memory.RefFile, Value: "c.go"})
+	gate2 := make(chan struct{})
+	var wg2 sync.WaitGroup
+	editResults := make([]string, 4)
+	for i := range 4 {
+		wg2.Add(1)
+		go func(idx int) {
+			defer wg2.Done()
+			<-gate2
+			res, err := Handle(ctx, a, Event{Kind: KindPostEdit, SessionID: "s-conc", FilePath: filepath.Join(a.Git.Worktree, "c.go")})
+			if err != nil {
+				t.Errorf("Handle post-edit %d: %v", idx, err)
+				return
+			}
+			editResults[idx] = res.Context
+		}(i)
+	}
+	close(gate2)
+	wg2.Wait()
+
+	joinedEdits := strings.Join(editResults, "\n")
+	if got := strings.Count(joinedEdits, "edit concurrent bug"); got != 1 {
+		t.Errorf("edit concurrent bug surfaced %d times, want 1:\n%s", got, joinedEdits)
+	}
+}

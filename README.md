@@ -14,8 +14,8 @@ Everything lives in a shared per-repo SQLite cache **outside** your working tree
 (`~/.cache/recarto/<repo-id>/`), keyed by the repository and tagged per branch and
 worktree. Nothing is committed, so there are no file-merge conflicts.
 
-Supported agents: **Claude Code**, **OpenCode** (1.x and 2.x), and **GitHub Copilot
-CLI**. Each host exposes different tools and hooks, so what Recarto can see differs
+Supported agents: **Claude Code**, **OpenCode** (1.x and 2.x), **GitHub Copilot
+CLI**, and **Antigravity CLI** (`agy`). Each host exposes different tools and hooks, so what Recarto can see differs
 per host; see [Shell searches and file views](#shell-searches-and-file-views).
 
 ---
@@ -166,13 +166,13 @@ recarto init
 ```
 
 `recarto init` **auto-detects** which agents are installed (`claude`, `opencode`,
-`copilot` on your `PATH`) and configures each one. When run interactively it asks
+`copilot`, `agy` on your `PATH`) and configures each one. When run interactively it asks
 whether to install at **repo** scope (this project) or **user** scope (global).
 
 Flags:
 
 ```
-recarto init [--agent claude,opencode,copilot] [--scope user|repo]
+recarto init [--agent claude,opencode,copilot,agy] [--scope user|repo]
 ```
 
 What each agent gets:
@@ -182,6 +182,7 @@ What each agent gets:
 | **Claude Code** | `.mcp.json` (repo) / `~/.claude.json` (user) | `.claude/settings.json` / `~/.claude/settings.json` | `AGENTS.md` / `~/.claude/CLAUDE.md` |
 | **OpenCode** | `opencode.json` / `~/.config/opencode/opencode.json` | `.opencode/plugins/recarto.js` / `~/.config/opencode/plugins/recarto.js` (generated) | `AGENTS.md` / `~/.config/opencode/AGENTS.md` |
 | **Copilot CLI** | `.mcp.json` / `~/.copilot/mcp-config.json` | `.github/hooks/recarto.json` / `~/.copilot/hooks/recarto.json` | `AGENTS.md` / `~/.copilot/copilot-instructions.md` |
+| **Antigravity CLI (`agy`)** | `.agents/mcp_config.json` / `~/.gemini/config/mcp_config.json` | `.agents/hooks.json` / `~/.gemini/config/hooks.json` | `AGENTS.md` / `~/.gemini/AGENTS.md` |
 
 The instructions are a short block of rules between `<!-- recarto:begin -->` and `<!-- recarto:end -->`: what to record and recall, and which Recarto tool to use instead of reading whole files or grepping. How to use each tool is in the tool's own description. The block names them as tools of the `recarto` MCP server and tells the agent to load them by that name when its host loads tools on demand. Re-running `recarto init` replaces the block, also one written by an older version, and leaves the rest of the file as it is.
 
@@ -202,7 +203,9 @@ written in the 1.x shape both read, unless your `opencode.json` already uses 2.x
 native `mcp.servers` map — then it goes there. Auto-detection also finds OpenCode 2's
 `opencode2` executable.
 
-After `init`, **restart your agent** (Claude Code, OpenCode or Copilot CLI) so it
+For **Antigravity CLI (`agy`)**, `recarto init` marks the enabled subset of the 6 core tools (`recall_memory`, `record_memory`, `record_bug`, `search_graph`, `search_content`, `get_code_snippet`) with `"eager": true` in `mcp_config.json`; the remaining Recarto tools stay lazy until loaded. `--agent antigravity` is accepted as an alias for `agy`. User-scope installs write `~/.gemini/AGENTS.md` and leave `~/.gemini/GEMINI.md` untouched. Because `agy` does not emit hooks for `/compact`, `/clear`, or `-r` resume, and its `Stop` schema has no human-only message channel when allowing stop, those events are not hooked on `agy`.
+
+After `init`, **restart your agent** (Claude Code, OpenCode, Copilot CLI or Antigravity CLI) so it
 picks up the new MCP server and hooks. Verify the MCP server is connected with your
 agent's own command — e.g. `opencode mcp list` or `copilot mcp list` should show
 `recarto`.
@@ -280,7 +283,7 @@ number by `recarto config` and `recarto doctor`; hooks skip the bad line.
 
 ## Read notices
 
-After a file read (Claude Code's `Read`, OpenCode's `read`, Copilot's `view`), Recarto adds the file's anchored notes and at most two notices:
+After a file read (Claude Code's `Read`, OpenCode's `read`, Copilot's `view`, `agy`'s `read_file`), Recarto adds the file's anchored notes and at most two notices:
 
 - **Repeat read** (`repeated-reads`). Added when every line the read returned came back in earlier reads of the same file in this conversation, and the file has not changed since. It names the lines when the read returned only part of the file. Once a file changes, reads of its old content no longer count. A read whose lines Recarto can't tell gets no notice. That includes Claude Code's own "file unchanged" reply when the agent repeats its last read.
 - **Large file** (`large-reads`). Added once per conversation, on the first whole-file read of a file with indexed symbols that returns at least 2,000 estimated tokens (`RECARTO_LARGE_READ_TOKENS`). It points to `get_file_outline` and `get_code_snippet`, while a Recarto MCP server runs for the repo (see [Tool pointers](#tool-pointers)). A read is whole-file when it asked for no line range, even if the host cut the output short, or when the lines it returned cover the whole file. A read of part of a file never gets it.
@@ -293,7 +296,7 @@ On a read, an edit or a shell view, a bug note shows the title, the first 200 ch
 
 Recarto records what each conversation has been given: the lines it read, the notes it was shown (bugs, do-not-repeats, decisions, learnings, todos), the searches that got a hint, and the one-time large-file and shell-search nudges. The repeat-read notice and the once-only notes and hints follow this record.
 
-- **Subagents.** On Claude Code the main agent and each subagent have their own record, told apart by the hook input's `agent_id`. An OpenCode subagent runs in its own session. Copilot CLI hooks don't name subagents, so a session there has one record.
+- **Subagents.** On Claude Code the main agent and each subagent have their own record, told apart by the hook input's `agent_id`. An OpenCode or `agy` subagent runs in its own session (`conversationId` on `agy`). Copilot CLI hooks don't name subagents, so a session there has one record.
 - **Compaction.** When Claude Code compacts a conversation, Recarto forgets its reads, notes and searches: a file read before the compaction gets no repeat-read notice, and its notes are shown again. The one-time nudges are not repeated.
 - The Stop hook's capture nudge counts the edits of the whole session.
 
@@ -346,8 +349,8 @@ Glob tools**. Claude searches with `grep`, `rg` and `find` in its Bash tool, and
 files with `cat`, `head`, `tail` or `sed -n`. Those calls never reach a Grep/Glob or Read
 hook, so Recarto reads the shell command instead. OpenCode's and Copilot's agents shell
 out too, although those hosts keep their dedicated tools. Recarto reads the commands of
-Claude Code's `Bash` tool, OpenCode's shell tool (`bash`, or `shell` in 2.x) and
-Copilot's `bash` tool. These run in a POSIX shell: bash, sh, zsh, or Git Bash on Windows.
+Claude Code's `Bash` tool, OpenCode's shell tool (`bash`, or `shell` in 2.x),
+Copilot's `bash` tool, and `agy`'s `run_command` tool. These run in a POSIX shell: bash, sh, zsh, or Git Bash on Windows.
 
 | Command | What Recarto adds |
 |---|---|

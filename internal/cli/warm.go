@@ -150,6 +150,7 @@ func endWarm(d time.Duration) {
 // already made its attempt at, those to index only while they hold code, and
 // the conversation whose missing repo sessions it records.
 type warmRun struct {
+	dir          string
 	skip, ifCode []string
 	session      string
 	end          string
@@ -184,12 +185,12 @@ func warmRunLimit(args []string) time.Duration {
 // startWarm starts `recarto warm` for w in a detached process. A var so tests
 // can keep a hook from starting the test binary.
 var startWarm = func(w warmRun) error {
-	return detach.Start(binaryPath(), warmArgs(w)...)
+	return detach.StartIn(w.dir, binaryPath(), warmArgs(w)...)
 }
 
 // startIndex starts `recarto warm --only=<worktree>` in a detached process and
 // returns a channel that gets its exit. A var so tests can keep a hook from
 // starting the test binary.
-var startIndex = func(worktree string) (<-chan error, error) {
-	return detach.StartWatched(binaryPath(), "warm", "--only="+worktree)
+var startIndex = func(dir, worktree string) (<-chan error, error) {
+	return detach.StartWatchedIn(dir, binaryPath(), "warm", "--only="+worktree)
 }

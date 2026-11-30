@@ -83,7 +83,9 @@ func feedbackList(ctx context.Context, b *feedback.Bundle, w io.Writer, args []s
 		if r.Status == "resolved" {
 			line += "  (resolved)"
 		}
-		fmt.Fprintln(w, line)
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return err
+		}
 		if repos := sourceRepos(r); repos != "" {
 			fmt.Fprintf(w, "    repos: %s\n", repos)
 		}
@@ -100,8 +102,8 @@ func feedbackShow(ctx context.Context, b *feedback.Bundle, w io.Writer, args []s
 		return err
 	}
 	if r == nil || r.Kind != memory.KindFeedback {
-		fmt.Fprintln(w, "(no such feedback)")
-		return nil
+		_, err := fmt.Fprintln(w, "(no such feedback)")
+		return err
 	}
 	fmt.Fprintf(w, "id:        %s\n", r.ID)
 	fmt.Fprintf(w, "status:    %s\n", r.Status)
@@ -134,8 +136,8 @@ func feedbackResolve(ctx context.Context, b *feedback.Bundle, w io.Writer, args 
 		return err
 	}
 	if !ok {
-		fmt.Fprintln(w, "(no active feedback with that id)")
-		return nil
+		_, err := fmt.Fprintln(w, "(no active feedback with that id)")
+		return err
 	}
 	fmt.Fprintf(w, "resolved %s\n", id)
 	return nil
