@@ -428,4 +428,68 @@ func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
 	if after2.Status != "superseded" || after2.SupersededBy != repID2 {
 		t.Fatalf("peer target2 remains status=%s superseded_by=%q", after2.Status, after2.SupersededBy)
 	}
+
+	// 3) Engine.Rate inline replacement when target's updated_at is ahead of local clock.
+	futureAt := origin.clk.Now().UnixMilli() + 60_000
+	skewRateID := "skew-rate-target"
+	skewRateRec := ToWireRecord(&Record{
+		ID: skewRateID, Kind: KindDecision, Title: "skew rate",
+		Body: "configure timeout parameter alpha for remote worker pool",
+		CreatedAt: futureAt, UpdatedAt: futureAt, Status: "active", Confidence: 1.0,
+	})
+	if _, _, err := origin.SyncApply(ctx, skewRateRec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := peer.SyncApply(ctx, skewRateRec); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := origin.Rate(ctx, RateInput{
+		ID: skewRateID, SessionID: "s-skew", Verdict: VerdictOutdated, Reason: "skewed clock",
+		Replacement: &RateReplacement{Body: "configure timeout parameter beta for remote worker pool"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending3, _ := origin.PendingPush(ctx)
+	for _, item := range pending3 {
+		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after3, _ := peer.GetByID(ctx, skewRateID)
+	if after3.Status != "superseded" || after3.SupersededBy != res3.ReplacementID || after3.UpdatedAt <= futureAt {
+		t.Fatalf("clock-skew Rate target = status:%s superseded_by:%q updated_at:%d (want > %d)",
+			after3.Status, after3.SupersededBy, after3.UpdatedAt, futureAt)
+	}
+
+	// 4) Engine.Record(SupersedesID) when target's updated_at is ahead of local clock.
+	skewRecID := "skew-record-target"
+	skewRecWire := ToWireRecord(&Record{
+		ID: skewRecID, Kind: KindLearning, Title: "skew record",
+		Body: "enable legacy cache backend v1 for local development",
+		CreatedAt: futureAt, UpdatedAt: futureAt, Status: "active", Confidence: 1.0,
+	})
+	if _, _, err := origin.SyncApply(ctx, skewRecWire); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := peer.SyncApply(ctx, skewRecWire); err != nil {
+		t.Fatal(err)
+	}
+	repID4, _, _, err := origin.Record(ctx, NewMemory{
+		Kind: KindLearning, Body: "enable modern cache backend v2 for local development", SupersedesID: skewRecID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending4, _ := origin.PendingPush(ctx)
+	for _, item := range pending4 {
+		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after4, _ := peer.GetByID(ctx, skewRecID)
+	if after4.Status != "superseded" || after4.SupersededBy != repID4 || after4.UpdatedAt <= futureAt {
+		t.Fatalf("clock-skew Record target = status:%s superseded_by:%q updated_at:%d (want > %d)",
+			after4.Status, after4.SupersededBy, after4.UpdatedAt, futureAt)
+	}
 }
