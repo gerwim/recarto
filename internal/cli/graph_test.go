@@ -256,13 +256,15 @@ func TestGraphCallersReadInCallsDirection(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "App.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "App.cs"),
 		[]byte("namespace N;\n"+
 			"class App {\n"+
 			"  void Outer() { Middle(); }\n"+
 			"  void Middle() { Target(); }\n"+
 			"  void Target() {}\n"+
-			"}\n"), 0o644)
+			"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -294,13 +296,15 @@ func TestGraphCalleesReadInCallsDirection(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "App.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "App.cs"),
 		[]byte("namespace N;\n"+
 			"class App {\n"+
 			"  void Outer() { Middle(); }\n"+
 			"  void Middle() { Target(); }\n"+
 			"  void Target() {}\n"+
-			"}\n"), 0o644)
+			"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -319,10 +323,12 @@ func TestGraphImplementations(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "Greet.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "Greet.cs"),
 		[]byte("namespace N;\ninterface IGreeter { string Greet(); }\n"+
 			"class EnglishGreeter : IGreeter { public string Greet() => \"hi\"; }\n"+
-			"class FrenchGreeter : IGreeter { public string Greet() => \"salut\"; }\n"), 0o644)
+			"class FrenchGreeter : IGreeter { public string Greet() => \"salut\"; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
