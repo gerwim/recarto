@@ -1560,3 +1560,42 @@ func TestSyncWireOmitsLocalFieldsAnd1100Compat(t *testing.T) {
 		t.Fatalf("legacy apply lost local votes: %+v", got)
 	}
 }
+
+func TestSyncCRDTNewerAliasAddedRefUpdatesSearchTextAndFTS(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
+
+	id, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Body: "always retry idempotent operations on timeout",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := syncwire.Record{
+		ID: "alias-ref-1", Kind: string(KindLearning),
+		Body: "always retry idempotent operations on timeout!", CreatedAt: 2000, UpdatedAt: 2000,
+	}
+	if out, canon, err := e.SyncApply(ctx, rec); err != nil || out != SyncReinforced || canon != id {
+		t.Fatalf("setup: out=%v canon=%s err=%v", out, canon, err)
+	}
+
+	rec.UpdatedAt = 3000
+	rec.Refs = []syncwire.Ref{{Type: "file", Value: "addedrefuniquetoken.go"}}
+	if out, _, err := e.SyncApply(ctx, rec); err != nil || out != SyncReinforced {
+		t.Fatalf("update: out=%v err=%v", out, err)
+	}
+	r, err := e.GetByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.SearchText, "addedrefuniquetoken") {
+		t.Fatalf("canonical SearchText omits newly synced anchor: %q", r.SearchText)
+	}
+	var n int
+	if err := e.st.DB.QueryRow(`SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'addedrefuniquetoken'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("new anchor lexical candidates = %d, want 1", n)
+	}
+}

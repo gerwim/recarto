@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -78,6 +79,34 @@ func newSharedServer(t *testing.T) *http.Client {
 	srv := syncserver.New("s3cret", filepath.Join(t.TempDir(), "serverdata"))
 	t.Cleanup(func() { _ = srv.Close() })
 	return unixHTTPClient(t, srv.Handler())
+}
+
+type handlerRoundTripper struct {
+	h http.Handler
+}
+
+func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.h.ServeHTTP(rec, req)
+	return rec.Result(), nil
+}
+
+func newInProcessServer(t *testing.T) *http.Client {
+	t.Helper()
+	srv := syncserver.New("s3cret", filepath.Join(t.TempDir(), "serverdata"))
+	t.Cleanup(func() { _ = srv.Close() })
+	return &http.Client{Transport: handlerRoundTripper{h: srv.Handler()}}
+}
+
+func newFakeMachine(t *testing.T, clk clock.Clock) *machine {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	eng := memory.New(st, ledger.New(st), clk)
+	return &machine{eng: eng, st: st}
 }
 
 func TestTwoMachinesConvergeOnRecordedMemory(t *testing.T) {
@@ -415,13 +444,14 @@ func TestRepoKeyDisabledWithoutRootCommitOrOverride(t *testing.T) {
 }
 
 func TestMicroVMDisputeConvergenceAndBootstrap(t *testing.T) {
-	httpClient := newSharedServer(t)
+	httpClient := newInProcessServer(t)
 	repoKey := "repo-microvm-dispute"
+	clk := clock.NewFake(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
 
-	origin := newMachine(t)
-	vm1 := newMachine(t)
-	vm2 := newMachine(t)
-	vm3 := newMachine(t)
+	origin := newFakeMachine(t, clk)
+	vm1 := newFakeMachine(t, clk)
+	vm2 := newFakeMachine(t, clk)
+	vm3 := newFakeMachine(t, clk)
 
 	syncOrigin := origin.syncer(t, httpClient, repoKey)
 	syncVM1 := vm1.syncer(t, httpClient, repoKey)

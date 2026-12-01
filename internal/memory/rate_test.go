@@ -365,3 +365,67 @@ func TestRateDisputeAutoArchiveAndRestore(t *testing.T) {
 		t.Fatalf("ListDisputed = %+v, want [%s]", disputed, pinID)
 	}
 }
+
+func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
+	ctx := context.Background()
+	origin, _, _ := newTestEngineWithFakeClock(t)
+	peer, _, _ := newTestEngineWithFakeClock(t)
+
+	// 1) Engine.Rate inline replacement under frozen clock.
+	id, _, _, err := origin.Record(ctx, NewMemory{
+		Kind: KindDecision, Body: "always pass timeout flag when running integration tests in ci pipeline",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := origin.GetByID(ctx, id)
+	if _, _, err := peer.SyncApply(ctx, ToWireRecord(before)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := origin.Rate(ctx, RateInput{
+		ID: id, SessionID: "s1", Verdict: VerdictOutdated, Reason: "pipeline changed",
+		Replacement: &RateReplacement{Body: "always pass timeout flag when running integration tests in local pipeline"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := origin.PendingPush(ctx)
+	for _, item := range pending {
+		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, _ := peer.GetByID(ctx, id)
+	if after.Status != "superseded" || after.SupersededBy != res.ReplacementID {
+		t.Fatalf("peer target remains status=%s superseded_by=%q (before=%d after=%d)",
+			after.Status, after.SupersededBy, before.UpdatedAt, after.UpdatedAt)
+	}
+
+	// 2) record_memory(supersedes_id=...) under frozen clock.
+	id2, _, _, err := origin.Record(ctx, NewMemory{
+		Kind: KindLearning, Body: "use legacy flag foo when building target",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before2, _ := origin.GetByID(ctx, id2)
+	if _, _, err := peer.SyncApply(ctx, ToWireRecord(before2)); err != nil {
+		t.Fatal(err)
+	}
+	repID2, _, _, err := origin.Record(ctx, NewMemory{
+		Kind: KindLearning, Body: "use modern flag bar when building target", SupersedesID: id2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending2, _ := origin.PendingPush(ctx)
+	for _, item := range pending2 {
+		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after2, _ := peer.GetByID(ctx, id2)
+	if after2.Status != "superseded" || after2.SupersededBy != repID2 {
+		t.Fatalf("peer target2 remains status=%s superseded_by=%q", after2.Status, after2.SupersededBy)
+	}
+}

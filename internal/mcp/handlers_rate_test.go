@@ -158,3 +158,76 @@ func TestRateMemoryHandlerBatchAndStores(t *testing.T) {
 		t.Fatalf("caveat = %q", recalled.Memories[0].Caveat)
 	}
 }
+
+func TestRateMemoryExplicitEmptyRefsAndPartialBatchSync(t *testing.T) {
+	ctx := context.Background()
+	a := newWorkspaceApp(t, "main")
+	a.SyncTrigger = make(chan struct{}, 2)
+
+	// 1) Explicit empty ref arrays clear inherited anchors (whereas nil inherits).
+	id, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind: memory.KindLearning, Body: "old instruction with a stale anchor",
+		Refs: []memory.Ref{{Type: memory.RefFile, Value: "stale.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := rateMemory(ctx, a, "mcp:s1", RateMemoryInput{
+		Items: []RateMemoryItemInput{{
+			ID: id, Verdict: "outdated", Reason: "anchor removed",
+			Replacement: &RateReplacementInput{
+				Body:    "updated instruction without anchors",
+				Files:   []string{},
+				Symbols: []string{},
+				Tags:    []string{},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := a.Engine.GetByID(ctx, out.Results[0].ReplacementID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Refs) != 0 {
+		t.Fatalf("explicit empty refs inherited stale refs: %+v", rep.Refs)
+	}
+	// Drain SyncTrigger from the first call.
+	select {
+	case <-a.SyncTrigger:
+	default:
+		t.Fatal("expected SyncTrigger from replacement")
+	}
+
+	// 2) Earlier committed vote still triggers SignalSync when a later batch item fails.
+	vID, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind: memory.KindLearning, Body: "unique valid first batch row",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneID, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind: memory.KindTodo, Body: "unique completed task row",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.DB.Exec(`UPDATE memories SET status='done' WHERE id=?`, doneID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = rateMemory(ctx, a, "mcp:s1", RateMemoryInput{
+		Items: []RateMemoryItemInput{
+			{ID: vID, Verdict: "verified"},
+			{ID: doneID, Verdict: "outdated", Reason: "done", Replacement: &RateReplacementInput{Body: "a replacement"}},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error replacing done memory")
+	}
+	select {
+	case <-a.SyncTrigger:
+	default:
+		t.Fatal("committed first vote did not trigger background sync after later batch error")
+	}
+}

@@ -339,13 +339,13 @@ func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 	if txErr := e.st.WriteTx(ctx, func(c store.Conn) error {
 		var targetKind, searchText, branch, status, supersededBy string
 		var pinned, disputeArchived int
-		var archivedEpoch, lastUsedEpoch int64
+		var targetUpdatedAt, archivedEpoch, lastUsedEpoch int64
 		err := c.QueryRowContext(ctx,
 			`SELECT kind, search_text, COALESCE(branch,''), status, COALESCE(superseded_by,''),
-			        pinned, dispute_archived, archived_epoch, last_used_epoch
+			        pinned, dispute_archived, updated_at, archived_epoch, last_used_epoch
 			   FROM memories WHERE id = ?`, in.ID).Scan(
 			&targetKind, &searchText, &branch, &status, &supersededBy,
-			&pinned, &disputeArchived, &archivedEpoch, &lastUsedEpoch)
+			&pinned, &disputeArchived, &targetUpdatedAt, &archivedEpoch, &lastUsedEpoch)
 		if errors.Is(err, sql.ErrNoRows) {
 			res = RateResult{ID: in.ID, Action: RateActionNotFound}
 			return nil
@@ -431,6 +431,7 @@ func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 			set := shingleSet(nm.Body)
 			bands := bandHashes(minHashSignature(set))
 			sim := simHash64(set)
+			supersededAt := max(now, targetUpdatedAt+1)
 			if err := e.insert(ctx, c, newID, nm, repSearchText, sim, bands, now); err != nil {
 				return err
 			}
@@ -449,7 +450,7 @@ func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 				        dispute_reason = ?,
 				        active_dispute_count = ?
 				  WHERE id = ?`,
-				newID, now,
+				newID, supersededAt,
 				derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
 				derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
 				derived.ActiveDisputeCount, in.ID); err != nil {
@@ -458,10 +459,7 @@ func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 			if err := e.lex.Delete(ctx, c, in.ID); err != nil {
 				return err
 			}
-			dirtyAt := now
-			if at > dirtyAt {
-				dirtyAt = at
-			}
+			dirtyAt := max(supersededAt, at)
 			if err := e.markDirty(ctx, c, newID, dirtyAt); err != nil {
 				return err
 			}

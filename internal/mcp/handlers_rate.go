@@ -134,15 +134,20 @@ func rateMemory(ctx context.Context, a *app.App, sessionID string, in RateMemory
 
 	results := make([]RateMemoryItemOutput, 0, len(in.Items))
 	mutated := false
+	defer func() {
+		if mutated {
+			a.SignalSync()
+		}
+	}()
 	for _, item := range in.Items {
 		var itemRes memory.RateResult
 		found := false
 		for _, st := range targets {
 			var rep *memory.RateReplacement
 			if item.Replacement != nil {
-				inheritRefs := len(item.Replacement.Files) == 0 &&
-					len(item.Replacement.Symbols) == 0 &&
-					len(item.Replacement.Tags) == 0
+				inheritRefs := item.Replacement.Files == nil &&
+					item.Replacement.Symbols == nil &&
+					item.Replacement.Tags == nil
 				var refs []memory.Ref
 				if !inheritRefs {
 					refs = refsFrom(st.worktree, item.Replacement.Files, item.Replacement.Symbols, item.Replacement.Tags)
@@ -199,8 +204,5 @@ func rateMemory(ctx context.Context, a *app.App, sessionID string, in RateMemory
 		results = append(results, out)
 	}
 
-	if mutated {
-		a.SignalSync()
-	}
 	return RateMemoryOutput{Results: results}, nil
 }

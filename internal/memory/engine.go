@@ -83,7 +83,7 @@ func (e *Engine) insert(ctx context.Context, c store.Conn, id string, nm NewMemo
 	}
 	if nm.SupersedesID != "" {
 		if _, err := c.ExecContext(ctx,
-			`UPDATE memories SET status='superseded', superseded_by=?, updated_at=?
+			`UPDATE memories SET status='superseded', superseded_by=?, updated_at=MAX(updated_at + 1, ?)
 			  WHERE id=? AND status='active'`, id, now, nm.SupersedesID); err != nil {
 			return err
 		}

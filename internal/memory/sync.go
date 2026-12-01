@@ -425,19 +425,18 @@ func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetI
 	curDA := curDAInt != 0
 
 	changed := false
-	if doReinforce {
-		changed = true
-		if err := e.reinforce(ctx, c, targetID, nm, now); err != nil {
-			return false, err
-		}
-	}
-
 	refsChanged, err := unionRefsTx(ctx, c, targetID, rec.Refs)
 	if err != nil {
 		return false, err
 	}
 	if refsChanged {
 		changed = true
+	}
+	if doReinforce {
+		changed = true
+		if err := e.reinforce(ctx, c, targetID, nm, now); err != nil {
+			return false, err
+		}
 	}
 
 	newPinned := curPinned || rec.Pinned
