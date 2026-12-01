@@ -237,18 +237,8 @@ func TestRateInlineReplacementNearDupAndInheritance(t *testing.T) {
 	}
 }
 
-func TestRateDisputeAutoArchiveAndRestore(t *testing.T) {
-	ctx := context.Background()
-	e, st, clk := newTestEngineWithFakeClock(t)
-
-	id, _, _, err := e.Record(ctx, NewMemory{
-		Kind: KindLearning, Title: "dispute target", Body: "unique_token_dispute_target_xyz", Author: "t", Source: "cli",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Invalid threshold falls back to 2.
+func assertDisputeThresholdDefaults(t *testing.T) {
+	t.Helper()
 	t.Setenv("RECARTO_DISPUTE_ARCHIVE_THRESHOLD", "0")
 	if got := DisputeArchiveThreshold(); got != 2 {
 		t.Fatalf("DisputeArchiveThreshold = %d, want 2", got)
@@ -258,54 +248,21 @@ func TestRateDisputeAutoArchiveAndRestore(t *testing.T) {
 		t.Fatalf("DisputeArchiveThreshold = %d, want 2", got)
 	}
 	t.Setenv("RECARTO_DISPUTE_ARCHIVE_THRESHOLD", "")
+}
 
-	// 1st dispute -> active, disputed.
-	r1, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s1", Verdict: VerdictOutdated, Reason: "stale v1"})
-	if err != nil || r1.Action != RateActionDisputed || r1.ActiveDisputes != 1 || r1.DisputeThreshold != 2 {
-		t.Fatalf("r1 = %+v, err = %v", r1, err)
+func assertFTSRowCount(t *testing.T, st *store.Store, id string, want int) {
+	t.Helper()
+	var n int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?`, id).Scan(&n); err != nil {
+		t.Fatal(err)
 	}
+	if n != want {
+		t.Fatalf("ftsCount(%s) = %d, want %d", id, n, want)
+	}
+}
 
-	// 2nd distinct session dispute -> auto_archived, removed from FTS.
-	clk.Advance(time.Second)
-	r2, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s2", Verdict: VerdictIncorrect, Reason: "wrong behavior"})
-	if err != nil || r2.Action != RateActionAutoArchived {
-		t.Fatalf("r2 = %+v, err = %v", r2, err)
-	}
-	rec, _ := e.GetByID(ctx, id)
-	if rec.Status != "archived" || !rec.DisputeArchived {
-		t.Fatalf("status=%s dispute_archived=%v", rec.Status, rec.DisputeArchived)
-	}
-	var ftsCount int
-	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?`, id).Scan(&ftsCount); err != nil || ftsCount != 0 {
-		t.Fatalf("ftsCount = %d, want 0", ftsCount)
-	}
-
-	// Changing one disputing session to noisy drops active disputes to 1 < 2 -> restored & re-indexed.
-	clk.Advance(time.Second)
-	r3, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s2", Verdict: VerdictNoisy})
-	if err != nil || r3.Action != RateActionRestored {
-		t.Fatalf("r3 = %+v, err = %v", r3, err)
-	}
-	rec, _ = e.GetByID(ctx, id)
-	if rec.Status != "active" || rec.DisputeArchived || rec.ActiveDisputeCount != 1 {
-		t.Fatalf("after restore: status=%s da=%v active=%d", rec.Status, rec.DisputeArchived, rec.ActiveDisputeCount)
-	}
-	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?`, id).Scan(&ftsCount); err != nil || ftsCount != 1 {
-		t.Fatalf("ftsCount after restore = %d, want 1", ftsCount)
-	}
-
-	// Verified heals remaining dispute.
-	clk.Advance(time.Second)
-	r4, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s3", Verdict: VerdictVerified})
-	if err != nil || r4.Action != RateActionVerified {
-		t.Fatalf("r4 = %+v, err = %v", r4, err)
-	}
-	rec, _ = e.GetByID(ctx, id)
-	if rec.ActiveDisputeCount != 0 || rec.DisputedAt != 0 || rec.DisputeReason != "" {
-		t.Fatalf("expected healed dispute, got active=%d at=%d reason=%q", rec.ActiveDisputeCount, rec.DisputedAt, rec.DisputeReason)
-	}
-
-	// Threshold > 16 (e.g. 20) works cleanly.
+func assertHighThresholdAutoArchive(t *testing.T, ctx context.Context, e *Engine, clk *clock.Fake, id string) {
+	t.Helper()
 	t.Setenv("RECARTO_DISPUTE_ARCHIVE_THRESHOLD", "20")
 	for i := 0; i < 19; i++ {
 		clk.Advance(time.Millisecond)
@@ -319,8 +276,10 @@ func TestRateDisputeAutoArchiveAndRestore(t *testing.T) {
 	if err != nil || r20.Action != RateActionAutoArchived {
 		t.Fatalf("20th dispute: %+v, err=%v", r20, err)
 	}
+}
 
-	// Pinned memories never auto-archive.
+func assertPinnedDisputeImmunity(t *testing.T, ctx context.Context, e *Engine) string {
+	t.Helper()
 	t.Setenv("RECARTO_DISPUTE_ARCHIVE_THRESHOLD", "2")
 	pinID, _, _, err := e.Record(ctx, NewMemory{
 		Kind: KindPreference, Title: "pinned", Body: "pinned rule", Pinned: true, Author: "t", Source: "cli",
@@ -338,8 +297,11 @@ func TestRateDisputeAutoArchiveAndRestore(t *testing.T) {
 	if pinRec.Status != "active" || pinRec.ActiveDisputeCount != 2 {
 		t.Fatalf("pinned rec status=%s active=%d", pinRec.Status, pinRec.ActiveDisputeCount)
 	}
+	return pinID
+}
 
-	// Compaction-archived (dispute_archived=0) is never auto-restored by verified.
+func assertCompactionArchivedNotRestored(t *testing.T, ctx context.Context, e *Engine, st *store.Store) {
+	t.Helper()
 	compID, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Title: "comp", Body: "compacted", Author: "t", Source: "cli"})
 	if err != nil {
 		t.Fatal(err)
@@ -347,22 +309,94 @@ func TestRateDisputeAutoArchiveAndRestore(t *testing.T) {
 	if _, err := st.DB.Exec(`UPDATE memories SET status = 'archived', dispute_archived = 0 WHERE id = ?`, compID); err != nil {
 		t.Fatal(err)
 	}
-	rv, err := e.Rate(ctx, RateInput{ID: compID, SessionID: "s1", Verdict: VerdictVerified})
-	if err != nil || rv.Action != RateActionVerified {
+	if rv, err := e.Rate(ctx, RateInput{ID: compID, SessionID: "s1", Verdict: VerdictVerified}); err != nil || rv.Action != RateActionVerified {
 		t.Fatalf("compacted verify: %+v, err=%v", rv, err)
 	}
 	compRec, _ := e.GetByID(ctx, compID)
 	if compRec.Status != "archived" {
 		t.Fatalf("compaction-archived status = %s, want archived", compRec.Status)
 	}
+}
 
-	// ListDisputed returns only active disputed memories (here pinID).
+func TestRateDisputeAutoArchiveAndRestore(t *testing.T) {
+	ctx := context.Background()
+	e, st, clk := newTestEngineWithFakeClock(t)
+
+	id, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "dispute target", Body: "unique_token_dispute_target_xyz", Author: "t", Source: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertDisputeThresholdDefaults(t)
+
+	// 1st dispute -> active, disputed.
+	r1, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s1", Verdict: VerdictOutdated, Reason: "stale v1"})
+	if err != nil || r1.Action != RateActionDisputed || r1.ActiveDisputes != 1 || r1.DisputeThreshold != 2 {
+		t.Fatalf("r1 = %+v, err = %v", r1, err)
+	}
+
+	// 2nd distinct session dispute -> auto_archived, removed from FTS.
+	clk.Advance(time.Second)
+	if r2, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s2", Verdict: VerdictIncorrect, Reason: "wrong behavior"}); err != nil || r2.Action != RateActionAutoArchived {
+		t.Fatalf("r2 = %+v, err = %v", r2, err)
+	}
+	if rec, _ := e.GetByID(ctx, id); rec.Status != "archived" || !rec.DisputeArchived {
+		t.Fatalf("status=%s dispute_archived=%v", rec.Status, rec.DisputeArchived)
+	}
+	assertFTSRowCount(t, st, id, 0)
+
+	// Changing one disputing session to noisy drops active disputes to 1 < 2 -> restored & re-indexed.
+	clk.Advance(time.Second)
+	if r3, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s2", Verdict: VerdictNoisy}); err != nil || r3.Action != RateActionRestored {
+		t.Fatalf("r3 = %+v, err = %v", r3, err)
+	}
+	if rec, _ := e.GetByID(ctx, id); rec.Status != "active" || rec.DisputeArchived || rec.ActiveDisputeCount != 1 {
+		t.Fatalf("after restore: status=%s da=%v active=%d", rec.Status, rec.DisputeArchived, rec.ActiveDisputeCount)
+	}
+	assertFTSRowCount(t, st, id, 1)
+
+	// Verified heals remaining dispute.
+	clk.Advance(time.Second)
+	if r4, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s3", Verdict: VerdictVerified}); err != nil || r4.Action != RateActionVerified {
+		t.Fatalf("r4 = %+v, err = %v", r4, err)
+	}
+	if rec, _ := e.GetByID(ctx, id); rec.ActiveDisputeCount != 0 || rec.DisputedAt != 0 || rec.DisputeReason != "" {
+		t.Fatalf("expected healed dispute, got active=%d at=%d reason=%q", rec.ActiveDisputeCount, rec.DisputedAt, rec.DisputeReason)
+	}
+
+	assertHighThresholdAutoArchive(t, ctx, e, clk, id)
+	pinID := assertPinnedDisputeImmunity(t, ctx, e)
+	assertCompactionArchivedNotRestored(t, ctx, e, st)
+
 	disputed, err := e.ListDisputed(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(disputed) != 1 || disputed[0].ID != pinID {
 		t.Fatalf("ListDisputed = %+v, want [%s]", disputed, pinID)
+	}
+}
+
+func pushAllAndAssertSuperseded(t *testing.T, ctx context.Context, origin, peer *Engine, targetID, repID string, minUpdatedAt int64) {
+	t.Helper()
+	pending, err := origin.PendingPush(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range pending {
+		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := peer.GetByID(ctx, targetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != "superseded" || after.SupersededBy != repID || after.UpdatedAt <= minUpdatedAt {
+		t.Fatalf("peer target %s = status:%s superseded_by:%q updated_at:%d (want > %d, rep %s)",
+			targetID, after.Status, after.SupersededBy, after.UpdatedAt, minUpdatedAt, repID)
 	}
 }
 
@@ -389,17 +423,7 @@ func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending, _ := origin.PendingPush(ctx)
-	for _, item := range pending {
-		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
-			t.Fatal(err)
-		}
-	}
-	after, _ := peer.GetByID(ctx, id)
-	if after.Status != "superseded" || after.SupersededBy != res.ReplacementID {
-		t.Fatalf("peer target remains status=%s superseded_by=%q (before=%d after=%d)",
-			after.Status, after.SupersededBy, before.UpdatedAt, after.UpdatedAt)
-	}
+	pushAllAndAssertSuperseded(t, ctx, origin, peer, id, res.ReplacementID, before.UpdatedAt)
 
 	// 2) record_memory(supersedes_id=...) under frozen clock.
 	id2, _, _, err := origin.Record(ctx, NewMemory{
@@ -418,16 +442,7 @@ func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending2, _ := origin.PendingPush(ctx)
-	for _, item := range pending2 {
-		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
-			t.Fatal(err)
-		}
-	}
-	after2, _ := peer.GetByID(ctx, id2)
-	if after2.Status != "superseded" || after2.SupersededBy != repID2 {
-		t.Fatalf("peer target2 remains status=%s superseded_by=%q", after2.Status, after2.SupersededBy)
-	}
+	pushAllAndAssertSuperseded(t, ctx, origin, peer, id2, repID2, before2.UpdatedAt)
 
 	// 3) Engine.Rate inline replacement when target's updated_at is ahead of local clock.
 	futureAt := origin.clk.Now().UnixMilli() + 60_000
@@ -450,17 +465,7 @@ func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending3, _ := origin.PendingPush(ctx)
-	for _, item := range pending3 {
-		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
-			t.Fatal(err)
-		}
-	}
-	after3, _ := peer.GetByID(ctx, skewRateID)
-	if after3.Status != "superseded" || after3.SupersededBy != res3.ReplacementID || after3.UpdatedAt <= futureAt {
-		t.Fatalf("clock-skew Rate target = status:%s superseded_by:%q updated_at:%d (want > %d)",
-			after3.Status, after3.SupersededBy, after3.UpdatedAt, futureAt)
-	}
+	pushAllAndAssertSuperseded(t, ctx, origin, peer, skewRateID, res3.ReplacementID, futureAt)
 
 	// 4) Engine.Record(SupersedesID) when target's updated_at is ahead of local clock.
 	skewRecID := "skew-record-target"
@@ -481,15 +486,5 @@ func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending4, _ := origin.PendingPush(ctx)
-	for _, item := range pending4 {
-		if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
-			t.Fatal(err)
-		}
-	}
-	after4, _ := peer.GetByID(ctx, skewRecID)
-	if after4.Status != "superseded" || after4.SupersededBy != repID4 || after4.UpdatedAt <= futureAt {
-		t.Fatalf("clock-skew Record target = status:%s superseded_by:%q updated_at:%d (want > %d)",
-			after4.Status, after4.SupersededBy, after4.UpdatedAt, futureAt)
-	}
+	pushAllAndAssertSuperseded(t, ctx, origin, peer, skewRecID, repID4, futureAt)
 }

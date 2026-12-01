@@ -68,8 +68,8 @@ func Graph(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 			return err
 		}
 		if len(res) == 0 {
-			fmt.Fprintln(w, "(no matches)")
-			return nil
+			_, err := fmt.Fprintln(w, "(no matches)")
+			return err
 		}
 		for _, r := range res {
 			fmt.Fprintf(w, "• [%s] %s  %s:%d\n", r.Kind, r.QualifiedName, r.Path, r.Line)
@@ -184,7 +184,9 @@ func Graph(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 			if n := counts[line]; n > 1 {
 				line += fmt.Sprintf("  (×%d)", n)
 			}
-			fmt.Fprintln(w, line)
+			if _, err := fmt.Fprintln(w, line); err != nil {
+				return err
+			}
 		}
 		if dir == "callers" && anyCaller && allTest {
 			fmt.Fprintf(w, "note: every caller shown is test code — production may reach %s through a wrapper or sibling API; try `graph refs %s` for non-test references.\n", leafName(sym), leafName(sym))
@@ -244,8 +246,8 @@ func Graph(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 			return err
 		}
 		if len(rels) == 0 {
-			fmt.Fprintln(w, "(no matches)")
-			return nil
+			_, err := fmt.Fprintln(w, "(no matches)")
+			return err
 		}
 		for _, r := range rels {
 			loc := r.Path

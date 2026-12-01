@@ -304,32 +304,257 @@ func writeVotesTx(ctx context.Context, c store.Conn, memoryID string, votes map[
 	return nil
 }
 
-// Rate records or updates a session's verdict for a memory, optionally
-// atomically replacing it when verdict is outdated or incorrect.
-func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
+type rateTarget struct {
+	kind            string
+	searchText      string
+	branch          string
+	status          string
+	supersededBy    string
+	pinned          bool
+	disputeArchived bool
+	updatedAt       int64
+	archivedEpoch   int64
+	lastUsedEpoch   int64
+}
+
+func validateRateInput(in RateInput) (string, error) {
 	if strings.TrimSpace(in.ID) == "" {
-		return RateResult{}, errors.New("memory id is required")
+		return "", errors.New("memory id is required")
 	}
 	if strings.TrimSpace(in.SessionID) == "" {
-		return RateResult{}, errors.New("session id is required")
+		return "", errors.New("session id is required")
 	}
 	if !in.Verdict.Valid() {
-		return RateResult{}, fmt.Errorf("invalid verdict %q: must be verified, noisy, outdated or incorrect", in.Verdict)
+		return "", fmt.Errorf("invalid verdict %q: must be verified, noisy, outdated or incorrect", in.Verdict)
 	}
 	reason := strings.TrimSpace(in.Reason)
 	if in.Verdict.IsDispute() && reason == "" {
-		return RateResult{}, fmt.Errorf("reason is required for %s verdict", in.Verdict)
+		return "", fmt.Errorf("reason is required for %s verdict", in.Verdict)
 	}
 	if in.Replacement != nil {
 		if !in.Verdict.IsDispute() {
-			return RateResult{}, fmt.Errorf("replacement is only valid with outdated or incorrect verdicts")
+			return "", fmt.Errorf("replacement is only valid with outdated or incorrect verdicts")
 		}
 		if strings.TrimSpace(in.Replacement.Body) == "" {
-			return RateResult{}, errors.New("replacement body is required")
+			return "", errors.New("replacement body is required")
 		}
 		if in.Replacement.Kind != "" && !in.Replacement.Kind.Valid() {
-			return RateResult{}, errInvalidKind
+			return "", errInvalidKind
 		}
+	}
+	return reason, nil
+}
+
+func loadRateTargetTx(ctx context.Context, c store.Conn, id string) (rateTarget, bool, error) {
+	var t rateTarget
+	var pinned, disputeArchived int
+	err := c.QueryRowContext(ctx,
+		`SELECT kind, search_text, COALESCE(branch,''), status, COALESCE(superseded_by,''),
+		        pinned, dispute_archived, updated_at, archived_epoch, last_used_epoch
+		   FROM memories WHERE id = ?`, id).Scan(
+		&t.kind, &t.searchText, &t.branch, &t.status, &t.supersededBy,
+		&pinned, &disputeArchived, &t.updatedAt, &t.archivedEpoch, &t.lastUsedEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return rateTarget{}, false, nil
+	}
+	if err != nil {
+		return rateTarget{}, false, err
+	}
+	t.pinned = pinned != 0
+	t.disputeArchived = disputeArchived != 0
+	return t, true, nil
+}
+
+func rateIdempotentResult(in RateInput, target rateTarget, localVotes map[string]SessionVote, reason string, threshold int) (RateResult, bool) {
+	prev, hasPrev := localVotes[in.SessionID]
+	if !hasPrev || prev.Verdict != in.Verdict || prev.Reason != reason {
+		return RateResult{}, false
+	}
+	if in.Replacement == nil {
+		derived := deriveFeedback(localVotes)
+		return RateResult{
+			ID:               in.ID,
+			Action:           RateActionUnchanged,
+			ActiveDisputes:   derived.ActiveDisputeCount,
+			DisputeThreshold: threshold,
+			Pinned:           target.pinned,
+		}, true
+	}
+	if target.status == "superseded" {
+		return RateResult{
+			ID:            in.ID,
+			Action:        RateActionUnchanged,
+			ReplacementID: target.supersededBy,
+		}, true
+	}
+	return RateResult{}, false
+}
+
+func (e *Engine) rateWithReplacementTx(ctx context.Context, c store.Conn, in RateInput, target rateTarget, localVotes map[string]SessionVote, reason string, at, now int64) (RateResult, error) {
+	if target.status != "active" && target.status != "archived" {
+		return RateResult{}, fmt.Errorf("cannot replace memory %s with status %s", in.ID, target.status)
+	}
+	vote := SessionVote{SessionID: in.SessionID, Verdict: in.Verdict, Reason: reason, At: at}
+	localVotes[in.SessionID] = vote
+	if err := writeVotesTx(ctx, c, in.ID, map[string]SessionVote{in.SessionID: vote}); err != nil {
+		return RateResult{}, err
+	}
+	derived := deriveFeedback(localVotes)
+
+	kind := in.Replacement.Kind
+	if kind == "" {
+		kind = Kind(target.kind)
+	}
+	repPinned := in.Replacement.Pinned || kind == KindDoNotRepeat
+	refs := in.Replacement.Refs
+	if in.Replacement.InheritRefs {
+		var err error
+		refs, err = e.loadRefsTx(ctx, c, in.ID)
+		if err != nil {
+			return RateResult{}, err
+		}
+	}
+	repBranch := in.Replacement.Branch
+	if in.Replacement.Global || target.branch == "" {
+		repBranch = ""
+	}
+	nm := NewMemory{
+		Kind:         kind,
+		Title:        in.Replacement.Title,
+		Body:         in.Replacement.Body,
+		Refs:         refs,
+		Branch:       repBranch,
+		Worktree:     in.Replacement.Worktree,
+		Author:       in.Replacement.Author,
+		Source:       in.Replacement.Source,
+		Pinned:       repPinned,
+		SupersedesID: in.ID,
+	}
+	newID := ids.New()
+	repSearchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	set := shingleSet(nm.Body)
+	bands := bandHashes(minHashSignature(set))
+	sim := simHash64(set)
+	supersededAt := max(now, target.updatedAt+1)
+	if err := e.insert(ctx, c, newID, nm, repSearchText, sim, bands, now); err != nil {
+		return RateResult{}, err
+	}
+	if _, err := c.ExecContext(ctx,
+		`UPDATE memories
+		    SET status = 'superseded',
+		        superseded_by = ?,
+		        dispute_archived = 0,
+		        archived_epoch = 0,
+		        updated_at = ?,
+		        upvote_count = ?,
+		        noise_count = ?,
+		        downvote_count = ?,
+		        last_verified_at = ?,
+		        disputed_at = ?,
+		        dispute_reason = ?,
+		        active_dispute_count = ?
+		  WHERE id = ?`,
+		newID, supersededAt,
+		derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
+		derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
+		derived.ActiveDisputeCount, in.ID); err != nil {
+		return RateResult{}, err
+	}
+	if err := e.lex.Delete(ctx, c, in.ID); err != nil {
+		return RateResult{}, err
+	}
+	dirtyAt := max(supersededAt, at)
+	if err := e.markDirty(ctx, c, newID, dirtyAt); err != nil {
+		return RateResult{}, err
+	}
+	if err := e.markDirty(ctx, c, in.ID, dirtyAt); err != nil {
+		return RateResult{}, err
+	}
+	return RateResult{ID: in.ID, Action: RateActionSuperseded, ReplacementID: newID}, nil
+}
+
+func (e *Engine) rateVoteOnlyTx(ctx context.Context, c store.Conn, in RateInput, target rateTarget, localVotes map[string]SessionVote, reason string, at, now int64, threshold int) (RateResult, error) {
+	vote := SessionVote{SessionID: in.SessionID, Verdict: in.Verdict, Reason: reason, At: at}
+	localVotes[in.SessionID] = vote
+	if err := writeVotesTx(ctx, c, in.ID, map[string]SessionVote{in.SessionID: vote}); err != nil {
+		return RateResult{}, err
+	}
+	derived := deriveFeedback(localVotes)
+	newStatus, newDisputeArchived := reconcileDisputeStatus(target.status, target.pinned, target.disputeArchived, derived.ActiveDisputeCount, threshold)
+
+	epoch, err := getMetaInt(ctx, c, metaActivityEpoch, 1)
+	if err != nil {
+		return RateResult{}, err
+	}
+	newLastUsed := target.lastUsedEpoch
+	if in.Verdict == VerdictVerified {
+		newLastUsed = epoch
+	}
+	newArchivedEpoch := target.archivedEpoch
+	if target.status != "archived" && newStatus == "archived" {
+		newArchivedEpoch = epoch
+		if err := e.lex.Delete(ctx, c, in.ID); err != nil {
+			return RateResult{}, err
+		}
+	} else if target.status == "archived" && newStatus == "active" {
+		newArchivedEpoch = 0
+		if err := e.lex.Index(ctx, c, in.ID, target.searchText); err != nil {
+			return RateResult{}, err
+		}
+	}
+
+	if _, err := c.ExecContext(ctx,
+		`UPDATE memories
+		    SET status = ?,
+		        dispute_archived = ?,
+		        archived_epoch = ?,
+		        last_used_epoch = ?,
+		        upvote_count = ?,
+		        noise_count = ?,
+		        downvote_count = ?,
+		        last_verified_at = ?,
+		        disputed_at = ?,
+		        dispute_reason = ?,
+		        active_dispute_count = ?
+		  WHERE id = ?`,
+		newStatus, boolToInt(newDisputeArchived), newArchivedEpoch, newLastUsed,
+		derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
+		derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
+		derived.ActiveDisputeCount, in.ID); err != nil {
+		return RateResult{}, err
+	}
+
+	if err := e.markDirty(ctx, c, in.ID, max(now, at)); err != nil {
+		return RateResult{}, err
+	}
+
+	action := RateAction(in.Verdict)
+	switch {
+	case target.status != "archived" && newStatus == "archived":
+		action = RateActionAutoArchived
+	case target.status == "archived" && newStatus == "active":
+		action = RateActionRestored
+	case newStatus == "archived" && newDisputeArchived && in.Verdict.IsDispute():
+		action = RateActionAutoArchived
+	case in.Verdict.IsDispute():
+		action = RateActionDisputed
+	}
+
+	return RateResult{
+		ID:               in.ID,
+		Action:           action,
+		ActiveDisputes:   derived.ActiveDisputeCount,
+		DisputeThreshold: threshold,
+		Pinned:           target.pinned,
+	}, nil
+}
+
+// Rate records or updates a session's verdict for a memory, optionally
+// atomically replacing it when verdict is outdated or incorrect.
+func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
+	reason, err := validateRateInput(in)
+	if err != nil {
+		return RateResult{}, err
 	}
 
 	threshold := DisputeArchiveThreshold()
@@ -337,221 +562,34 @@ func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 	var res RateResult
 
 	if txErr := e.st.WriteTx(ctx, func(c store.Conn) error {
-		var targetKind, searchText, branch, status, supersededBy string
-		var pinned, disputeArchived int
-		var targetUpdatedAt, archivedEpoch, lastUsedEpoch int64
-		err := c.QueryRowContext(ctx,
-			`SELECT kind, search_text, COALESCE(branch,''), status, COALESCE(superseded_by,''),
-			        pinned, dispute_archived, updated_at, archived_epoch, last_used_epoch
-			   FROM memories WHERE id = ?`, in.ID).Scan(
-			&targetKind, &searchText, &branch, &status, &supersededBy,
-			&pinned, &disputeArchived, &targetUpdatedAt, &archivedEpoch, &lastUsedEpoch)
-		if errors.Is(err, sql.ErrNoRows) {
-			res = RateResult{ID: in.ID, Action: RateActionNotFound}
-			return nil
-		}
+		target, found, err := loadRateTargetTx(ctx, c, in.ID)
 		if err != nil {
 			return err
+		}
+		if !found {
+			res = RateResult{ID: in.ID, Action: RateActionNotFound}
+			return nil
 		}
 
 		localVotes, err := loadVotesTx(ctx, c, in.ID)
 		if err != nil {
 			return err
 		}
-		prev, hasPrev := localVotes[in.SessionID]
-		if hasPrev && prev.Verdict == in.Verdict && prev.Reason == reason {
-			if in.Replacement == nil {
-				derived := deriveFeedback(localVotes)
-				res = RateResult{
-					ID:               in.ID,
-					Action:           RateActionUnchanged,
-					ActiveDisputes:   derived.ActiveDisputeCount,
-					DisputeThreshold: threshold,
-					Pinned:           pinned != 0,
-				}
-				return nil
-			}
-			if status == "superseded" {
-				res = RateResult{
-					ID:            in.ID,
-					Action:        RateActionUnchanged,
-					ReplacementID: supersededBy,
-				}
-				return nil
-			}
-		}
-
-		at := now
-		if hasPrev && prev.At >= at {
-			at = prev.At + 1
-		}
-
-		if in.Replacement != nil {
-			if status != "active" && status != "archived" {
-				return fmt.Errorf("cannot replace memory %s with status %s", in.ID, status)
-			}
-
-			vote := SessionVote{SessionID: in.SessionID, Verdict: in.Verdict, Reason: reason, At: at}
-			localVotes[in.SessionID] = vote
-			if err := writeVotesTx(ctx, c, in.ID, map[string]SessionVote{in.SessionID: vote}); err != nil {
-				return err
-			}
-			derived := deriveFeedback(localVotes)
-
-			kind := in.Replacement.Kind
-			if kind == "" {
-				kind = Kind(targetKind)
-			}
-			repPinned := in.Replacement.Pinned || kind == KindDoNotRepeat
-			refs := in.Replacement.Refs
-			if in.Replacement.InheritRefs {
-				refs, err = e.loadRefsTx(ctx, c, in.ID)
-				if err != nil {
-					return err
-				}
-			}
-			repBranch := in.Replacement.Branch
-			if in.Replacement.Global || branch == "" {
-				repBranch = ""
-			}
-			nm := NewMemory{
-				Kind:         kind,
-				Title:        in.Replacement.Title,
-				Body:         in.Replacement.Body,
-				Refs:         refs,
-				Branch:       repBranch,
-				Worktree:     in.Replacement.Worktree,
-				Author:       in.Replacement.Author,
-				Source:       in.Replacement.Source,
-				Pinned:       repPinned,
-				SupersedesID: in.ID,
-			}
-			newID := ids.New()
-			repSearchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
-			set := shingleSet(nm.Body)
-			bands := bandHashes(minHashSignature(set))
-			sim := simHash64(set)
-			supersededAt := max(now, targetUpdatedAt+1)
-			if err := e.insert(ctx, c, newID, nm, repSearchText, sim, bands, now); err != nil {
-				return err
-			}
-			if _, err := c.ExecContext(ctx,
-				`UPDATE memories
-				    SET status = 'superseded',
-				        superseded_by = ?,
-				        dispute_archived = 0,
-				        archived_epoch = 0,
-				        updated_at = ?,
-				        upvote_count = ?,
-				        noise_count = ?,
-				        downvote_count = ?,
-				        last_verified_at = ?,
-				        disputed_at = ?,
-				        dispute_reason = ?,
-				        active_dispute_count = ?
-				  WHERE id = ?`,
-				newID, supersededAt,
-				derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
-				derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
-				derived.ActiveDisputeCount, in.ID); err != nil {
-				return err
-			}
-			if err := e.lex.Delete(ctx, c, in.ID); err != nil {
-				return err
-			}
-			dirtyAt := max(supersededAt, at)
-			if err := e.markDirty(ctx, c, newID, dirtyAt); err != nil {
-				return err
-			}
-			if err := e.markDirty(ctx, c, in.ID, dirtyAt); err != nil {
-				return err
-			}
-			res = RateResult{
-				ID:            in.ID,
-				Action:        RateActionSuperseded,
-				ReplacementID: newID,
-			}
+		if idem, ok := rateIdempotentResult(in, target, localVotes, reason, threshold); ok {
+			res = idem
 			return nil
 		}
 
-		vote := SessionVote{SessionID: in.SessionID, Verdict: in.Verdict, Reason: reason, At: at}
-		localVotes[in.SessionID] = vote
-		if err := writeVotesTx(ctx, c, in.ID, map[string]SessionVote{in.SessionID: vote}); err != nil {
+		at := now
+		if prev, hasPrev := localVotes[in.SessionID]; hasPrev && prev.At >= at {
+			at = prev.At + 1
+		}
+		if in.Replacement != nil {
+			res, err = e.rateWithReplacementTx(ctx, c, in, target, localVotes, reason, at, now)
 			return err
 		}
-		derived := deriveFeedback(localVotes)
-		newStatus, newDisputeArchived := reconcileDisputeStatus(status, pinned != 0, disputeArchived != 0, derived.ActiveDisputeCount, threshold)
-
-		epoch, err := getMetaInt(ctx, c, metaActivityEpoch, 1)
-		if err != nil {
-			return err
-		}
-		newLastUsed := lastUsedEpoch
-		if in.Verdict == VerdictVerified {
-			newLastUsed = epoch
-		}
-		newArchivedEpoch := archivedEpoch
-		if status != "archived" && newStatus == "archived" {
-			newArchivedEpoch = epoch
-			if err := e.lex.Delete(ctx, c, in.ID); err != nil {
-				return err
-			}
-		} else if status == "archived" && newStatus == "active" {
-			newArchivedEpoch = 0
-			if err := e.lex.Index(ctx, c, in.ID, searchText); err != nil {
-				return err
-			}
-		}
-
-		if _, err := c.ExecContext(ctx,
-			`UPDATE memories
-			    SET status = ?,
-			        dispute_archived = ?,
-			        archived_epoch = ?,
-			        last_used_epoch = ?,
-			        upvote_count = ?,
-			        noise_count = ?,
-			        downvote_count = ?,
-			        last_verified_at = ?,
-			        disputed_at = ?,
-			        dispute_reason = ?,
-			        active_dispute_count = ?
-			  WHERE id = ?`,
-			newStatus, boolToInt(newDisputeArchived), newArchivedEpoch, newLastUsed,
-			derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
-			derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
-			derived.ActiveDisputeCount, in.ID); err != nil {
-			return err
-		}
-
-		dirtyAt := now
-		if at > dirtyAt {
-			dirtyAt = at
-		}
-		if err := e.markDirty(ctx, c, in.ID, dirtyAt); err != nil {
-			return err
-		}
-
-		action := RateAction(in.Verdict)
-		switch {
-		case status != "archived" && newStatus == "archived":
-			action = RateActionAutoArchived
-		case status == "archived" && newStatus == "active":
-			action = RateActionRestored
-		case newStatus == "archived" && newDisputeArchived && in.Verdict.IsDispute():
-			action = RateActionAutoArchived
-		case in.Verdict.IsDispute():
-			action = RateActionDisputed
-		}
-
-		res = RateResult{
-			ID:               in.ID,
-			Action:           action,
-			ActiveDisputes:   derived.ActiveDisputeCount,
-			DisputeThreshold: threshold,
-			Pinned:           pinned != 0,
-		}
-		return nil
+		res, err = e.rateVoteOnlyTx(ctx, c, in, target, localVotes, reason, at, now, threshold)
+		return err
 	}); txErr != nil {
 		return RateResult{}, txErr
 	}

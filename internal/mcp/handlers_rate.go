@@ -73,63 +73,124 @@ func rateMemorySchema(sv app.Served) *jsonschema.Schema {
 	return s
 }
 
+type rateStoreTarget struct {
+	eng      *memory.Engine
+	branch   string
+	worktree string
+}
+
+func validateRateBatch(a *app.App, items []RateMemoryItemInput) error {
+	for i, item := range items {
+		if strings.TrimSpace(item.ID) == "" {
+			return fmt.Errorf("items[%d]: id is required", i)
+		}
+		v := memory.Verdict(item.Verdict)
+		if !v.Valid() {
+			return fmt.Errorf("items[%d]: invalid verdict %q (must be verified, noisy, outdated or incorrect)", i, item.Verdict)
+		}
+		if v.IsDispute() && strings.TrimSpace(item.Reason) == "" {
+			return fmt.Errorf("items[%d]: reason is required for %s verdict", i, item.Verdict)
+		}
+		if item.Replacement == nil {
+			continue
+		}
+		if !v.IsDispute() {
+			return fmt.Errorf("items[%d]: replacement is only valid with outdated or incorrect verdicts", i)
+		}
+		if strings.TrimSpace(item.Replacement.Body) == "" {
+			return fmt.Errorf("items[%d]: replacement body is required", i)
+		}
+		if item.Replacement.Kind != "" {
+			k := memory.Kind(item.Replacement.Kind)
+			if !k.Valid() || k == memory.KindFeedback || (k == memory.KindTodo && !a.Features.On(features.Todos)) {
+				return fmt.Errorf("items[%d]: invalid replacement kind %q", i, item.Replacement.Kind)
+			}
+		}
+	}
+	return nil
+}
+
+func resolveRateTargets(a *app.App, repo string) ([]rateStoreTarget, error) {
+	if repo != "" {
+		t, err := repoTarget(a, repo)
+		if err != nil {
+			return nil, err
+		}
+		return []rateStoreTarget{{eng: t.Engine, branch: t.Git.Branch, worktree: t.Git.Worktree}}, nil
+	}
+	var targets []rateStoreTarget
+	for _, rc := range a.AllRepos() {
+		targets = append(targets, rateStoreTarget{eng: rc.Engine, branch: rc.Git.Branch, worktree: rc.Git.Worktree})
+	}
+	if a.Workspace != nil {
+		targets = append(targets, rateStoreTarget{eng: a.Workspace.Engine})
+	}
+	return targets, nil
+}
+
+func buildRateReplacement(st rateStoreTarget, r *RateReplacementInput) *memory.RateReplacement {
+	if r == nil {
+		return nil
+	}
+	inheritRefs := r.Files == nil && r.Symbols == nil && r.Tags == nil
+	var refs []memory.Ref
+	if !inheritRefs {
+		refs = refsFrom(st.worktree, r.Files, r.Symbols, r.Tags)
+	}
+	return &memory.RateReplacement{
+		Body:        r.Body,
+		Title:       r.Title,
+		Kind:        memory.Kind(r.Kind),
+		Refs:        refs,
+		InheritRefs: inheritRefs,
+		Branch:      st.branch,
+		Global:      r.Global,
+		Worktree:    st.worktree,
+		Author:      "mcp",
+		Source:      "mcp",
+		Pinned:      r.Pinned,
+	}
+}
+
+func rateOneItem(ctx context.Context, targets []rateStoreTarget, sessionID string, item RateMemoryItemInput) (RateMemoryItemOutput, bool, error) {
+	for _, st := range targets {
+		r, err := st.eng.Rate(ctx, memory.RateInput{
+			ID:          item.ID,
+			SessionID:   sessionID,
+			Verdict:     memory.Verdict(item.Verdict),
+			Reason:      item.Reason,
+			Replacement: buildRateReplacement(st, item.Replacement),
+		})
+		if err != nil {
+			return RateMemoryItemOutput{}, false, err
+		}
+		if r.Action == memory.RateActionNotFound {
+			continue
+		}
+		out := RateMemoryItemOutput{
+			ID:            r.ID,
+			Action:        string(r.Action),
+			ReplacementID: r.ReplacementID,
+		}
+		if r.Action == memory.RateActionDisputed {
+			out.ActiveDisputes = r.ActiveDisputes
+			out.DisputeThreshold = r.DisputeThreshold
+		}
+		return out, r.Action != memory.RateActionUnchanged, nil
+	}
+	return RateMemoryItemOutput{ID: item.ID, Action: string(memory.RateActionNotFound)}, false, nil
+}
+
 func rateMemory(ctx context.Context, a *app.App, sessionID string, in RateMemoryInput) (RateMemoryOutput, error) {
 	if len(in.Items) < 1 || len(in.Items) > 20 {
 		return RateMemoryOutput{}, fmt.Errorf("items must contain 1 to 20 entries (got %d)", len(in.Items))
 	}
-
-	var target *app.RepoContext
-	if in.Repo != "" {
-		t, err := repoTarget(a, in.Repo)
-		if err != nil {
-			return RateMemoryOutput{}, err
-		}
-		target = t
+	targets, err := resolveRateTargets(a, in.Repo)
+	if err != nil {
+		return RateMemoryOutput{}, err
 	}
-
-	// Validate the entire batch upfront before mutating any store.
-	for i, item := range in.Items {
-		if strings.TrimSpace(item.ID) == "" {
-			return RateMemoryOutput{}, fmt.Errorf("items[%d]: id is required", i)
-		}
-		v := memory.Verdict(item.Verdict)
-		if !v.Valid() {
-			return RateMemoryOutput{}, fmt.Errorf("items[%d]: invalid verdict %q (must be verified, noisy, outdated or incorrect)", i, item.Verdict)
-		}
-		if v.IsDispute() && strings.TrimSpace(item.Reason) == "" {
-			return RateMemoryOutput{}, fmt.Errorf("items[%d]: reason is required for %s verdict", i, item.Verdict)
-		}
-		if item.Replacement != nil {
-			if !v.IsDispute() {
-				return RateMemoryOutput{}, fmt.Errorf("items[%d]: replacement is only valid with outdated or incorrect verdicts", i)
-			}
-			if strings.TrimSpace(item.Replacement.Body) == "" {
-				return RateMemoryOutput{}, fmt.Errorf("items[%d]: replacement body is required", i)
-			}
-			if item.Replacement.Kind != "" {
-				k := memory.Kind(item.Replacement.Kind)
-				if !k.Valid() || k == memory.KindFeedback || (k == memory.KindTodo && !a.Features.On(features.Todos)) {
-					return RateMemoryOutput{}, fmt.Errorf("items[%d]: invalid replacement kind %q", i, item.Replacement.Kind)
-				}
-			}
-		}
-	}
-
-	type storeTarget struct {
-		eng      *memory.Engine
-		branch   string
-		worktree string
-	}
-	var targets []storeTarget
-	if target != nil {
-		targets = []storeTarget{{eng: target.Engine, branch: target.Git.Branch, worktree: target.Git.Worktree}}
-	} else {
-		for _, rc := range a.AllRepos() {
-			targets = append(targets, storeTarget{eng: rc.Engine, branch: rc.Git.Branch, worktree: rc.Git.Worktree})
-		}
-		if a.Workspace != nil {
-			targets = append(targets, storeTarget{eng: a.Workspace.Engine})
-		}
+	if err := validateRateBatch(a, in.Items); err != nil {
+		return RateMemoryOutput{}, err
 	}
 
 	results := make([]RateMemoryItemOutput, 0, len(in.Items))
@@ -140,69 +201,14 @@ func rateMemory(ctx context.Context, a *app.App, sessionID string, in RateMemory
 		}
 	}()
 	for _, item := range in.Items {
-		var itemRes memory.RateResult
-		found := false
-		for _, st := range targets {
-			var rep *memory.RateReplacement
-			if item.Replacement != nil {
-				inheritRefs := item.Replacement.Files == nil &&
-					item.Replacement.Symbols == nil &&
-					item.Replacement.Tags == nil
-				var refs []memory.Ref
-				if !inheritRefs {
-					refs = refsFrom(st.worktree, item.Replacement.Files, item.Replacement.Symbols, item.Replacement.Tags)
-				}
-				rep = &memory.RateReplacement{
-					Body:        item.Replacement.Body,
-					Title:       item.Replacement.Title,
-					Kind:        memory.Kind(item.Replacement.Kind),
-					Refs:        refs,
-					InheritRefs: inheritRefs,
-					Branch:      st.branch,
-					Global:      item.Replacement.Global,
-					Worktree:    st.worktree,
-					Author:      "mcp",
-					Source:      "mcp",
-					Pinned:      item.Replacement.Pinned,
-				}
-			}
-			r, err := st.eng.Rate(ctx, memory.RateInput{
-				ID:          item.ID,
-				SessionID:   sessionID,
-				Verdict:     memory.Verdict(item.Verdict),
-				Reason:      item.Reason,
-				Replacement: rep,
-			})
-			if err != nil {
-				return RateMemoryOutput{}, err
-			}
-			if r.Action != memory.RateActionNotFound {
-				itemRes = r
-				found = true
-				break
-			}
+		out, itemMutated, err := rateOneItem(ctx, targets, sessionID, item)
+		if err != nil {
+			return RateMemoryOutput{}, err
 		}
-		if !found {
-			results = append(results, RateMemoryItemOutput{
-				ID:     item.ID,
-				Action: string(memory.RateActionNotFound),
-			})
-			continue
-		}
-		if itemRes.Action != memory.RateActionUnchanged {
+		if itemMutated {
 			mutated = true
-		}
-		out := RateMemoryItemOutput{
-			ID:            itemRes.ID,
-			Action:        string(itemRes.Action),
-			ReplacementID: itemRes.ReplacementID,
-		}
-		if itemRes.Action == memory.RateActionDisputed {
-			out.ActiveDisputes = itemRes.ActiveDisputes
-			out.DisputeThreshold = itemRes.DisputeThreshold
 		}
 		results = append(results, out)
 	}
-
 	return RateMemoryOutput{Results: results}, nil
 }
