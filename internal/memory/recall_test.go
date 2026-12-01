@@ -643,3 +643,47 @@ func TestRecentBugsNegativeLimitReturnsAll(t *testing.T) {
 		t.Fatalf("got %d bugs, %v; want 7", len(bugs), err)
 	}
 }
+
+func TestTrustFactorRanking(t *testing.T) {
+	if got := trustFactor(&Record{Kind: KindLearning}); got != 1.0 {
+		t.Fatalf("neutral trustFactor = %v, want 1.0", got)
+	}
+
+	// Verified boost <= +20%.
+	v1 := trustFactor(&Record{Kind: KindLearning, UpvoteCount: 1})
+	v100 := trustFactor(&Record{Kind: KindLearning, UpvoteCount: 100})
+	if v1 <= 1.0 || v100 > 1.200001 {
+		t.Fatalf("verified boost out of bounds: v1=%v v100=%v", v1, v100)
+	}
+
+	// Noise penalty <= -15%, works even when RecallCount == 0.
+	nFresh := trustFactor(&Record{Kind: KindLearning, NoiseCount: 3, RecallCount: 0})
+	nMax := trustFactor(&Record{Kind: KindLearning, NoiseCount: 100, RecallCount: 0})
+	if nFresh >= 1.0 || nMax < 0.849999 {
+		t.Fatalf("noise penalty out of bounds: nFresh=%v nMax=%v", nFresh, nMax)
+	}
+
+	// Ignored-impression drag (-8%) applies to non-pinned learning/decision with recall_count >= 15 and upvote_count == 0,
+	// and does NOT apply to preference, do_not_repeat, or pinned rows.
+	dragLearn := trustFactor(&Record{Kind: KindLearning, RecallCount: 15})
+	dragDec := trustFactor(&Record{Kind: KindDecision, RecallCount: 20})
+	if dragLearn != 0.92 || dragDec != 0.92 {
+		t.Fatalf("ignored drag = %v / %v, want 0.92", dragLearn, dragDec)
+	}
+	for _, exempt := range []*Record{
+		{Kind: KindPreference, RecallCount: 20},
+		{Kind: KindDoNotRepeat, RecallCount: 20},
+		{Kind: KindLearning, Pinned: true, RecallCount: 20},
+		{Kind: KindLearning, RecallCount: 20, UpvoteCount: 1},
+	} {
+		if got := trustFactor(exempt); got < 1.0 {
+			t.Fatalf("exempt record %+v got penalized: %v", exempt, got)
+		}
+	}
+
+	// Active dispute multiplies by 0.35.
+	disp := trustFactor(&Record{Kind: KindLearning, ActiveDisputeCount: 1})
+	if disp != 0.35 {
+		t.Fatalf("dispute factor = %v, want 0.35", disp)
+	}
+}

@@ -46,7 +46,8 @@ var instructionParts = []struct {
 	{needsMemory, nil, "\n- **Before changing code**, call `recall_memory` with the task in plain words, and `search_bugs`." +
 		"\n- `list_memory`: list stored memories by kind or branch." +
 		"\n- `get_memory`: read one memory by id." +
-		"\n- `forget_memory`: delete a memory recorded in error."},
+		"\n- `forget_memory`: delete a memory recorded in error." +
+		"\n- `rate_memory`: verify, flag noisy, or dispute/replace a memory."},
 	{needsGraph, nil, "\n\nUse the code graph instead of reading whole files or grepping:" +
 		"\n- `search_graph`: find symbols by name or concept; pass `candidate_symbols`, the names you expect." +
 		"\n- `get_code_snippet`: read the source of one symbol, or several at once, instead of the whole file." +

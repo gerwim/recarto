@@ -182,13 +182,17 @@ func (e *Engine) gcSuperseded(ctx context.Context, dryRun bool) (int, error) {
 
 // candidate is an in-memory snapshot of an active row used for budgeting/eviction.
 type candidate struct {
-	id            string
-	kind          Kind
-	tokens        int
-	lastUsedEpoch int64
-	reinforcement int
-	confidence    float64
-	pinned        bool
+	id             string
+	kind           Kind
+	tokens         int
+	lastUsedEpoch  int64
+	reinforcement  int
+	confidence     float64
+	pinned         bool
+	recallCount    int
+	upvoteCount    int
+	noiseCount     int
+	lastVerifiedAt int64
 }
 
 // loadActive scans every active row once, returning each as a candidate and the
@@ -196,7 +200,8 @@ type candidate struct {
 // (EstimateTokens(title + " " + body)).
 func (e *Engine) loadActive(ctx context.Context) (cands []candidate, liveTokens int, err error) {
 	rows, err := e.st.DB.QueryContext(ctx,
-		`SELECT id, kind, title, body, last_used_epoch, reinforcement_count, confidence, pinned
+		`SELECT id, kind, title, body, last_used_epoch, reinforcement_count, confidence, pinned,
+		        recall_count, upvote_count, noise_count, last_verified_at
 		   FROM memories WHERE status='active'`)
 	if err != nil {
 		return nil, 0, err
@@ -207,7 +212,8 @@ func (e *Engine) loadActive(ctx context.Context) (cands []candidate, liveTokens 
 		var kind, title, body string
 		var pinned int
 		if err := rows.Scan(&c.id, &kind, &title, &body, &c.lastUsedEpoch,
-			&c.reinforcement, &c.confidence, &pinned); err != nil {
+			&c.reinforcement, &c.confidence, &pinned,
+			&c.recallCount, &c.upvoteCount, &c.noiseCount, &c.lastVerifiedAt); err != nil {
 			return nil, 0, err
 		}
 		c.kind = Kind(kind)
@@ -263,10 +269,14 @@ func (e *Engine) evictToBudget(ctx context.Context, epoch int64, budget int, dry
 			elig = append(elig, c)
 		}
 	}
+	nowMs := e.clk.Now().UnixMilli()
 	sort.Slice(elig, func(i, j int) bool {
-		ri := relevance(elig[i].kind, float64(epoch-elig[i].lastUsedEpoch), elig[i].reinforcement, elig[i].confidence)
-		rj := relevance(elig[j].kind, float64(epoch-elig[j].lastUsedEpoch), elig[j].reinforcement, elig[j].confidence)
-		return ri < rj
+		ri := evictionScore(elig[i], epoch, nowMs)
+		rj := evictionScore(elig[j], epoch, nowMs)
+		if ri != rj {
+			return ri < rj
+		}
+		return elig[i].id < elig[j].id
 	})
 
 	var toArchive []string
@@ -287,6 +297,24 @@ func (e *Engine) evictToBudget(ctx context.Context, epoch int64, budget int, dry
 		return 0, before, before, err
 	}
 	return len(toArchive), before, after, nil
+}
+
+func evictionScore(c candidate, epoch, nowMs int64) float64 {
+	score := relevance(c.kind, float64(epoch-c.lastUsedEpoch), c.reinforcement, c.confidence)
+	if c.upvoteCount > 0 {
+		score *= 1.0 + math.Log1p(float64(c.upvoteCount))
+	}
+	if c.lastVerifiedAt > 0 {
+		elapsed := max(int64(0), nowMs-c.lastVerifiedAt)
+		score *= 1.0 + 0.5*math.Exp(-float64(elapsed)/recencyHalfLifeMs)
+	}
+	if c.noiseCount >= 2 && c.upvoteCount == 0 {
+		score *= 0.25
+	}
+	if (c.kind == KindLearning || c.kind == KindTodo) && !c.pinned && c.recallCount >= 20 && c.upvoteCount == 0 {
+		score *= 0.50
+	}
+	return score
 }
 
 // bucket identifies a MinHash collision bucket.
@@ -663,7 +691,7 @@ func (e *Engine) clearLease(ctx context.Context) error {
 // ignore the error so a stamping failure never fails an otherwise-good recall.
 // It runs in its own WriteTx, OUTSIDE any enclosing transaction (the store's
 // write mutex is non-reentrant), alongside Recall's existing ledger writes.
-func (e *Engine) stampRecalled(ctx context.Context, results []RecallResult) error {
+func (e *Engine) stampRecalled(ctx context.Context, results []RecallResult, refreshEpoch bool) error {
 	if len(results) == 0 {
 		return nil
 	}
@@ -672,15 +700,17 @@ func (e *Engine) stampRecalled(ctx context.Context, results []RecallResult) erro
 		return err
 	}
 	ph := make([]string, 0, len(results))
-	args := make([]any, 0, len(results)+1)
-	args = append(args, epoch)
+	args := make([]any, 0, len(results)+2)
+	args = append(args, boolToInt(refreshEpoch), epoch)
 	for _, r := range results {
 		ph = append(ph, "?")
 		args = append(args, r.Record.ID)
 	}
 	return e.st.WriteTx(ctx, func(c store.Conn) error {
 		_, err := c.ExecContext(ctx,
-			`UPDATE memories SET last_used_epoch = ?, recall_count = recall_count + 1
+			`UPDATE memories
+			    SET last_used_epoch = CASE WHEN ? = 1 AND NOT (noise_count >= 2 AND upvote_count = 0) THEN ? ELSE last_used_epoch END,
+			        recall_count = recall_count + 1
 			  WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
 		return err
 	})

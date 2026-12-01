@@ -151,6 +151,17 @@ func seedPrecious(t *testing.T, st *Store) {
 				`INSERT INTO memory_sync_outbox(memory_id,updated_at) VALUES (?,?)`, id, 1); err != nil {
 				return err
 			}
+			if _, err := c.ExecContext(ctx,
+				`INSERT INTO memory_votes(memory_id,session_id,verdict,reason,at) VALUES (?,?,?,?,?)`,
+				id, "s-repair", "verified", "", 42); err != nil {
+				return err
+			}
+			if i == 0 {
+				if _, err := c.ExecContext(ctx,
+					`UPDATE memories SET upvote_count=1, last_verified_at=42 WHERE id=?`, id); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err := c.ExecContext(ctx,
 			`INSERT INTO memory_tombstones(id,deleted_at,pushed) VALUES ('gone-1',5,0),('gone-2',6,1)`); err != nil {
@@ -321,6 +332,12 @@ func TestRepairSalvagesPreciousTablesAndDropsDerivedGraph(t *testing.T) {
 	}
 	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_sync_outbox`); got != seedMemories {
 		t.Errorf("memory_sync_outbox = %d, want %d", got, seedMemories)
+	}
+	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_votes`); got != seedMemories {
+		t.Errorf("memory_votes = %d, want %d (orphaned row must be cleaned up)", got, seedMemories)
+	}
+	if got := scalar(t, st.DB, `SELECT upvote_count FROM memories WHERE id='m000'`); got != 1 {
+		t.Errorf("memories.upvote_count = %d, want 1", got)
 	}
 	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_tombstones`); got != 2 {
 		t.Errorf("memory_tombstones = %d, want 2", got)

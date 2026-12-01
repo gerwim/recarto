@@ -42,20 +42,40 @@ func codeRefsOf(refs []Ref) []Ref {
 	return out
 }
 
-// Caveat renders the dangling-reference warning for a recalled memory, or "" when
-// nothing dangles.
-func (r RecallResult) Caveat() string {
-	if len(r.DanglingRefs) == 0 {
+// DisputeCaveat renders the active-dispute warning for r, or "" when r has no
+// active disputes.
+func DisputeCaveat(r *Record) string {
+	if r == nil || r.ActiveDisputeCount <= 0 {
 		return ""
 	}
-	vals := make([]string, 0, len(r.DanglingRefs))
-	for _, d := range r.DanglingRefs {
-		vals = append(vals, d.Value)
+	reason := strings.TrimSpace(r.DisputeReason)
+	if r.Pinned {
+		if reason == "" {
+			return fmt.Sprintf("⚠ pinned memory disputed (%d sessions)", r.ActiveDisputeCount)
+		}
+		return fmt.Sprintf("⚠ pinned memory disputed (%d sessions): %s", r.ActiveDisputeCount, reason)
 	}
-	branch := "unknown"
-	if r.Record != nil && r.Record.Branch != "" {
-		branch = r.Record.Branch
+	threshold := DisputeArchiveThreshold()
+	if reason == "" {
+		return fmt.Sprintf("⚠ disputed (%d/%d)", r.ActiveDisputeCount, threshold)
 	}
-	return fmt.Sprintf("⚠ references code not present in this worktree (branch %s): %s — may not apply to the current branch",
-		branch, strings.Join(vals, ", "))
+	return fmt.Sprintf("⚠ disputed (%d/%d): %s", r.ActiveDisputeCount, threshold, reason)
+}
+
+// Caveat renders the highest-priority warning for a recalled memory, or "" when
+// none applies. Dangling code refs take priority over active disputes.
+func (r RecallResult) Caveat() string {
+	if len(r.DanglingRefs) > 0 {
+		vals := make([]string, 0, len(r.DanglingRefs))
+		for _, d := range r.DanglingRefs {
+			vals = append(vals, d.Value)
+		}
+		branch := "unknown"
+		if r.Record != nil && r.Record.Branch != "" {
+			branch = r.Record.Branch
+		}
+		return fmt.Sprintf("⚠ references code not present in this worktree (branch %s): %s — may not apply to the current branch",
+			branch, strings.Join(vals, ", "))
+	}
+	return DisputeCaveat(r.Record)
 }

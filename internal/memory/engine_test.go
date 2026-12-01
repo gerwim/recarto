@@ -469,3 +469,57 @@ func TestRecordNoConflictsBelowJaccardFloor(t *testing.T) {
 		t.Fatalf("below-floor prior must not surface as conflict candidate, got %+v", conflicts)
 	}
 }
+
+func TestRecordSupersedesNearDuplicateNotReinforced(t *testing.T) {
+	ctx := context.Background()
+	e, _, _ := newTestEngineWithFakeClock(t)
+
+	origBody := "always run go test with race detector enabled on internal memory package before committing"
+	origID, _, _, err := e.Record(ctx, NewMemory{
+		Kind:   KindLearning,
+		Title:  "run race detector",
+		Body:   origBody,
+		Author: "t",
+		Source: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newBody := "always run go test with race detector enabled on internal memory package before pushing"
+	if j := jaccard(shingleSet(origBody), shingleSet(newBody)); j < dedupThreshold {
+		t.Fatalf("test invariant broken: jaccard = %.2f < %.2f", j, dedupThreshold)
+	}
+
+	newID, reinforced, _, err := e.Record(ctx, NewMemory{
+		Kind:         KindLearning,
+		Title:        "run race detector",
+		Body:         newBody,
+		SupersedesID: origID,
+		Author:       "t",
+		Source:       "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reinforced {
+		t.Fatal("expected new row when SupersedesID is set, got reinforced=true")
+	}
+	if newID == origID {
+		t.Fatalf("newID == origID (%s)", newID)
+	}
+	orig, err := e.GetByID(ctx, origID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orig.Status != "superseded" || orig.SupersededBy != newID {
+		t.Fatalf("orig status=%q superseded_by=%q, want superseded/%s", orig.Status, orig.SupersededBy, newID)
+	}
+	rep, err := e.GetByID(ctx, newID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.SupersedesID != origID {
+		t.Fatalf("rep.SupersedesID = %q, want %q", rep.SupersedesID, origID)
+	}
+}

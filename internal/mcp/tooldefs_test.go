@@ -89,7 +89,7 @@ func TestToolDefinitionBudgets(t *testing.T) {
 	}
 }
 
-var reposTools = []string{"record_memory", "record_bug", "search_graph", "trace_call_path", "get_architecture",
+var reposTools = []string{"record_memory", "record_bug", "rate_memory", "search_graph", "trace_call_path", "get_architecture",
 	"query_graph", "search_content", "get_code_snippet", "get_file_outline", "find_implementations",
 	"find_annotated", "find_references", "get_graph_delta"}
 

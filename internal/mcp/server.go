@@ -12,6 +12,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
+	"github.com/gerwim/recarto/internal/ids"
 	"github.com/gerwim/recarto/internal/version"
 )
 
@@ -28,6 +29,7 @@ func NewServer(a *app.App) *sdk.Server {
 // Lexical backend).
 func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.Server {
 	s := sdk.NewServer(&sdk.Implementation{Name: "recarto", Version: version.Version}, &sdk.ServerOptions{Instructions: serverInstructions(sv.Features)})
+	sessionID := "mcp:" + ids.New()
 	f := sv.Features
 	if f.On(features.MemoryTools) {
 		// Without a workspace, record_memory has no scope and recall finds no
@@ -60,6 +62,12 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 		addTool(s, sv, get, "forget_memory",
 			"Delete a memory recorded in error, permanently. No-op for an unknown id. To replace a memory instead, record the new one with supersedes_id.",
 			forgetMemory)
+		addToolSchema(s, get, "rate_memory",
+			"Rate recalled memories (verified, noisy, outdated, incorrect) and optionally supply a replacement when disputing.",
+			rateMemorySchema(sv),
+			func(ctx context.Context, a *app.App, in RateMemoryInput) (RateMemoryOutput, error) {
+				return rateMemory(ctx, a, sessionID, in)
+			})
 	}
 	if f.On(features.GraphTools) {
 		addTool(s, sv, get, "search_graph",

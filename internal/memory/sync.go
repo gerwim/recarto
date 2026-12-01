@@ -139,11 +139,21 @@ func (e *Engine) SyncApplyTx(ctx context.Context, rec syncwire.Record, afterAppl
 			outcome = SyncNoop
 		default:
 			var local localRow
+			var pinnedInt, daInt int
 			serr := c.QueryRowContext(ctx,
-				`SELECT title, body, updated_at, confidence, reinforcement_count, pinned, status
+				`SELECT title, body, updated_at, confidence, reinforcement_count, pinned, status,
+				        supersedes_id, upvote_count, noise_count, downvote_count,
+				        last_verified_at, disputed_at, dispute_reason, active_dispute_count,
+				        dispute_archived, archived_epoch
 				   FROM memories WHERE id=?`, rec.ID).
 				Scan(&local.title, &local.body, &local.updatedAt, &local.confidence,
-					&local.reinforcementCount, &local.pinned, &local.status)
+					&local.reinforcementCount, &pinnedInt, &local.status,
+					&local.supersedesID, &local.derived.UpvoteCount, &local.derived.NoiseCount,
+					&local.derived.DownvoteCount, &local.derived.LastVerifiedAt,
+					&local.derived.DisputedAt, &local.derived.DisputeReason,
+					&local.derived.ActiveDisputeCount, &daInt, &local.archivedEpoch)
+			local.pinned = pinnedInt != 0
+			local.disputeArchived = daInt != 0
 			switch {
 			case serr == nil:
 				outcome, err = e.syncApplyExisting(ctx, c, rec, local)
@@ -176,223 +186,524 @@ type localRow struct {
 	reinforcementCount int
 	pinned             bool
 	status             string
+	supersedesID       string
+	derived            feedbackDerived
+	disputeArchived    bool
+	archivedEpoch      int64
 }
 
-// syncApplyExisting merges rec into the local row at rec.ID (already
-// confirmed to exist). Refs are always unioned; confidence/reinforcement/pinned
-// always take the MAX of local and incoming (soft signals never regress).
-// Content (title/body/branch/status/superseded_by + derived search text and
-// fingerprints) is overwritten only when rec is strictly newer (LWW).
-func (e *Engine) syncApplyExisting(ctx context.Context, c store.Conn, rec syncwire.Record, local localRow) (SyncOutcome, error) {
-	changed := false
+func votesFromWire(wv []syncwire.Vote) []SessionVote {
+	if len(wv) == 0 {
+		return nil
+	}
+	out := make([]SessionVote, 0, len(wv))
+	for _, v := range wv {
+		out = append(out, SessionVote{
+			SessionID: v.SessionID,
+			Verdict:   Verdict(v.Verdict),
+			Reason:    v.Reason,
+			At:        v.At,
+		})
+	}
+	return out
+}
+
+func unionRefsTx(ctx context.Context, c store.Conn, id string, refs []syncwire.Ref) (bool, error) {
 	refsChanged := false
-
-	newConfidence := local.confidence
-	if c2 := clampConfidence(rec.Confidence); c2 > newConfidence {
-		newConfidence, changed = c2, true
-	}
-	newReinforcement := local.reinforcementCount
-	if rec.ReinforcementCount > newReinforcement {
-		newReinforcement, changed = rec.ReinforcementCount, true
-	}
-	newPinned := local.pinned
-	if rec.Pinned && !newPinned {
-		newPinned, changed = true, true
-	}
-
-	for _, r := range rec.Refs {
+	for _, r := range refs {
 		res, err := c.ExecContext(ctx,
 			`INSERT OR IGNORE INTO memory_refs(memory_id, ref_type, ref_value) VALUES (?,?,?)`,
-			rec.ID, r.Type, r.Value)
+			id, r.Type, r.Value)
 		if err != nil {
-			return SyncNoop, err
+			return false, err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			changed, refsChanged = true, true
+			refsChanged = true
 		}
+	}
+	return refsChanged, nil
+}
+
+func updateFTSForStatus(ctx context.Context, e *Engine, c store.Conn, id, oldStatus, newStatus, searchText string, forceReindex bool) error {
+	if newStatus != "active" {
+		return e.lex.Delete(ctx, c, id)
+	}
+	if forceReindex || oldStatus != "active" {
+		if err := e.lex.Delete(ctx, c, id); err != nil {
+			return err
+		}
+		return e.lex.Index(ctx, c, id, searchText)
+	}
+	return nil
+}
+
+type existingMergeState struct {
+	confidence         float64
+	reinforcementCount int
+	pinned             bool
+	supersedesID       string
+	finalStatus        string
+	finalDA            bool
+	archivedEpoch      int64
+	derived            feedbackDerived
+	refsChanged        bool
+	votesChanged       bool
+	mergedVotes        map[string]SessionVote
+	changed            bool
+}
+
+func (e *Engine) computeExistingMergeState(ctx context.Context, c store.Conn, rec syncwire.Record, local localRow) (existingMergeState, error) {
+	st := existingMergeState{
+		confidence:         local.confidence,
+		reinforcementCount: local.reinforcementCount,
+		pinned:             local.pinned,
+		supersedesID:       local.supersedesID,
+		archivedEpoch:      local.archivedEpoch,
+	}
+	if c2 := clampConfidence(rec.Confidence); c2 > st.confidence {
+		st.confidence, st.changed = c2, true
+	}
+	if rec.ReinforcementCount > st.reinforcementCount {
+		st.reinforcementCount, st.changed = rec.ReinforcementCount, true
+	}
+	if rec.Pinned && !st.pinned {
+		st.pinned, st.changed = true, true
+	}
+	if rec.SupersedesID != "" && (rec.UpdatedAt > local.updatedAt || st.supersedesID == "") && rec.SupersedesID != st.supersedesID {
+		st.supersedesID, st.changed = rec.SupersedesID, true
 	}
 
-	if rec.UpdatedAt > local.updatedAt {
-		// search_text must reflect the UNIONED ref set (local ∪ incoming, just
-		// written above), not merely rec.Refs — otherwise a newer remote update
-		// that omits a ref the local row already had would silently drop that
-		// ref from lexical recall/FTS even though memory_refs still lists it.
-		unionedRefs, err := e.loadRefsTx(ctx, c, rec.ID)
-		if err != nil {
-			return SyncNoop, err
-		}
-		searchText := BuildSearchText(rec.Title, rec.Body, unionedRefs)
-		set := shingleSet(rec.Body)
-		bands := bandHashes(minHashSignature(set))
-		sim := simHash64(set)
-		status := rec.Status
-		if status == "" {
-			status = "active"
-		}
-		extraJSON, err := marshalExtra(rec.Extra)
-		if err != nil {
-			return SyncNoop, err
-		}
-		if _, err := c.ExecContext(ctx,
-			`UPDATE memories
-			    SET title=?, body=?, search_text=?, status=?, superseded_by=?, branch=?,
-			        confidence=?, reinforcement_count=?, pinned=?, simhash=?, updated_at=?, extra=?
-			  WHERE id=?`,
-			rec.Title, rec.Body, searchText, status, nullStr(rec.SupersededBy), nullStr(rec.Branch),
-			newConfidence, newReinforcement, boolToInt(newPinned), int64(sim), rec.UpdatedAt, extraJSON, rec.ID,
-		); err != nil {
-			return SyncNoop, err
-		}
-		if err := e.rewriteMinhash(ctx, c, rec.ID, bands); err != nil {
-			return SyncNoop, err
-		}
-		// A terminal incoming status (done/resolved/superseded) must drop out of
-		// the lexical index exactly like the local completion paths
-		// (CompleteTodo/ResolveFeedback/an explicit supersede) already do —
-		// otherwise a remote completion/resolution/supersede pulled in here
-		// would keep crowding active memories out of lexical recall's top-N FTS
-		// candidates (recall filters by status too, but only after FTS ranking).
-		if err := e.lex.Delete(ctx, c, rec.ID); err != nil {
-			return SyncNoop, err
-		}
-		if status == "active" {
-			if err := e.lex.Index(ctx, c, rec.ID, searchText); err != nil {
-				return SyncNoop, err
-			}
-		}
-		return SyncUpdated, nil
+	var err error
+	st.refsChanged, err = unionRefsTx(ctx, c, rec.ID, rec.Refs)
+	if err != nil {
+		return st, err
+	}
+	if st.refsChanged {
+		st.changed = true
 	}
 
-	if !changed {
-		return SyncNoop, nil
+	localVotes, err := loadVotesTx(ctx, c, rec.ID)
+	if err != nil {
+		return st, err
 	}
-	if _, err := c.ExecContext(ctx,
-		`UPDATE memories SET confidence=?, reinforcement_count=?, pinned=? WHERE id=?`,
-		newConfidence, newReinforcement, boolToInt(newPinned), rec.ID); err != nil {
+	st.mergedVotes, st.votesChanged = mergeVotes(localVotes, votesFromWire(rec.Votes))
+	st.derived = deriveFeedback(st.mergedVotes)
+	if st.votesChanged || st.derived != local.derived {
+		st.changed = true
+	}
+
+	baseStatus, baseDA := resolveExistingBaseStatus(rec, local)
+	st.finalStatus, st.finalDA = reconcileDisputeStatus(
+		baseStatus, st.pinned, baseDA,
+		st.derived.ActiveDisputeCount, DisputeArchiveThreshold(),
+	)
+	if st.finalStatus != local.status || st.finalDA != local.disputeArchived {
+		st.changed = true
+	}
+	if local.status != "archived" && st.finalStatus == "archived" {
+		epoch, err := getMetaInt(ctx, c, metaActivityEpoch, 1)
+		if err != nil {
+			return st, err
+		}
+		st.archivedEpoch = epoch
+	} else if local.status == "archived" && st.finalStatus == "active" {
+		st.archivedEpoch = 0
+	}
+	return st, nil
+}
+
+func resolveExistingBaseStatus(rec syncwire.Record, local localRow) (string, bool) {
+	if rec.UpdatedAt <= local.updatedAt {
+		return local.status, local.disputeArchived
+	}
+	baseStatus := rec.Status
+	if baseStatus == "" {
+		baseStatus = "active"
+	}
+	if baseStatus != "archived" {
+		return baseStatus, false
+	}
+	return baseStatus, rec.DisputeArchived || (local.status == "archived" && local.disputeArchived && len(rec.Votes) == 0)
+}
+
+func (e *Engine) applyExistingContentUpdateTx(ctx context.Context, c store.Conn, rec syncwire.Record, local localRow, st existingMergeState) (SyncOutcome, error) {
+	unionedRefs, err := e.loadRefsTx(ctx, c, rec.ID)
+	if err != nil {
 		return SyncNoop, err
 	}
-	// The incoming record was not newer, so title/body/status were kept as-is —
-	// but if it contributed a new ref, memory_refs is now unioned and
-	// search_text/FTS must follow, or the index silently falls out of sync with
-	// the ref set the row actually reports (structural recall would see the new
-	// ref; lexical would not). Only reindex FTS when the row is still active —
-	// a terminal row must stay out of the lexical candidate pool regardless.
-	if refsChanged {
-		unionedRefs, err := e.loadRefsTx(ctx, c, rec.ID)
-		if err != nil {
-			return SyncNoop, err
-		}
-		searchText := BuildSearchText(local.title, local.body, unionedRefs)
-		if _, err := c.ExecContext(ctx,
-			`UPDATE memories SET search_text=? WHERE id=?`, searchText, rec.ID); err != nil {
-			return SyncNoop, err
-		}
-		if local.status == "active" {
-			if err := e.lex.Delete(ctx, c, rec.ID); err != nil {
-				return SyncNoop, err
-			}
-			if err := e.lex.Index(ctx, c, rec.ID, searchText); err != nil {
-				return SyncNoop, err
-			}
-		}
+	searchText := BuildSearchText(rec.Title, rec.Body, unionedRefs)
+	set := shingleSet(rec.Body)
+	bands := bandHashes(minHashSignature(set))
+	sim := simHash64(set)
+	extraJSON, err := marshalExtra(rec.Extra)
+	if err != nil {
+		return SyncNoop, err
+	}
+	if _, err := c.ExecContext(ctx,
+		`UPDATE memories
+		    SET title=?, body=?, search_text=?, status=?, superseded_by=?, supersedes_id=?, branch=?,
+		        confidence=?, reinforcement_count=?, pinned=?, simhash=?, updated_at=?, extra=?,
+		        upvote_count=?, noise_count=?, downvote_count=?, last_verified_at=?,
+		        disputed_at=?, dispute_reason=?, active_dispute_count=?,
+		        dispute_archived=?, archived_epoch=?
+		  WHERE id=?`,
+		rec.Title, rec.Body, searchText, st.finalStatus, nullStr(rec.SupersededBy), st.supersedesID, nullStr(rec.Branch),
+		st.confidence, st.reinforcementCount, boolToInt(st.pinned), int64(sim), rec.UpdatedAt, extraJSON,
+		st.derived.UpvoteCount, st.derived.NoiseCount, st.derived.DownvoteCount, st.derived.LastVerifiedAt,
+		st.derived.DisputedAt, st.derived.DisputeReason, st.derived.ActiveDisputeCount,
+		boolToInt(st.finalDA), st.archivedEpoch, rec.ID,
+	); err != nil {
+		return SyncNoop, err
+	}
+	if err := e.rewriteMinhash(ctx, c, rec.ID, bands); err != nil {
+		return SyncNoop, err
+	}
+	if err := updateFTSForStatus(ctx, e, c, rec.ID, local.status, st.finalStatus, searchText, true); err != nil {
+		return SyncNoop, err
 	}
 	return SyncUpdated, nil
 }
 
-// syncApplyAbsent handles a rec whose id has no local row: reinforce a
-// same-kind near-duplicate if one exists (converging independently-authored
-// copies, mirroring ImportMemory), else insert verbatim. now is the local
-// wall clock, used only for the reinforce bump (never for the insert, which
-// preserves rec's original timestamps).
-func (e *Engine) syncApplyAbsent(ctx context.Context, c store.Conn, rec syncwire.Record, now int64) (SyncOutcome, string, error) {
-	// A reinforce-merge (below) never creates a row at rec.ID, so a plain
-	// "does the id exist" check can never catch a REPLAY of an already-merged
-	// record (a client retry after a push whose response was lost, or a
-	// replayed pull page) — every replay would look identical to a fresh
-	// independent-authoring convergence and reinforce the target again,
-	// inflating reinforcement_count and, on the server, bumping sync_index.seq
-	// again. memory_sync_merges remembers "this incoming id, at this
-	// updated_at, already merged into canonical X" so a replay is recognized
-	// and returned as Noop instead.
-	if canonID, mergedAt, ok, err := e.getSyncMerge(ctx, c, rec.ID); err != nil {
-		return SyncNoop, "", err
-	} else if ok && rec.UpdatedAt <= mergedAt {
-		return SyncNoop, canonID, nil
-	}
-
-	refs := refsFromWire(rec.Refs)
-	nm := NewMemory{
-		Kind: Kind(rec.Kind), Title: rec.Title, Body: rec.Body, Refs: refs,
-		Branch: rec.Branch, Author: rec.Author, Source: rec.Source, Pinned: rec.Pinned,
-		Extra: rec.Extra,
-	}
-	set := shingleSet(rec.Body)
-	bands := bandHashes(minHashSignature(set))
-
-	candID, found, _, err := e.findNearDup(ctx, c, nm.Kind, bands, set)
-	if err != nil {
-		return SyncNoop, "", err
-	}
-	if found {
-		if err := e.reinforce(ctx, c, candID, nm, now); err != nil {
-			return SyncNoop, "", err
+func (e *Engine) applyExistingMetadataUpdateTx(ctx context.Context, c store.Conn, rec syncwire.Record, local localRow, st existingMergeState) (SyncOutcome, error) {
+	var searchText string
+	if st.refsChanged || (st.finalStatus == "active" && local.status != "active") {
+		unionedRefs, err := e.loadRefsTx(ctx, c, rec.ID)
+		if err != nil {
+			return SyncNoop, err
 		}
+		searchText = BuildSearchText(local.title, local.body, unionedRefs)
+	}
+	if searchText != "" {
 		if _, err := c.ExecContext(ctx,
-			`UPDATE memories SET pinned = MAX(pinned, ?), confidence = MAX(confidence, ?) WHERE id=?`,
-			boolToInt(rec.Pinned), clampConfidence(rec.Confidence), candID); err != nil {
-			return SyncNoop, "", err
+			`UPDATE memories
+			    SET search_text=?, status=?, supersedes_id=?, confidence=?, reinforcement_count=?, pinned=?,
+			        upvote_count=?, noise_count=?, downvote_count=?, last_verified_at=?,
+			        disputed_at=?, dispute_reason=?, active_dispute_count=?,
+			        dispute_archived=?, archived_epoch=?
+			  WHERE id=?`,
+			searchText, st.finalStatus, st.supersedesID, st.confidence, st.reinforcementCount, boolToInt(st.pinned),
+			st.derived.UpvoteCount, st.derived.NoiseCount, st.derived.DownvoteCount, st.derived.LastVerifiedAt,
+			st.derived.DisputedAt, st.derived.DisputeReason, st.derived.ActiveDisputeCount,
+			boolToInt(st.finalDA), st.archivedEpoch, rec.ID); err != nil {
+			return SyncNoop, err
 		}
-		if err := e.upsertSyncMerge(ctx, c, rec.ID, candID, rec.UpdatedAt); err != nil {
-			return SyncNoop, "", err
+	} else {
+		if _, err := c.ExecContext(ctx,
+			`UPDATE memories
+			    SET status=?, supersedes_id=?, confidence=?, reinforcement_count=?, pinned=?,
+			        upvote_count=?, noise_count=?, downvote_count=?, last_verified_at=?,
+			        disputed_at=?, dispute_reason=?, active_dispute_count=?,
+			        dispute_archived=?, archived_epoch=?
+			  WHERE id=?`,
+			st.finalStatus, st.supersedesID, st.confidence, st.reinforcementCount, boolToInt(st.pinned),
+			st.derived.UpvoteCount, st.derived.NoiseCount, st.derived.DownvoteCount, st.derived.LastVerifiedAt,
+			st.derived.DisputedAt, st.derived.DisputeReason, st.derived.ActiveDisputeCount,
+			boolToInt(st.finalDA), st.archivedEpoch, rec.ID); err != nil {
+			return SyncNoop, err
 		}
-		return SyncReinforced, candID, nil
+	}
+	if err := updateFTSForStatus(ctx, e, c, rec.ID, local.status, st.finalStatus, searchText, st.refsChanged); err != nil {
+		return SyncNoop, err
+	}
+	return SyncUpdated, nil
+}
+
+// syncApplyExisting merges rec into the local row at rec.ID (already
+// confirmed to exist). Refs are always unioned; confidence/reinforcement/pinned
+// always take the MAX of local and incoming; votes merge via per-session LWW.
+func (e *Engine) syncApplyExisting(ctx context.Context, c store.Conn, rec syncwire.Record, local localRow) (SyncOutcome, error) {
+	st, err := e.computeExistingMergeState(ctx, c, rec, local)
+	if err != nil {
+		return SyncNoop, err
+	}
+	if rec.UpdatedAt <= local.updatedAt && !st.changed {
+		return SyncNoop, nil
+	}
+	if st.votesChanged {
+		if err := writeVotesTx(ctx, c, rec.ID, st.mergedVotes); err != nil {
+			return SyncNoop, err
+		}
+	}
+	if rec.UpdatedAt > local.updatedAt {
+		return e.applyExistingContentUpdateTx(ctx, c, rec, local, st)
+	}
+	return e.applyExistingMetadataUpdateTx(ctx, c, rec, local, st)
+}
+
+// mergeIntoCanonicalTx merges rec's refs, soft signals, and votes onto an
+// existing canonical row (either via near-duplicate reinforce or an alias
+// replay/vote update). It returns (changed, finalStatus, err).
+func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetID string, rec syncwire.Record, nm NewMemory, doReinforce bool, now int64) (bool, error) {
+	var title, body, curStatus string
+	var curPinnedInt, curDAInt int
+	var curConf float64
+	var curArchivedEpoch int64
+	var curDerived feedbackDerived
+	if err := c.QueryRowContext(ctx,
+		`SELECT title, body, status, pinned, confidence, dispute_archived, archived_epoch,
+		        upvote_count, noise_count, downvote_count, last_verified_at,
+		        disputed_at, dispute_reason, active_dispute_count
+		   FROM memories WHERE id = ?`, targetID).Scan(
+		&title, &body, &curStatus, &curPinnedInt, &curConf, &curDAInt, &curArchivedEpoch,
+		&curDerived.UpvoteCount, &curDerived.NoiseCount, &curDerived.DownvoteCount,
+		&curDerived.LastVerifiedAt, &curDerived.DisputedAt, &curDerived.DisputeReason,
+		&curDerived.ActiveDisputeCount); err != nil {
+		return false, err
+	}
+	curPinned := curPinnedInt != 0
+	curDA := curDAInt != 0
+
+	changed := false
+	refsChanged, err := unionRefsTx(ctx, c, targetID, rec.Refs)
+	if err != nil {
+		return false, err
+	}
+	if refsChanged {
+		changed = true
+	}
+	if doReinforce {
+		changed = true
+		if err := e.reinforce(ctx, c, targetID, nm, now); err != nil {
+			return false, err
+		}
 	}
 
+	newPinned := curPinned || rec.Pinned
+	if newPinned != curPinned {
+		changed = true
+	}
+	newConf := curConf
+	if c2 := clampConfidence(rec.Confidence); c2 > newConf {
+		newConf, changed = c2, true
+	}
+
+	localVotes, err := loadVotesTx(ctx, c, targetID)
+	if err != nil {
+		return false, err
+	}
+	mergedVotes, votesChanged := mergeVotes(localVotes, votesFromWire(rec.Votes))
+	derived := deriveFeedback(mergedVotes)
+	if votesChanged || derived != curDerived {
+		changed = true
+	}
+
+	finalStatus, finalDA := reconcileDisputeStatus(curStatus, newPinned, curDA, derived.ActiveDisputeCount, DisputeArchiveThreshold())
+	if finalStatus != curStatus || finalDA != curDA {
+		changed = true
+	}
+
+	if !changed {
+		return false, nil
+	}
+
+	if votesChanged {
+		if err := writeVotesTx(ctx, c, targetID, mergedVotes); err != nil {
+			return false, err
+		}
+	}
+
+	newArchivedEpoch := curArchivedEpoch
+	if curStatus != "archived" && finalStatus == "archived" {
+		epoch, err := getMetaInt(ctx, c, metaActivityEpoch, 1)
+		if err != nil {
+			return false, err
+		}
+		newArchivedEpoch = epoch
+	} else if curStatus == "archived" && finalStatus == "active" {
+		newArchivedEpoch = 0
+	}
+
+	var searchText string
+	if refsChanged || (finalStatus == "active" && curStatus != "active") {
+		unionedRefs, err := e.loadRefsTx(ctx, c, targetID)
+		if err != nil {
+			return false, err
+		}
+		searchText = BuildSearchText(title, body, unionedRefs)
+	}
+	if searchText != "" {
+		if _, err := c.ExecContext(ctx,
+			`UPDATE memories
+			    SET search_text=?, pinned=?, confidence=?, status=?, dispute_archived=?, archived_epoch=?,
+			        upvote_count=?, noise_count=?, downvote_count=?, last_verified_at=?,
+			        disputed_at=?, dispute_reason=?, active_dispute_count=?
+			  WHERE id=?`,
+			searchText, boolToInt(newPinned), newConf, finalStatus, boolToInt(finalDA), newArchivedEpoch,
+			derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount, derived.LastVerifiedAt,
+			derived.DisputedAt, derived.DisputeReason, derived.ActiveDisputeCount, targetID); err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := c.ExecContext(ctx,
+			`UPDATE memories
+			    SET pinned=?, confidence=?, status=?, dispute_archived=?, archived_epoch=?,
+			        upvote_count=?, noise_count=?, downvote_count=?, last_verified_at=?,
+			        disputed_at=?, dispute_reason=?, active_dispute_count=?
+			  WHERE id=?`,
+			boolToInt(newPinned), newConf, finalStatus, boolToInt(finalDA), newArchivedEpoch,
+			derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount, derived.LastVerifiedAt,
+			derived.DisputedAt, derived.DisputeReason, derived.ActiveDisputeCount, targetID); err != nil {
+			return false, err
+		}
+	}
+
+	if err := updateFTSForStatus(ctx, e, c, targetID, curStatus, finalStatus, searchText, refsChanged); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (e *Engine) syncApplyAliasTx(ctx context.Context, c store.Conn, rec syncwire.Record, nm NewMemory, incomingStatus string, now int64) (handled bool, outcome SyncOutcome, canonOut string, votesOverride map[string]SessionVote, err error) {
+	canonID, mergedAt, ok, err := e.getSyncMerge(ctx, c, rec.ID)
+	if err != nil || !ok {
+		return false, SyncNoop, "", nil, err
+	}
+	var exists int
+	cerr := c.QueryRowContext(ctx, `SELECT 1 FROM memories WHERE id = ?`, canonID).Scan(&exists)
+	if errors.Is(cerr, sql.ErrNoRows) {
+		return false, SyncNoop, "", nil, nil
+	}
+	if cerr != nil {
+		return false, SyncNoop, "", nil, cerr
+	}
+	switch {
+	case incomingStatus == "active" && rec.UpdatedAt > mergedAt:
+		if rec.SupersedesID != "" {
+			return false, SyncNoop, "", nil, nil
+		}
+		if _, err := e.mergeIntoCanonicalTx(ctx, c, canonID, rec, nm, true, now); err != nil {
+			return false, SyncNoop, "", nil, err
+		}
+		if err := e.upsertSyncMerge(ctx, c, rec.ID, canonID, rec.UpdatedAt); err != nil {
+			return false, SyncNoop, "", nil, err
+		}
+		return true, SyncReinforced, canonID, nil, nil
+	case (incomingStatus == "active" && rec.UpdatedAt <= mergedAt) || (incomingStatus == "archived" && rec.DisputeArchived):
+		changed, err := e.mergeIntoCanonicalTx(ctx, c, canonID, rec, nm, false, now)
+		if err != nil {
+			return false, SyncNoop, "", nil, err
+		}
+		if changed && rec.UpdatedAt > mergedAt {
+			if err := e.upsertSyncMerge(ctx, c, rec.ID, canonID, rec.UpdatedAt); err != nil {
+				return false, SyncNoop, "", nil, err
+			}
+		}
+		if changed {
+			return true, SyncUpdated, canonID, nil, nil
+		}
+		return true, SyncNoop, canonID, nil, nil
+	default:
+		canonVotes, err := loadVotesTx(ctx, c, canonID)
+		if err != nil {
+			return false, SyncNoop, "", nil, err
+		}
+		merged, _ := mergeVotes(canonVotes, votesFromWire(rec.Votes))
+		return false, SyncNoop, "", merged, nil
+	}
+}
+
+func (e *Engine) syncInsertAbsentTx(ctx context.Context, c store.Conn, rec syncwire.Record, nm NewMemory, set map[string]struct{}, bands [lshBands]uint64, incomingStatus string, votesToPersist map[string]SessionVote) (SyncOutcome, string, error) {
 	searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
 	sim := simHash64(set)
-	if err := e.insert(ctx, c, rec.ID, nm, searchText, sim, bands, rec.CreatedAt); err != nil {
+	// Do not mutate any local superseded target inside insert() during absent-insert;
+	// the target's own superseded update syncs independently.
+	insertNM := nm
+	insertNM.SupersedesID = ""
+	if err := e.insert(ctx, c, rec.ID, insertNM, searchText, sim, bands, rec.CreatedAt); err != nil {
 		return SyncNoop, "", err
 	}
-	// rec.ID may carry a STALE memory_sync_merges alias from an earlier merge
-	// (it previously reinforced some other canonical row — one that has since
-	// been deleted, e.g. via a tombstone, which is exactly why findNearDup just
-	// above found no surviving twin to reinforce and fell through to this
-	// insert instead: a legitimate resurrection of rec.ID as its own row).
-	// Retire that alias now: rec.ID is a real row again, so a LATER tombstone
-	// for rec.ID must resolve to rec.ID itself, not silently redirect through
-	// the defunct alias to a canonical id that no longer has (and, after this
-	// insert, never will have) anything to do with rec.ID.
 	if err := e.clearSyncMerge(ctx, c, rec.ID); err != nil {
 		return SyncNoop, "", err
 	}
-	if rec.UpdatedAt != rec.CreatedAt {
-		if _, err := c.ExecContext(ctx,
-			`UPDATE memories SET updated_at=? WHERE id=?`, rec.UpdatedAt, rec.ID); err != nil {
+	if len(votesToPersist) > 0 {
+		if err := writeVotesTx(ctx, c, rec.ID, votesToPersist); err != nil {
 			return SyncNoop, "", err
 		}
+	}
+	derived := deriveFeedback(votesToPersist)
+	finalStatus, finalDA := reconcileDisputeStatus(
+		incomingStatus, rec.Pinned, rec.DisputeArchived && incomingStatus == "archived",
+		derived.ActiveDisputeCount, DisputeArchiveThreshold(),
+	)
+	var archivedEpoch int64
+	if finalStatus == "archived" {
+		epoch, err := getMetaInt(ctx, c, metaActivityEpoch, 1)
+		if err != nil {
+			return SyncNoop, "", err
+		}
+		archivedEpoch = epoch
 	}
 	if _, err := c.ExecContext(ctx,
-		`UPDATE memories SET confidence=?, reinforcement_count=? WHERE id=?`,
-		clampConfidence(rec.Confidence), rec.ReinforcementCount, rec.ID); err != nil {
+		`UPDATE memories
+		    SET updated_at=?, confidence=?, reinforcement_count=?,
+		        status=?, superseded_by=?, supersedes_id=?,
+		        dispute_archived=?, archived_epoch=?,
+		        upvote_count=?, noise_count=?, downvote_count=?, last_verified_at=?,
+		        disputed_at=?, dispute_reason=?, active_dispute_count=?
+		  WHERE id=?`,
+		rec.UpdatedAt, clampConfidence(rec.Confidence), rec.ReinforcementCount,
+		finalStatus, nullStr(rec.SupersededBy), rec.SupersedesID,
+		boolToInt(finalDA), archivedEpoch,
+		derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount, derived.LastVerifiedAt,
+		derived.DisputedAt, derived.DisputeReason, derived.ActiveDisputeCount,
+		rec.ID); err != nil {
 		return SyncNoop, "", err
 	}
-	// insert() always lands a fresh row as status='active'. A record whose
-	// origin machine had already moved it on (done/resolved/superseded — e.g. a
-	// completed todo this machine never had before bootstrap) must land in that
-	// same state, not resurrect as active, and must drop out of the lexical
-	// index exactly like the local completion paths (CompleteTodo,
-	// ResolveFeedback, supersede) already do.
-	if status := rec.Status; status != "" && status != "active" {
-		if _, err := c.ExecContext(ctx,
-			`UPDATE memories SET status=?, superseded_by=? WHERE id=?`,
-			status, nullStr(rec.SupersededBy), rec.ID); err != nil {
-			return SyncNoop, "", err
-		}
+	if finalStatus != "active" {
 		if err := e.lex.Delete(ctx, c, rec.ID); err != nil {
 			return SyncNoop, "", err
 		}
 	}
 	return SyncInserted, rec.ID, nil
+}
+
+// syncApplyAbsent handles a rec whose id has no local row.
+func (e *Engine) syncApplyAbsent(ctx context.Context, c store.Conn, rec syncwire.Record, now int64) (SyncOutcome, string, error) {
+	incomingStatus := rec.Status
+	if incomingStatus == "" {
+		incomingStatus = "active"
+	}
+	incomingVotes, _ := mergeVotes(nil, votesFromWire(rec.Votes))
+	incomingDerived := deriveFeedback(incomingVotes)
+	effectiveStatus, _ := reconcileDisputeStatus(
+		incomingStatus, rec.Pinned, rec.DisputeArchived && incomingStatus == "archived",
+		incomingDerived.ActiveDisputeCount, DisputeArchiveThreshold(),
+	)
+
+	nm := NewMemory{
+		Kind: Kind(rec.Kind), Title: rec.Title, Body: rec.Body, Refs: refsFromWire(rec.Refs),
+		Branch: rec.Branch, Author: rec.Author, Source: rec.Source, Pinned: rec.Pinned,
+		SupersedesID: rec.SupersedesID, Extra: rec.Extra,
+	}
+	set := shingleSet(rec.Body)
+	bands := bandHashes(minHashSignature(set))
+
+	handled, outcome, canonID, votesOverride, err := e.syncApplyAliasTx(ctx, c, rec, nm, incomingStatus, now)
+	if err != nil || handled {
+		return outcome, canonID, err
+	}
+
+	if effectiveStatus == "active" && rec.SupersedesID == "" {
+		candID, found, _, err := e.findNearDup(ctx, c, nm.Kind, bands, set, "")
+		if err != nil {
+			return SyncNoop, "", err
+		}
+		if found {
+			if _, err := e.mergeIntoCanonicalTx(ctx, c, candID, rec, nm, true, now); err != nil {
+				return SyncNoop, "", err
+			}
+			if err := e.upsertSyncMerge(ctx, c, rec.ID, candID, rec.UpdatedAt); err != nil {
+				return SyncNoop, "", err
+			}
+			return SyncReinforced, candID, nil
+		}
+	}
+
+	votesToPersist := incomingVotes
+	if votesOverride != nil {
+		votesToPersist = votesOverride
+	}
+	return e.syncInsertAbsentTx(ctx, c, rec, nm, set, bands, incomingStatus, votesToPersist)
 }
 
 // applyTombstoneRow deletes the local row for targetID (unless a newer local
@@ -578,23 +889,35 @@ func ToWireRecord(r *Record) syncwire.Record {
 	for _, ref := range r.Refs {
 		refs = append(refs, syncwire.Ref{Type: string(ref.Type), Value: ref.Value})
 	}
+	var votes []syncwire.Vote
+	if len(r.Votes) > 0 {
+		votes = make([]syncwire.Vote, 0, len(r.Votes))
+		for _, v := range r.Votes {
+			votes = append(votes, syncwire.Vote{
+				SessionID: v.SessionID,
+				Verdict:   string(v.Verdict),
+				Reason:    v.Reason,
+				At:        v.At,
+			})
+		}
+	}
 	return syncwire.Record{
 		ID: r.ID, Kind: string(r.Kind), Title: r.Title, Body: r.Body, Refs: refs,
 		Branch: r.Branch, Author: r.Author, Source: r.Source,
 		Confidence: r.Confidence, ReinforcementCount: r.ReinforcementCount, Pinned: r.Pinned,
-		Status: r.Status, SupersededBy: r.SupersededBy, Extra: r.Extra,
+		Status: r.Status, SupersededBy: r.SupersededBy, SupersedesID: r.SupersedesID,
+		Votes: votes, DisputeArchived: r.DisputeArchived, Extra: r.Extra,
 		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
 }
 
 // markDirty records id as having a locally-authored change not yet confirmed
-// pushed. It is called ONLY from local-authoring write paths (Record,
-// ImportMemory, the dedup merge's canonical bump) — never from SyncApply,
-// which applies changes that originated elsewhere.
+// pushed. It is called ONLY from local-authoring write paths (Record, Rate,
+// ImportMemory, the dedup merge's canonical bump) — never from SyncApply.
 func (e *Engine) markDirty(ctx context.Context, c store.Conn, id string, updatedAt int64) error {
 	_, err := c.ExecContext(ctx,
 		`INSERT INTO memory_sync_outbox(memory_id, updated_at) VALUES (?,?)
-		 ON CONFLICT(memory_id) DO UPDATE SET updated_at = excluded.updated_at`,
+		 ON CONFLICT(memory_id) DO UPDATE SET updated_at = MAX(memory_sync_outbox.updated_at + 1, excluded.updated_at)`,
 		id, updatedAt)
 	return err
 }
@@ -633,23 +956,17 @@ const pendingPushSQL = `
 SELECT m.id, m.kind, m.title, m.body, m.search_text, m.created_at, m.updated_at,
        COALESCE(m.branch,''), COALESCE(m.worktree,''), m.author, m.source, m.confidence,
        m.reinforcement_count, m.pinned, m.status, COALESCE(m.superseded_by,''), m.simhash, m.extra,
-       o.updated_at
+       m.supersedes_id, m.dispute_archived, o.updated_at
   FROM memories m JOIN memory_sync_outbox o ON o.memory_id = m.id`
 
-// PendingPush returns memories with a pending local change (present in
-// memory_sync_outbox), as wire records ready to POST to the sync server,
-// each paired with the exact outbox version it was read alongside (see
-// pendingPushSQL — content and version come from one query, one snapshot, so
-// the returned Version can never be newer or older than the content actually
-// sent for that call). This is NOT filtered to status='active': the outbox
-// is populated only by explicit local-authoring writes (Record, ImportMemory,
-// the dedup merge's canonical bump, CompleteTodo, ResolveFeedback, an
-// explicit supersede), and those status transitions (active ->
-// done/resolved/superseded) must propagate just as much as a still-active
-// row's content does — a completed todo that fails to sync would keep
-// surfacing as open work on every other machine.
 func (e *Engine) PendingPush(ctx context.Context) ([]PendingPushItem, error) {
-	rows, err := e.st.DB.QueryContext(ctx, pendingPushSQL)
+	tx, err := e.st.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, pendingPushSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -659,18 +976,19 @@ func (e *Engine) PendingPush(ctx context.Context) ([]PendingPushItem, error) {
 		var r Record
 		var kind, status, extra string
 		var sim int64
-		var pinned int
+		var pinned, da int
 		var version int64
 		if err := rows.Scan(&r.ID, &kind, &r.Title, &r.Body, &r.SearchText,
 			&r.CreatedAt, &r.UpdatedAt, &r.Branch, &r.Worktree, &r.Author, &r.Source,
 			&r.Confidence, &r.ReinforcementCount, &pinned, &status, &r.SupersededBy,
-			&sim, &extra, &version); err != nil {
+			&sim, &extra, &r.SupersedesID, &da, &version); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		r.Kind = Kind(kind)
 		r.Status = status
 		r.Pinned = pinned != 0
+		r.DisputeArchived = da != 0
 		r.SimHash = uint64(sim)
 		if extra != "" && extra != "{}" {
 			_ = json.Unmarshal([]byte(extra), &r.Extra)
@@ -684,8 +1002,17 @@ func (e *Engine) PendingPush(ctx context.Context) ([]PendingPushItem, error) {
 	}
 	rows.Close()
 
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return nil, err
+	for _, r := range recs {
+		refs, err := e.loadRefsTx(ctx, tx, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		r.Refs = refs
+		votes, err := loadVotesTx(ctx, tx, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		r.Votes = sortedVotes(votes)
 	}
 
 	out := make([]PendingPushItem, len(recs))

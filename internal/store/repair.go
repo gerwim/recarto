@@ -137,6 +137,7 @@ var preciousTables = []string{
 	"memories",
 	"memory_refs",
 	"memory_minhash",
+	"memory_votes",
 	"memory_tombstones",
 	"memory_sync_outbox",
 	"memory_sync_merges",
@@ -159,6 +160,7 @@ var salvageWhere = map[string]string{
 var orphanCleanup = []struct{ table, sql string }{
 	{"memory_refs", `DELETE FROM memory_refs        WHERE memory_id NOT IN (SELECT id FROM memories)`},
 	{"memory_minhash", `DELETE FROM memory_minhash     WHERE memory_id NOT IN (SELECT id FROM memories)`},
+	{"memory_votes", `DELETE FROM memory_votes       WHERE memory_id NOT IN (SELECT id FROM memories)`},
 	{"memory_sync_outbox", `DELETE FROM memory_sync_outbox WHERE memory_id NOT IN (SELECT id FROM memories)`},
 }
 

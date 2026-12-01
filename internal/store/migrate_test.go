@@ -447,12 +447,12 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs29(t *testing.T) {
-	if schemaVersion != 29 {
-		t.Fatalf("schemaVersion = %d, want 29", schemaVersion)
+func TestSchemaVersionIs30(t *testing.T) {
+	if schemaVersion != 30 {
+		t.Fatalf("schemaVersion = %d, want 30", schemaVersion)
 	}
-	if len(migrations) != 29 {
-		t.Fatalf("len(migrations) = %d, want 29", len(migrations))
+	if len(migrations) != 30 {
+		t.Fatalf("len(migrations) = %d, want 30", len(migrations))
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -463,8 +463,60 @@ func TestSchemaVersionIs29(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 29 {
-		t.Fatalf("user_version = %d, want 29", v)
+	if v != 30 {
+		t.Fatalf("user_version = %d, want 30", v)
+	}
+}
+
+func TestMigrationV30And1100Compatibility(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "store.db")
+	st, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Roll back to v29 by dropping v30 table/columns via a fresh v29-like DB,
+	// or test replay from v29 by resetting user_version to 29 with v30 absent.
+	mustExec(t, st, `INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at)
+		VALUES('m1','learning','T','B','T B',10,20)`)
+	mustExec(t, st, `INSERT INTO memory_votes(memory_id,session_id,verdict,reason,at)
+		VALUES('m1','s1','verified','',100)`)
+	if _, err := st.DB.Exec(`INSERT INTO memory_votes(memory_id,session_id,verdict,reason,at)
+		VALUES('m1','s2','invalid','',100)`); err == nil {
+		t.Fatal("expected CHECK constraint failure for invalid verdict")
+	}
+
+	// Idempotent replay of migration 30 when user_version is set back to 29.
+	mustExec(t, st, `PRAGMA user_version = 29`)
+	st.Close()
+
+	st2, err := Open(p)
+	if err != nil {
+		t.Fatalf("reopen from v29: %v", err)
+	}
+	defer st2.Close()
+
+	var title string
+	if err := st2.DB.QueryRow(`SELECT title FROM memories WHERE id='m1'`).Scan(&title); err != nil || title != "T" {
+		t.Fatalf("title = %q, err = %v", title, err)
+	}
+
+	// 1.10.0-style explicit-column INSERT, SELECT, and DELETE (cascading memory_votes).
+	mustExec(t, st2, `INSERT INTO memories(
+		id, kind, title, body, search_text, created_at, updated_at,
+		branch, worktree, author, source, confidence, reinforcement_count,
+		pinned, status, superseded_by, simhash, extra)
+		VALUES('m1100','learning','Old','Body','Old Body',1,2,'','','','',1.0,0,0,'active','',0,'{}')`)
+	var gotBody string
+	if err := st2.DB.QueryRow(`SELECT body FROM memories WHERE id='m1100'`).Scan(&gotBody); err != nil || gotBody != "Body" {
+		t.Fatalf("1.10.0 select body = %q, err = %v", gotBody, err)
+	}
+	mustExec(t, st2, `DELETE FROM memories WHERE id='m1'`)
+	var votesLeft int
+	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM memory_votes WHERE memory_id='m1'`).Scan(&votesLeft); err != nil {
+		t.Fatal(err)
+	}
+	if votesLeft != 0 {
+		t.Fatalf("memory_votes after parent DELETE = %d, want 0 (ON DELETE CASCADE)", votesLeft)
 	}
 }
 

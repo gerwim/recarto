@@ -40,7 +40,10 @@ func New(st *store.Store, led *ledger.Ledger, clk clock.Clock) *Engine {
 const selectMemoriesSQL = `
 SELECT id, kind, title, body, search_text, created_at, updated_at,
        COALESCE(branch,''), COALESCE(worktree,''), author, source, confidence,
-       reinforcement_count, pinned, status, COALESCE(superseded_by,''), simhash, extra
+       reinforcement_count, pinned, status, COALESCE(superseded_by,''), simhash, extra,
+       supersedes_id, upvote_count, noise_count, downvote_count,
+       last_verified_at, disputed_at, dispute_reason, active_dispute_count,
+       dispute_archived, recall_count
   FROM memories`
 
 // insert writes a brand-new memory row + refs + minhash bands + FTS entry,
@@ -56,11 +59,11 @@ func (e *Engine) insert(ctx context.Context, c store.Conn, id string, nm NewMemo
 		`INSERT INTO memories
 		   (id, kind, title, body, search_text, created_at, updated_at,
 		    branch, worktree, author, source, confidence, reinforcement_count,
-		    pinned, status, superseded_by, simhash, extra)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		    pinned, status, superseded_by, simhash, extra, supersedes_id)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, string(nm.Kind), nm.Title, nm.Body, searchText, now, now,
 		nullStr(nm.Branch), nm.Worktree, nm.Author, nm.Source, 1.0, 0,
-		boolToInt(nm.Pinned), "active", nil, int64(sim), extraJSON,
+		boolToInt(nm.Pinned), "active", nil, int64(sim), extraJSON, nm.SupersedesID,
 	); err != nil {
 		return err
 	}
@@ -80,7 +83,7 @@ func (e *Engine) insert(ctx context.Context, c store.Conn, id string, nm NewMemo
 	}
 	if nm.SupersedesID != "" {
 		if _, err := c.ExecContext(ctx,
-			`UPDATE memories SET status='superseded', superseded_by=?, updated_at=?
+			`UPDATE memories SET status='superseded', superseded_by=?, updated_at=MAX(updated_at + 1, ?)
 			  WHERE id=? AND status='active'`, id, now, nm.SupersedesID); err != nil {
 			return err
 		}
@@ -111,6 +114,9 @@ func (e *Engine) GetByID(ctx context.Context, id string) (*Record, error) {
 	if err := e.loadRefs(ctx, recs); err != nil {
 		return nil, err
 	}
+	if err := e.loadVotes(ctx, recs); err != nil {
+		return nil, err
+	}
 	return recs[0], nil
 }
 
@@ -120,16 +126,19 @@ func scanMemories(rows *sql.Rows) ([]*Record, error) {
 		var r Record
 		var kind, status, extra string
 		var sim int64
-		var pinned int
+		var pinned, disputeArchived int
 		if err := rows.Scan(&r.ID, &kind, &r.Title, &r.Body, &r.SearchText,
 			&r.CreatedAt, &r.UpdatedAt, &r.Branch, &r.Worktree, &r.Author, &r.Source,
 			&r.Confidence, &r.ReinforcementCount, &pinned, &status, &r.SupersededBy,
-			&sim, &extra); err != nil {
+			&sim, &extra, &r.SupersedesID, &r.UpvoteCount, &r.NoiseCount, &r.DownvoteCount,
+			&r.LastVerifiedAt, &r.DisputedAt, &r.DisputeReason, &r.ActiveDisputeCount,
+			&disputeArchived, &r.RecallCount); err != nil {
 			return nil, err
 		}
 		r.Kind = Kind(kind)
 		r.Status = status
 		r.Pinned = pinned != 0
+		r.DisputeArchived = disputeArchived != 0
 		r.SimHash = uint64(sim)
 		if extra != "" && extra != "{}" {
 			_ = json.Unmarshal([]byte(extra), &r.Extra)
@@ -285,7 +294,7 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (id st
 			// Checked in the write transaction, so a memory forgotten meanwhile cannot let the write land beside nothing.
 			return ErrNotHeld
 		}
-		candID, found, mid, ferr := e.findNearDup(ctx, c, nm.Kind, bands, set)
+		candID, found, mid, ferr := e.findNearDup(ctx, c, nm.Kind, bands, set, nm.SupersedesID)
 		if ferr != nil {
 			return ferr
 		}
@@ -362,7 +371,7 @@ type midCandidate struct {
 // suspects Record surfaces. Middle-band candidates are returned sorted by
 // Jaccard descending so the highest-similarity suspects survive the cap in Record.
 func (e *Engine) findNearDup(ctx context.Context, c store.Conn, kind Kind,
-	bands [lshBands]uint64, set map[string]struct{}) (string, bool, []ConflictCandidate, error) {
+	bands [lshBands]uint64, set map[string]struct{}, excludeID string) (string, bool, []ConflictCandidate, error) {
 	seen := map[string]bool{}
 	var candidates []string
 	for b := 0; b < lshBands; b++ {
@@ -394,6 +403,9 @@ func (e *Engine) findNearDup(ctx context.Context, c store.Conn, kind Kind,
 	}
 	var mid []midCandidate
 	for _, id := range candidates {
+		if excludeID != "" && id == excludeID {
+			continue
+		}
 		var title, body string
 		if err := c.QueryRowContext(ctx,
 			`SELECT title, body FROM memories WHERE id = ?`, id).Scan(&title, &body); err != nil {
