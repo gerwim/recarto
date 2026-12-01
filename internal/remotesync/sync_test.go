@@ -413,3 +413,71 @@ func TestRepoKeyDisabledWithoutRootCommitOrOverride(t *testing.T) {
 		t.Fatal("RepoKey must report disabled when there is no RootCommit and no override")
 	}
 }
+
+func TestMicroVMDisputeConvergenceAndBootstrap(t *testing.T) {
+	httpClient := newSharedServer(t)
+	repoKey := "repo-microvm-dispute"
+
+	origin := newMachine(t)
+	vm1 := newMachine(t)
+	vm2 := newMachine(t)
+	vm3 := newMachine(t)
+
+	syncOrigin := origin.syncer(t, httpClient, repoKey)
+	syncVM1 := vm1.syncer(t, httpClient, repoKey)
+	syncVM2 := vm2.syncer(t, httpClient, repoKey)
+	syncVM3 := vm3.syncer(t, httpClient, repoKey)
+	ctx := context.Background()
+
+	id, _, _, err := origin.eng.Record(ctx, memory.NewMemory{
+		Kind: memory.KindLearning, Title: "flaky flag", Body: "unique_microvm_dispute_token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncOrigin.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// vm1 and vm2 each pull into fresh stores and submit 1 independent dispute.
+	if err := syncVM1.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncVM2.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r1, err := vm1.eng.Rate(ctx, memory.RateInput{
+		ID: id, SessionID: "vm1-sess", Verdict: memory.VerdictOutdated, Reason: "vm1 stale",
+	}); err != nil || r1.Action != memory.RateActionDisputed {
+		t.Fatalf("vm1 rate: %+v, err=%v", r1, err)
+	}
+	if r2, err := vm2.eng.Rate(ctx, memory.RateInput{
+		ID: id, SessionID: "vm2-sess", Verdict: memory.VerdictIncorrect, Reason: "vm2 wrong",
+	}); err != nil || r2.Action != memory.RateActionDisputed {
+		t.Fatalf("vm2 rate: %+v, err=%v", r2, err)
+	}
+
+	// Both push concurrently to server -> server converges to archived.
+	if err := syncVM1.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncVM2.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// vm3 (fresh microVM) pulls initial state -> receives archived + all vote/dispute state, excluded from FTS.
+	if err := syncVM3.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := vm3.eng.GetByID(ctx, id)
+	if err != nil || got == nil {
+		t.Fatalf("vm3 GetByID: %+v, err=%v", got, err)
+	}
+	if got.Status != "archived" || !got.DisputeArchived || got.DownvoteCount != 2 || got.ActiveDisputeCount != 2 || len(got.Votes) != 2 {
+		t.Fatalf("vm3 converged record = %+v", got)
+	}
+	var ftsCount int
+	if err := vm3.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?`, id).Scan(&ftsCount); err != nil || ftsCount != 0 {
+		t.Fatalf("vm3 ftsCount = %d, want 0 (archived must be excluded from FTS)", ftsCount)
+	}
+}

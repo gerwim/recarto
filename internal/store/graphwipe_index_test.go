@@ -245,6 +245,7 @@ func snapshotsOfPreciousState(t *testing.T, db *sql.DB) map[string][]string {
 		"memories":           "SELECT * FROM memories",
 		"memory_refs":        "SELECT * FROM memory_refs",
 		"memory_minhash":     "SELECT * FROM memory_minhash",
+		"memory_votes":       "SELECT * FROM memory_votes",
 		"memories_fts":       "SELECT rowid, * FROM memories_fts",
 		"memories_fts_data":  "SELECT * FROM memories_fts_data",
 		"memories_fts_vocab": "SELECT * FROM memories_fts_vocab",
@@ -325,8 +326,8 @@ func assertOrdinaryOpenDoesNotReindex(t *testing.T, st *store.Store) {
 	if err := reopened.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 29 {
-		t.Fatalf("reopened user_version = %d, want 29", version)
+	if version != 30 {
+		t.Fatalf("reopened user_version = %d, want 30", version)
 	}
 	if after := graphStateSnapshot(t, reopened.DB); !slices.Equal(after, before) {
 		t.Fatalf("ordinary open changed indexed graph state:\n got: %v\nwant: %v", after, before)
@@ -359,6 +360,7 @@ func seedMemoryRecords(t *testing.T, st *store.Store) (*memory.Engine, []memoryT
 		`INSERT INTO sessions(id, started_at) VALUES('session-seed', 1)`,
 		`INSERT INTO memory_tombstones(id, deleted_at) VALUES('tombstone-seed', 1)`,
 		`INSERT INTO memory_sync_merges(id, canonical_id, updated_at) VALUES('merge-seed', 'canonical-seed', 1)`,
+		`INSERT INTO memory_votes(memory_id, session_id, verdict, reason, at) VALUES('` + ids["quasarine"] + `', 'session-seed', 'verified', '', 1)`,
 		`INSERT INTO meta(key, value) VALUES
 			 ('graphXtoken:/keep', 'x-token'), ('archXcache:/keep', 'x-cache'),
 			 ('graphXbuilt:/keep', 'x-built'), ('GRAPH_TOKEN:/keep', 'upper-token'),
@@ -387,7 +389,7 @@ func assertWipePreservedState(t *testing.T, st *store.Store) map[string][]string
 		}
 	}
 	before := snapshotsOfPreciousState(t, st.DB)
-	for _, table := range []string{"memories", "memories_fts", "memories_fts_vocab", "memory_sync_outbox", "memory_sync_merges", "memory_tombstones", "sessions", "graph_deltas"} {
+	for _, table := range []string{"memories", "memories_fts", "memories_fts_vocab", "memory_votes", "memory_sync_outbox", "memory_sync_merges", "memory_tombstones", "sessions", "graph_deltas"} {
 		if len(before[table]) == 0 {
 			t.Fatalf("test premise snapshot for %s is empty", table)
 		}

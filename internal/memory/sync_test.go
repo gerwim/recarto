@@ -2,7 +2,9 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1317,5 +1319,244 @@ func TestMarkTombstonesPushedDoesNotDropNewerTombstoneVersion(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("a tombstone version newer than what was confirmed pushed must remain queued, got %+v", pendingTombs)
+	}
+}
+
+func TestSyncCRDTVerdictChangesAndHealConvergence(t *testing.T) {
+	ctx := context.Background()
+	clkA := clock.NewFake(time.UnixMilli(1_000_000))
+	clkB := clock.NewFake(time.UnixMilli(1_000_000))
+	srvClk := clock.NewFake(time.UnixMilli(1_000_000))
+	clientA := newTestEngine(t, clkA)
+	clientB := newTestEngine(t, clkB)
+	server := newTestEngine(t, srvClk)
+	fresh := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
+
+	id, _, _, err := clientA.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "sync crdt", Body: "unique sync crdt convergence body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientA.Rate(ctx, RateInput{ID: id, SessionID: "s1", Verdict: VerdictNoisy}); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := clientA.PendingPush(ctx)
+	staleNoisy := pending[0].Record
+	if out, _, err := server.SyncApply(ctx, staleNoisy); err != nil || out != SyncInserted {
+		t.Fatalf("initial insert: out=%v err=%v", out, err)
+	}
+
+	// Client A changes s1 from noisy -> verified (same updated_at on memory!).
+	clkA.Advance(time.Second)
+	if _, err := clientA.Rate(ctx, RateInput{ID: id, SessionID: "s1", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ = clientA.PendingPush(ctx)
+	if out, _, err := server.SyncApply(ctx, pending[0].Record); err != nil || out != SyncUpdated {
+		t.Fatalf("verdict change with older/equal updated_at must return SyncUpdated: out=%v err=%v", out, err)
+	}
+
+	// Stale push from older peer carrying old noisy vote is a SyncNoop.
+	if out, _, err := server.SyncApply(ctx, staleNoisy); err != nil || out != SyncNoop {
+		t.Fatalf("stale noisy push: out=%v err=%v, want SyncNoop", out, err)
+	}
+
+	// Repeated sync of current record is SyncNoop.
+	if out, _, err := server.SyncApply(ctx, pending[0].Record); err != nil || out != SyncNoop {
+		t.Fatalf("repeat push: out=%v err=%v, want SyncNoop", out, err)
+	}
+
+	srvRec, _ := server.GetByID(ctx, id)
+	if srvRec.NoiseCount != 0 || srvRec.UpvoteCount != 1 {
+		t.Fatalf("server counts = noise:%d up:%d, want 0/1", srvRec.NoiseCount, srvRec.UpvoteCount)
+	}
+
+	// Fresh store pull receives converged state.
+	if out, _, err := fresh.SyncApply(ctx, ToWireRecord(srvRec)); err != nil || out != SyncInserted {
+		t.Fatalf("fresh pull: out=%v err=%v", out, err)
+	}
+	freshRec, _ := fresh.GetByID(ctx, id)
+	if freshRec.NoiseCount != 0 || freshRec.UpvoteCount != 1 {
+		t.Fatalf("fresh counts = noise:%d up:%d, want 0/1", freshRec.NoiseCount, freshRec.UpvoteCount)
+	}
+
+	// Client B submits an older pre-verification dispute; server must NOT resurrect active dispute.
+	if _, _, err := clientB.SyncApply(ctx, staleNoisy); err != nil {
+		t.Fatal(err)
+	}
+	// Fake clock on clientB is at 1_000_000 (before s1's verified at 1_001_000).
+	if _, err := clientB.Rate(ctx, RateInput{ID: id, SessionID: "s-old", Verdict: VerdictOutdated, Reason: "pre-verify"}); err != nil {
+		t.Fatal(err)
+	}
+	pendingB, _ := clientB.PendingPush(ctx)
+	if _, _, err := server.SyncApply(ctx, pendingB[0].Record); err != nil {
+		t.Fatal(err)
+	}
+	srvRec, _ = server.GetByID(ctx, id)
+	if srvRec.ActiveDisputeCount != 0 {
+		t.Fatalf("pre-verification dispute resurrected active dispute: %+v", srvRec)
+	}
+}
+
+func TestSyncCRDTLosslessConcurrentCountingAtScale(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.UnixMilli(1_000_000))
+	server := newTestEngine(t, clk)
+	clientA := newTestEngine(t, clk)
+	clientB := newTestEngine(t, clk)
+	fresh := newTestEngine(t, clk)
+
+	id, _, _, err := server.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "scale", Body: "lossless concurrent vote counting body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 32; i++ {
+		if _, err := server.Rate(ctx, RateInput{
+			ID: id, SessionID: fmt.Sprintf("init-%02d", i), Verdict: VerdictVerified,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srvRec, _ := server.GetByID(ctx, id)
+	wireBase := ToWireRecord(srvRec)
+	if _, _, err := clientA.SyncApply(ctx, wireBase); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := clientB.SyncApply(ctx, wireBase); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := clientA.Rate(ctx, RateInput{ID: id, SessionID: "vm-a", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientB.Rate(ctx, RateInput{ID: id, SessionID: "vm-b", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+
+	pA, _ := clientA.PendingPush(ctx)
+	pB, _ := clientB.PendingPush(ctx)
+	if _, _, err := server.SyncApply(ctx, pA[0].Record); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := server.SyncApply(ctx, pB[0].Record); err != nil {
+		t.Fatal(err)
+	}
+	srvRec, _ = server.GetByID(ctx, id)
+	if srvRec.UpvoteCount != 34 {
+		t.Fatalf("server UpvoteCount = %d, want 34", srvRec.UpvoteCount)
+	}
+	if _, _, err := fresh.SyncApply(ctx, ToWireRecord(srvRec)); err != nil {
+		t.Fatal(err)
+	}
+	freshRec, _ := fresh.GetByID(ctx, id)
+	if freshRec.UpvoteCount != 34 {
+		t.Fatalf("fresh UpvoteCount = %d, want 34", freshRec.UpvoteCount)
+	}
+}
+
+func TestSyncCRDTOrderIndependentReplacementAndAlias(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.UnixMilli(1_000_000))
+	origin := newTestEngine(t, clk)
+	peer1 := newTestEngine(t, clk)
+	peer2 := newTestEngine(t, clk)
+
+	origBody := "always pass timeout flag when running integration tests in ci pipeline"
+	origID, _, _, err := origin.Record(ctx, NewMemory{
+		Kind: KindDecision, Title: "ci timeout", Body: origBody,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := origin.Rate(ctx, RateInput{ID: origID, SessionID: "s-up", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	repRes, err := origin.Rate(ctx, RateInput{
+		ID:      origID,
+		SessionID: "s1",
+		Verdict: VerdictOutdated,
+		Reason:  "local pipeline",
+		Replacement: &RateReplacement{
+			Body:  "always pass timeout flag when running integration tests in local pipeline",
+			Title: "local timeout",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repID := repRes.ReplacementID
+
+	pending, _ := origin.PendingPush(ctx)
+	byID := map[string]syncwire.Record{}
+	for _, p := range pending {
+		byID[p.Record.ID] = p.Record
+	}
+
+	// Order 1: B arrives before A_superseded.
+	if out, id, err := peer1.SyncApply(ctx, byID[repID]); err != nil || out != SyncInserted || id != repID {
+		t.Fatalf("peer1 B first: out=%v id=%s err=%v", out, id, err)
+	}
+	if out, id, err := peer1.SyncApply(ctx, byID[origID]); err != nil || out != SyncInserted || id != origID {
+		t.Fatalf("peer1 A second: out=%v id=%s err=%v", out, id, err)
+	}
+
+	// Order 2: A_superseded arrives before B.
+	if out, id, err := peer2.SyncApply(ctx, byID[origID]); err != nil || out != SyncInserted || id != origID {
+		t.Fatalf("peer2 A first: out=%v id=%s err=%v", out, id, err)
+	}
+	if out, id, err := peer2.SyncApply(ctx, byID[repID]); err != nil || out != SyncInserted || id != repID {
+		t.Fatalf("peer2 B second: out=%v id=%s err=%v", out, id, err)
+	}
+
+	for i, p := range []*Engine{peer1, peer2} {
+		aRec, _ := p.GetByID(ctx, origID)
+		bRec, _ := p.GetByID(ctx, repID)
+		if aRec.Status != "superseded" || aRec.UpvoteCount != 1 {
+			t.Fatalf("peer%d A = %+v", i+1, aRec)
+		}
+		if bRec.Status != "active" || bRec.UpvoteCount != 0 || bRec.SupersedesID != origID {
+			t.Fatalf("peer%d B = %+v", i+1, bRec)
+		}
+	}
+}
+
+func TestSyncWireOmitsLocalFieldsAnd1100Compat(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
+
+	id, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "wire", Body: "check wire fields",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Rate(ctx, RateInput{ID: id, SessionID: "s1", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := e.PendingPush(ctx)
+	b, err := json.Marshal(pending[0].Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if strings.Contains(s, "recall_count") || strings.Contains(s, "last_used_epoch") {
+		t.Fatalf("wire JSON must omit local fields: %s", s)
+	}
+
+	// 1.10.0-style record without Votes/DisputeArchived/SupersedesID preserves local votes.
+	legacy := syncwire.Record{
+		ID: id, Kind: string(KindLearning), Title: "wire", Body: "check wire fields",
+		CreatedAt: 1_000_000, UpdatedAt: 1_000_000, Status: "active", Confidence: 1.0,
+	}
+	if out, _, err := e.SyncApply(ctx, legacy); err != nil || out != SyncNoop {
+		t.Fatalf("legacy apply: out=%v err=%v", out, err)
+	}
+	got, _ := e.GetByID(ctx, id)
+	if got.UpvoteCount != 1 {
+		t.Fatalf("legacy apply lost local votes: %+v", got)
 	}
 }

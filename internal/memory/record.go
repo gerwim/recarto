@@ -87,7 +87,18 @@ type Record struct {
 	Pinned             bool
 	Status             string
 	SupersededBy       string
+	SupersedesID       string
 	SimHash            uint64
 	Extra              map[string]any
 	Refs               []Ref
+	UpvoteCount        int
+	NoiseCount         int
+	DownvoteCount      int
+	LastVerifiedAt     int64
+	DisputedAt         int64
+	DisputeReason      string
+	ActiveDisputeCount int
+	DisputeArchived    bool
+	RecallCount        int           // local-only, never put on wire
+	Votes              []SessionVote // populated by GetByID, AllRecords, PendingPush
 }

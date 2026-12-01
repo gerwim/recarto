@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 29
+const schemaVersion = 30
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -650,6 +650,43 @@ DROP TABLE _v27;
 			}
 			if _, err := c.ExecContext(ctx,
 				`ALTER TABLE `+col.table+` ADD COLUMN `+col.name+` INTEGER`); err != nil {
+				return err
+			}
+		}
+		return nil
+	}},
+	// v30: per-session memory feedback votes and derived aggregate/dispute state.
+	{sql: `
+CREATE TABLE IF NOT EXISTS memory_votes (
+  memory_id  TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  verdict    TEXT NOT NULL CHECK (verdict IN ('verified','noisy','outdated','incorrect')),
+  reason     TEXT NOT NULL DEFAULT '',
+  at         INTEGER NOT NULL,
+  PRIMARY KEY (memory_id, session_id)
+);
+`, run: func(ctx context.Context, c Conn) error {
+		for _, col := range []struct{ name, def string }{
+			{"supersedes_id", "TEXT NOT NULL DEFAULT ''"},
+			{"upvote_count", "INTEGER NOT NULL DEFAULT 0"},
+			{"noise_count", "INTEGER NOT NULL DEFAULT 0"},
+			{"downvote_count", "INTEGER NOT NULL DEFAULT 0"},
+			{"last_verified_at", "INTEGER NOT NULL DEFAULT 0"},
+			{"disputed_at", "INTEGER NOT NULL DEFAULT 0"},
+			{"dispute_reason", "TEXT NOT NULL DEFAULT ''"},
+			{"active_dispute_count", "INTEGER NOT NULL DEFAULT 0"},
+			{"dispute_archived", "INTEGER NOT NULL DEFAULT 0"},
+		} {
+			var n int
+			if err := c.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name = ?`, col.name).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				continue
+			}
+			if _, err := c.ExecContext(ctx,
+				`ALTER TABLE memories ADD COLUMN `+col.name+` `+col.def); err != nil {
 				return err
 			}
 		}

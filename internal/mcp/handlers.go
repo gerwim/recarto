@@ -363,6 +363,7 @@ func viewOf(r *memory.Record) MemoryView {
 		Branch:             r.Branch,
 		Pinned:             r.Pinned,
 		ReinforcementCount: r.ReinforcementCount,
+		Caveat:             memory.DisputeCaveat(r),
 	}
 }
 

@@ -12,6 +12,7 @@ The tools named here are tools of the `recarto` MCP server. Your host may list t
 - `list_memory`: list stored memories by kind or branch.
 - `get_memory`: read one memory by id.
 - `forget_memory`: delete a memory recorded in error.
+- `rate_memory`: verify, flag noisy, or dispute/replace a memory.
 
 Use the code graph instead of reading whole files or grepping:
 - `search_graph`: find symbols by name or concept; pass `candidate_symbols`, the names you expect.

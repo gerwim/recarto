@@ -154,7 +154,7 @@ func usage(w io.Writer) error {
   recall [hint]     ranked, budgeted recall (--files --symbols --kind --limit --budget)
   bug add|search    record or search bug memories
   feedback          triage cross-repo Recarto bug reports (list|show|resolve) — works anywhere
-  memory show       render all active memory as markdown (--branch)
+  memory <sub>      inspect or rate memories (show|rate|disputed)
   index             build/refresh the code graph for this worktree (--force: full rebuild/heal)
   graph <sub>       query the code graph (search|grep|callers|callees|impls|annotated|outline|arch|query|snippet)
   compact           prune/decay memory + drop the graph of dead and unused worktrees (--force --dry-run --budget-tokens --vacuum)

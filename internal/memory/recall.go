@@ -135,7 +135,7 @@ func (e *Engine) Recall(ctx context.Context, q RecallQuery) (RecallResultSet, er
 		_ = e.led.Incr(ctx, "lifetime", "recall_misses", 1)
 		return RecallResultSet{}, nil
 	}
-	e.NoteRecalled(ctx, out)
+	e.noteRecalled(ctx, out, !q.Baseline)
 	return RecallResultSet{Results: out, TokensUsed: used, Truncated: truncated}, nil
 }
 
@@ -152,9 +152,13 @@ func (e *Engine) Ranked(ctx context.Context, q RecallQuery) ([]RecallResult, err
 	return out, nil
 }
 
-// NoteRecalled counts rs as recalled and stamps them as used, as Recall does
-// for the set it returns.
+// NoteRecalled counts rs as recalled and stamps recall_count without refreshing
+// last_used_epoch (used by passive SessionStart / baseline callers).
 func (e *Engine) NoteRecalled(ctx context.Context, rs []RecallResult) {
+	e.noteRecalled(ctx, rs, false)
+}
+
+func (e *Engine) noteRecalled(ctx context.Context, rs []RecallResult, refreshEpoch bool) {
 	used := 0
 	for _, r := range rs {
 		used += ledger.EstimateTokens(r.Record.Title + " " + r.Record.Body)
@@ -163,7 +167,7 @@ func (e *Engine) NoteRecalled(ctx context.Context, rs []RecallResult) {
 	_ = e.led.Incr(ctx, "lifetime", "recall_tokens_injected", int64(used))
 	// Stamp recall usage so decay can measure "epochs since last used"
 	// (Phase 3 compaction). Best-effort — must not fail the recall.
-	_ = e.stampRecalled(ctx, rs)
+	_ = e.stampRecalled(ctx, rs, refreshEpoch)
 }
 
 // scored returns q's scored candidates, unsorted, and the cap on returned
@@ -301,7 +305,7 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 	}
 	score := (wStructural*sig["structural"] + wRelevance*(lexical+semantic)/arms +
 		wRecency*sig["recency"] + wReinforcement*sig["reinforcement"] +
-		wBranch*sig["branch"]) * r.Confidence
+		wBranch*sig["branch"]) * r.Confidence * trustFactor(r)
 
 	var dangling []Ref
 	if d, derr := e.Dangling(ctx, q.Worktree, r); derr == nil && len(d) > 0 {
@@ -312,6 +316,28 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 		}
 	}
 	return RecallResult{Record: r, Score: score, Signals: sig, DanglingRefs: dangling}
+}
+
+func trustFactor(r *Record) float64 {
+	if r == nil {
+		return 1.0
+	}
+	f := 1.0
+	if r.UpvoteCount > 0 {
+		f *= 1.0 + 0.20*math.Min(1.0, math.Log1p(float64(r.UpvoteCount))/math.Log(11))
+	}
+	if r.NoiseCount > 0 {
+		denom := max(3, max(r.RecallCount, r.NoiseCount+r.UpvoteCount))
+		f *= 1.0 - 0.15*math.Min(1.0, float64(r.NoiseCount)/float64(denom))
+	}
+	if !r.Pinned && r.UpvoteCount == 0 && r.RecallCount >= 15 &&
+		(r.Kind == KindLearning || r.Kind == KindDecision) {
+		f *= 0.92
+	}
+	if r.ActiveDisputeCount > 0 {
+		f *= 0.35
+	}
+	return f
 }
 
 // selectWithinBudget assembles the returned set: pinned do_not_repeat first under
