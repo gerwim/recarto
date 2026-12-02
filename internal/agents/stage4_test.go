@@ -184,7 +184,7 @@ func testStage4LongDisputeCaveatsBudgetAndResume(t *testing.T) {
 	t.Setenv("RECARTO_SESSION_BUDGET", "520")
 	longReason := strings.Repeat("disputed reason ", 150) // >2000 chars
 
-	mustRecRate := func(eng *memory.Engine, nm memory.NewMemory, sess string) string {
+	mustRecRate := func(eng *memory.Engine, nm memory.NewMemory, sess string) {
 		id, _, _, err := eng.Record(ctx, nm)
 		if err != nil {
 			t.Fatal(err)
@@ -192,13 +192,12 @@ func testStage4LongDisputeCaveatsBudgetAndResume(t *testing.T) {
 		if _, err := eng.Rate(ctx, memory.RateInput{ID: id, SessionID: sess, Verdict: memory.VerdictIncorrect, Reason: longReason}); err != nil {
 			t.Fatal(err)
 		}
-		return id
 	}
 
-	id1 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 1", Body: "body one", Branch: a.Git.Branch}, "r1")
-	id2 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 2", Body: strings.Repeat("extra ", 60), Branch: a.Git.Branch}, "r2")
-	ws1 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 1", Body: "ws body one"}, "w1")
-	ws2 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 2", Body: strings.Repeat("ws extra ", 60)}, "w2")
+	mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 1", Body: "body one", Branch: a.Git.Branch}, "r1")
+	mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 2", Body: strings.Repeat("extra ", 60), Branch: a.Git.Branch}, "r2")
+	mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 1", Body: "ws body one"}, "w1")
+	mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 2", Body: strings.Repeat("ws extra ", 60)}, "w2")
 
 	blk := start(t, a, "s-disp", "startup")
 	if !strings.Contains(blk, "repo dec") || !strings.Contains(blk, "ws dec") {
@@ -216,7 +215,6 @@ func testStage4LongDisputeCaveatsBudgetAndResume(t *testing.T) {
 			dropped++
 		}
 	}
-	_, _, _, _ = id1, id2, ws1, ws2
 	if dropped == 0 {
 		t.Fatalf("expected at least one disputed memory dropped under tight budget:\n%s", blk)
 	}
