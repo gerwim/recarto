@@ -319,3 +319,40 @@ func TestImportOversizedDecompressedBodyAppliesNothing(t *testing.T) {
 		t.Fatalf("changes after a rejected oversized import = %+v, want none: a rejected import must not partially apply", cr.Records)
 	}
 }
+
+func TestImportBypassesSecretFilter(t *testing.T) {
+	t.Setenv("RECARTO_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	client, base := testServer(t, "s3cret")
+
+	gh := "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+	passphrase := "Correct Horse Battery Staple 29!"
+	entries := []syncwire.ExportEntry{
+		{
+			RepoKey: "repoA",
+			Record: syncwire.Record{
+				ID:        "secret-import-1",
+				Kind:      "learning",
+				Title:     "historical",
+				Body:      "legacy token " + gh,
+				Extra:     map[string]any{"root_cause": `password = "` + passphrase + `"`},
+				CreatedAt: 100,
+				UpdatedAt: 100,
+				Votes: []syncwire.Vote{
+					{SessionID: "s1", Verdict: "outdated", Reason: "rotated " + gh, At: 150},
+				},
+			},
+		},
+	}
+	resp := doImport(t, client, base, "s3cret", entries)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var ir syncwire.ImportResponse
+	if err := json.NewDecoder(resp.Body).Decode(&ir); err != nil {
+		t.Fatal(err)
+	}
+	if ir.TotalAccepted != 1 {
+		t.Fatalf("import response = %+v, want TotalAccepted=1", ir)
+	}
+}

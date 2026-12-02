@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/app"
@@ -62,14 +63,14 @@ func memoryShow(ctx context.Context, a *app.App, w io.Writer, args []string) err
 	return err
 }
 
-func parseRateArgs(args []string) (id, verdict, reason string, err error) {
+func parseRateArgs(args []string) (id, verdict, reason string, allowSecret bool, err error) {
 	var pos []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case arg == "--reason" || arg == "-reason":
 			if i+1 >= len(args) {
-				return "", "", "", fmt.Errorf("memory rate: --reason requires a value")
+				return "", "", "", false, fmt.Errorf("memory rate: --reason requires a value")
 			}
 			i++
 			reason = args[i]
@@ -77,20 +78,29 @@ func parseRateArgs(args []string) (id, verdict, reason string, err error) {
 			reason = strings.TrimPrefix(arg, "--reason=")
 		case strings.HasPrefix(arg, "-reason="):
 			reason = strings.TrimPrefix(arg, "-reason=")
+		case arg == "--allow-secret" || arg == "-allow-secret":
+			allowSecret = true
+		case strings.HasPrefix(arg, "--allow-secret=") || strings.HasPrefix(arg, "-allow-secret="):
+			raw := strings.TrimPrefix(strings.TrimPrefix(arg, "--allow-secret="), "-allow-secret=")
+			v, perr := strconv.ParseBool(raw)
+			if perr != nil {
+				return "", "", "", false, fmt.Errorf("memory rate: invalid --allow-secret value %q", raw)
+			}
+			allowSecret = v
 		case strings.HasPrefix(arg, "-"):
-			return "", "", "", fmt.Errorf("memory rate: unknown flag %q", arg)
+			return "", "", "", false, fmt.Errorf("memory rate: unknown flag %q", arg)
 		default:
 			pos = append(pos, arg)
 		}
 	}
 	if len(pos) != 2 {
-		return "", "", "", fmt.Errorf("usage: recarto memory rate <id> <verified|noisy|outdated|incorrect> [--reason \"...\"]")
+		return "", "", "", false, fmt.Errorf("usage: recarto memory rate <id> <verified|noisy|outdated|incorrect> [--reason \"...\"] [--allow-secret]")
 	}
-	return pos[0], pos[1], reason, nil
+	return pos[0], pos[1], reason, allowSecret, nil
 }
 
 func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) error {
-	id, verdictStr, reason, err := parseRateArgs(args)
+	id, verdictStr, reason, allowSecret, err := parseRateArgs(args)
 	if err != nil {
 		return err
 	}
@@ -119,10 +129,11 @@ func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) err
 	found := false
 	for _, eng := range engines {
 		r, err := eng.Rate(ctx, memory.RateInput{
-			ID:        id,
-			SessionID: sessionID,
-			Verdict:   v,
-			Reason:    reason,
+			ID:          id,
+			SessionID:   sessionID,
+			Verdict:     v,
+			Reason:      reason,
+			AllowSecret: allowSecret,
 		})
 		if err != nil {
 			return err

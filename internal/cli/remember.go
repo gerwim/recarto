@@ -32,6 +32,7 @@ func Remember(ctx context.Context, a *app.App, w io.Writer, args []string) error
 	tags := fs.String("tags", "", "comma-separated tag refs")
 	pin := fs.Bool("pin", false, "pin (never evicted)")
 	global := fs.Bool("global", false, "store repo-global (not branch-scoped)")
+	allowSecret := fs.Bool("allow-secret", false, "allow content that looks like a secret")
 	if helped, err := parseFlags(fs, args[1:]); err != nil || helped {
 		return err
 	}
@@ -40,15 +41,16 @@ func Remember(ctx context.Context, a *app.App, w io.Writer, args []string) error
 	}
 
 	id, reinforced, conflicts, err := a.Engine.Record(ctx, memory.NewMemory{
-		Kind:     kind,
-		Title:    *title,
-		Body:     *body,
-		Refs:     refsFromFlags(a.Git.Worktree, *files, *symbols, *tags),
-		Branch:   branchFor(a, *global),
-		Worktree: a.Git.Worktree,
-		Author:   "cli",
-		Source:   "cli",
-		Pinned:   *pin,
+		Kind:        kind,
+		Title:       *title,
+		Body:        *body,
+		Refs:        refsFromFlags(a.Git.Worktree, *files, *symbols, *tags),
+		Branch:      branchFor(a, *global),
+		Worktree:    a.Git.Worktree,
+		Author:      "cli",
+		Source:      "cli",
+		Pinned:      *pin,
+		AllowSecret: *allowSecret,
 	})
 	if err != nil {
 		return err
