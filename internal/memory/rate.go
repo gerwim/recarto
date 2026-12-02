@@ -445,7 +445,7 @@ func (e *Engine) rateWithReplacementTx(ctx context.Context, c store.Conn, in Rat
 	bands := bandHashes(minHashSignature(set))
 	sim := simHash64(set)
 	supersededAt := max(now, target.updatedAt+1)
-	if err := e.insert(ctx, c, newID, nm, repSearchText, sim, bands, now); err != nil {
+	if err := e.insert(ctx, c, newID, nm, repSearchText, sim, bands, now, []string{in.ID}); err != nil {
 		return RateResult{}, err
 	}
 	if _, err := c.ExecContext(ctx,

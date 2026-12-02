@@ -1,0 +1,487 @@
+package memory
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/gerwim/recarto/internal/clock"
+)
+
+type fakeAnchorResolver struct {
+	hashes map[string]string
+}
+
+func (f fakeAnchorResolver) Dangling(_ context.Context, _ string, _ []Ref) ([]Ref, error) {
+	return nil, nil
+}
+
+func (f fakeAnchorResolver) ResolveRefs(_ context.Context, _ string, refs []Ref) ([]ResolvedRef, bool, error) {
+	out := make([]ResolvedRef, len(refs))
+	for i, r := range refs {
+		h := f.hashes[string(r.Type)+":"+r.Value]
+		out[i] = ResolvedRef{Ref: r, Present: true, Hash: h}
+	}
+	return out, true, nil
+}
+
+func TestConsolidateManyToOneAtomicAndNearDupExcluded(t *testing.T) {
+	clk := clock.NewFake(time.UnixMilli(1_000_000))
+	e := newTestEngine(t, clk)
+	ctx := context.Background()
+
+	idA, _, _, err := e.Record(ctx, NewMemory{
+		Kind:   KindLearning,
+		Title:  "SQLite WAL busy timeout",
+		Body:   "SQLite WAL mode requires setting busy_timeout to 5000ms so concurrent writers wait instead of failing immediately with SQLITE_BUSY",
+		Branch: "main",
+		Source: "mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+
+	idB, _, _, err := e.Record(ctx, NewMemory{
+		Kind:   KindLearning,
+		Title:  "SQLite write contention",
+		Body:   "Always configure PRAGMA synchronous NORMAL alongside WAL journal mode for balanced durability and throughput in local stores",
+		Branch: "main",
+		Source: "mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+
+	idC, _, _, err := e.Record(ctx, NewMemory{
+		Kind:   KindLearning,
+		Title:  "Unrelated HTTP client timeout",
+		Body:   "HTTP sync client uses a 30s request timeout for batch uploads",
+		Branch: "main",
+		Source: "mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+
+	// Consolidated body has Jaccard >= 0.55 with idA; near-dup exclusion must
+	// prevent reinforcing idA and instead insert D while superseding A and B.
+	res, err := e.RecordWithResult(ctx, NewMemory{
+		Kind:          KindLearning,
+		Title:         "SQLite WAL configuration",
+		Body:          "SQLite WAL mode requires setting busy_timeout to 5000ms so concurrent writers wait instead of failing immediately with SQLITE_BUSY",
+		Branch:        "main",
+		Source:        "mcp",
+		SupersedesIDs: []string{idA, idB},
+		InheritRefs:   true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Reinforced {
+		t.Fatal("expected new consolidated memory, got Reinforced=true")
+	}
+	if len(res.SupersededIDs) != 2 || res.SupersededIDs[0] != idA || res.SupersededIDs[1] != idB {
+		t.Fatalf("SupersededIDs = %v, want [%s %s]", res.SupersededIDs, idA, idB)
+	}
+
+	recD, err := e.GetByID(ctx, res.ID)
+	if err != nil || recD == nil {
+		t.Fatalf("GetByID(D) = %v, %v", recD, err)
+	}
+	if recD.Status != "active" || recD.SupersedesID != idA {
+		t.Fatalf("D status=%q supersedes_id=%q, want active / %s", recD.Status, recD.SupersedesID, idA)
+	}
+
+	for _, tid := range []string{idA, idB} {
+		rec, err := e.GetByID(ctx, tid)
+		if err != nil || rec == nil {
+			t.Fatalf("GetByID(%s) = %v, %v", tid, rec, err)
+		}
+		if rec.Status != "superseded" || rec.SupersededBy != res.ID {
+			t.Fatalf("%s status=%q superseded_by=%q, want superseded / %s", tid, rec.Status, rec.SupersededBy, res.ID)
+		}
+	}
+	recC, _ := e.GetByID(ctx, idC)
+	if recC.Status != "active" {
+		t.Fatalf("C status = %q, want active", recC.Status)
+	}
+
+	// Superseded targets must be removed from lexical recall.
+	recalled, err := e.Recall(ctx, RecallQuery{
+		TaskHint:    "SQLite WAL busy_timeout synchronous NORMAL",
+		Branch:      "main",
+		LexicalOnly: true,
+		Limit:       10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recalled.Results {
+		if r.Record.ID == idA || r.Record.ID == idB {
+			t.Fatalf("superseded memory %s still returned by lexical recall", r.Record.ID)
+		}
+	}
+
+	// All affected rows {D, A, B} must be queued in sync outbox.
+	pending, err := e.PendingPush(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued := make(map[string]bool, len(pending))
+	for _, p := range pending {
+		queued[p.Record.ID] = true
+	}
+	for _, want := range []string{res.ID, idA, idB} {
+		if !queued[want] {
+			t.Fatalf("PendingPush missing %s; got %v", want, queued)
+		}
+	}
+}
+
+func TestConsolidateMetadataPreservation(t *testing.T) {
+	clk := clock.NewFake(time.UnixMilli(2_000_000))
+	e := newTestEngine(t, clk)
+	ctx := context.Background()
+
+	e.SetRefResolver(fakeAnchorResolver{hashes: map[string]string{
+		"file:a.go":  "oldhashA",
+		"file:b.go":  "oldhashB",
+		"symbol:Foo": "oldsymFoo",
+	}})
+
+	idA, _, _, err := e.Record(ctx, NewMemory{
+		Kind:     KindDecision,
+		Title:    "Decision A",
+		Body:     "First architectural decision about component alpha",
+		Refs:     []Ref{{Type: RefFile, Value: "a.go"}, {Type: RefTag, Value: "arch"}},
+		Branch:   "main",
+		Worktree: "/wt",
+		Pinned:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+
+	idB, _, _, err := e.Record(ctx, NewMemory{
+		Kind:     KindDecision,
+		Title:    "Decision B",
+		Body:     "Second architectural decision about component beta",
+		Refs:     []Ref{{Type: RefFile, Value: "b.go"}, {Type: RefSymbol, Value: "Foo"}, {Type: RefTag, Value: "arch"}},
+		Branch:   "main",
+		Worktree: "/wt",
+		Pinned:   false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+
+	// Votes on A: s1@t1 verified, s2@t3 verified, s3@t4 outdated
+	// Votes on B: s2@t5 verified, s4@t2 verified, s5@t6 noisy
+	var tS1, tS2B, tS4 int64
+	rateStep := func(in RateInput) int64 {
+		clk.Advance(time.Millisecond)
+		if _, err := e.Rate(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+		return clk.Now().UnixMilli()
+	}
+	tS1 = rateStep(RateInput{ID: idA, SessionID: "s1", Verdict: VerdictVerified})
+	tS4 = rateStep(RateInput{ID: idB, SessionID: "s4", Verdict: VerdictVerified})
+	_ = rateStep(RateInput{ID: idA, SessionID: "s2", Verdict: VerdictVerified})
+	_ = rateStep(RateInput{ID: idA, SessionID: "s3", Verdict: VerdictOutdated, Reason: "stale"})
+	tS2B = rateStep(RateInput{ID: idB, SessionID: "s2", Verdict: VerdictVerified})
+	_ = rateStep(RateInput{ID: idB, SessionID: "s5", Verdict: VerdictNoisy, Reason: "too verbose"})
+	clk.Advance(time.Second)
+
+	// Update resolver hashes so consolidation snapshots fresh anchor hashes.
+	e.SetRefResolver(fakeAnchorResolver{hashes: map[string]string{
+		"file:a.go":  "newhashA",
+		"file:b.go":  "newhashB",
+		"symbol:Foo": "newsymFoo",
+	}})
+
+	res, err := e.RecordWithResult(ctx, NewMemory{
+		Kind:          KindDecision,
+		Title:         "Consolidated Decision",
+		Body:          "Unified architectural decision covering alpha and beta",
+		Branch:        "main",
+		Worktree:      "/wt",
+		Pinned:        false, // must inherit true from idA
+		SupersedesIDs: []string{idA, idB},
+		InheritRefs:   true,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := e.GetByID(ctx, res.ID)
+	if err != nil || rec == nil {
+		t.Fatalf("GetByID = %v, %v", rec, err)
+	}
+	if !rec.Pinned {
+		t.Fatal("expected Pinned=true inherited from idA")
+	}
+	if rec.UpvoteCount != 3 || rec.LastVerifiedAt != tS2B || rec.NoiseCount != 0 || rec.DownvoteCount != 0 || rec.ActiveDisputeCount != 0 {
+		t.Fatalf("unexpected feedback counts: up=%d last=%d (want %d) noise=%d down=%d disputes=%d",
+			rec.UpvoteCount, rec.LastVerifiedAt, tS2B, rec.NoiseCount, rec.DownvoteCount, rec.ActiveDisputeCount)
+	}
+	if len(rec.Votes) != 3 {
+		t.Fatalf("expected 3 carried verified votes, got %d: %+v", len(rec.Votes), rec.Votes)
+	}
+	voteBySess := map[string]SessionVote{}
+	for _, sv := range rec.Votes {
+		voteBySess[sv.SessionID] = sv
+	}
+	if voteBySess["s1"].At != tS1 || voteBySess["s2"].At != tS2B || voteBySess["s4"].At != tS4 {
+		t.Fatalf("unexpected carried votes: %+v", voteBySess)
+	}
+
+	gotRefs := map[string]string{}
+	for _, r := range rec.Refs {
+		gotRefs[string(r.Type)+":"+r.Value] = r.AnchorHash
+	}
+	if len(gotRefs) != 4 {
+		t.Fatalf("expected 4 unioned refs, got %+v", rec.Refs)
+	}
+	if gotRefs["file:a.go"] != "newhashA" || gotRefs["file:b.go"] != "newhashB" || gotRefs["symbol:Foo"] != "newsymFoo" {
+		t.Fatalf("expected fresh anchor hashes, got %+v", gotRefs)
+	}
+
+	// Explicit refs disable inheritance.
+	resExplicit, err := e.RecordWithResult(ctx, NewMemory{
+		Kind:          KindDecision,
+		Title:         "Explicit Ref Decision",
+		Body:          "Replacing consolidated decision with explicit ref only",
+		Refs:          []Ref{{Type: RefFile, Value: "only.go"}},
+		Branch:        "main",
+		Worktree:      "/wt",
+		SupersedesIDs: []string{res.ID},
+		InheritRefs:   false,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recExplicit, _ := e.GetByID(ctx, resExplicit.ID)
+	if len(recExplicit.Refs) != 1 || recExplicit.Refs[0].Value != "only.go" {
+		t.Fatalf("expected only explicit ref, got %+v", recExplicit.Refs)
+	}
+
+	// Stage 1 invariant: rate_memory replacement starts with zero inherited votes.
+	idRated, _, _, err := e.Record(ctx, NewMemory{
+		Kind:   KindLearning,
+		Title:  "Outdated fact",
+		Body:   "Old fact that was once verified",
+		Branch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	if _, err := e.Rate(ctx, RateInput{ID: idRated, SessionID: "s1", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	rateRes, err := e.Rate(ctx, RateInput{
+		ID:        idRated,
+		SessionID: "s2",
+		Verdict:   VerdictOutdated,
+		Reason:    "changed",
+		Replacement: &RateReplacement{
+			Title:  "Updated fact",
+			Body:   "New fact replacing the outdated one",
+			Branch: "main",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repRec, _ := e.GetByID(ctx, rateRes.ReplacementID)
+	if repRec.UpvoteCount != 0 || len(repRec.Votes) != 0 {
+		t.Fatalf("rate_memory replacement should have 0 votes, got up=%d votes=%+v", repRec.UpvoteCount, repRec.Votes)
+	}
+}
+
+func TestConsolidateSyncConvergence(t *testing.T) {
+	clk := clock.NewFake(time.UnixMilli(3_000_000))
+	origin := newTestEngine(t, clk)
+	peer1 := newTestEngine(t, clk)
+	peer2 := newTestEngine(t, clk)
+	ctx := context.Background()
+
+	idA, _, _, err := origin.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "A", Body: "Alpha memory content for sync convergence", Refs: []Ref{{Type: RefFile, Value: "a.go"}}, Pinned: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, _, _, err := origin.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "B", Body: "Beta memory content for sync convergence", Refs: []Ref{{Type: RefFile, Value: "b.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []RateInput{
+		{ID: idA, SessionID: "s1", Verdict: VerdictVerified},
+		{ID: idB, SessionID: "s2", Verdict: VerdictVerified},
+		{ID: idB, SessionID: "s3", Verdict: VerdictVerified},
+	} {
+		clk.Advance(time.Millisecond)
+		if _, err := origin.Rate(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed peers with initial A and B before consolidation.
+	initial, err := origin.PendingPush(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initVers []IDVersion
+	for _, item := range initial {
+		initVers = append(initVers, IDVersion{ID: item.Record.ID, Version: item.Version})
+		for _, peer := range []*Engine{peer1, peer2} {
+			if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := origin.ClearPushed(ctx, initVers); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(time.Second)
+	res, err := origin.RecordWithResult(ctx, NewMemory{
+		Kind:          KindLearning,
+		Title:         "Consolidated A+B",
+		Body:          "Alpha and Beta combined memory content for sync convergence",
+		SupersedesIDs: []string{idA, idB},
+		InheritRefs:   true,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := origin.PendingPush(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recD, recA, recB := batch[0].Record, batch[0].Record, batch[0].Record
+	for _, item := range batch {
+		switch item.Record.ID {
+		case res.ID:
+			recD = item.Record
+		case idA:
+			recA = item.Record
+		case idB:
+			recB = item.Record
+		}
+	}
+
+	// Peer 1 applies D first, then A and B.
+	if _, _, err := peer1.SyncApply(ctx, recD); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := peer1.SyncApply(ctx, recA); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := peer1.SyncApply(ctx, recB); err != nil {
+		t.Fatal(err)
+	}
+	// Peer 2 applies A and B first, then D.
+	if _, _, err := peer2.SyncApply(ctx, recA); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := peer2.SyncApply(ctx, recB); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := peer2.SyncApply(ctx, recD); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, peer := range map[string]*Engine{"peer1": peer1, "peer2": peer2} {
+		d, _ := peer.GetByID(ctx, res.ID)
+		a, _ := peer.GetByID(ctx, idA)
+		b, _ := peer.GetByID(ctx, idB)
+		if d == nil || d.Status != "active" || !d.Pinned || d.UpvoteCount != 3 || len(d.Refs) != 2 {
+			t.Fatalf("%s D = %+v, want active pinned upvote=3 refs=2", name, d)
+		}
+		if a == nil || a.Status != "superseded" || a.SupersededBy != res.ID {
+			t.Fatalf("%s A = %+v, want superseded by %s", name, a, res.ID)
+		}
+		if b == nil || b.Status != "superseded" || b.SupersededBy != res.ID {
+			t.Fatalf("%s B = %+v, want superseded by %s", name, b, res.ID)
+		}
+	}
+}
+
+func TestConsolidateInactiveAndMissingTargets(t *testing.T) {
+	clk := clock.NewFake(time.UnixMilli(4_000_000))
+	e := newTestEngine(t, clk)
+	ctx := context.Background()
+
+	idActive, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "Active", Body: "Still active memory alpha", Refs: []Ref{{Type: RefFile, Value: "active.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idOld, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "Old", Body: "Already superseded memory beta", Refs: []Ref{{Type: RefFile, Value: "old.go"}}, Pinned: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Rate(ctx, RateInput{ID: idOld, SessionID: "s1", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+	idRepl, _, _, _, err := e.RecordReplacing(ctx, NewMemory{
+		Kind: KindLearning, Title: "Repl", Body: "Replacement for old memory gamma", SupersedesID: idOld,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// mustHold=true with a missing target must fail with ErrNotHeld and leave idActive untouched.
+	_, err = e.RecordWithResult(ctx, NewMemory{
+		Kind:          KindLearning,
+		Title:         "Aborted",
+		Body:          "Should not be committed",
+		SupersedesIDs: []string{idActive, "missing-id"},
+	}, true)
+	if !errors.Is(err, ErrNotHeld) {
+		t.Fatalf("expected ErrNotHeld, got %v", err)
+	}
+	stillActive, _ := e.GetByID(ctx, idActive)
+	if stillActive.Status != "active" {
+		t.Fatalf("idActive status = %q after rollback, want active", stillActive.Status)
+	}
+
+	// mustHold=false with [idActive, idOld] supersedes only idActive and does not inherit from idOld.
+	res, err := e.RecordWithResult(ctx, NewMemory{
+		Kind:          KindLearning,
+		Title:         "Partial",
+		Body:          "Consolidates active only",
+		SupersedesIDs: []string{idActive, idOld},
+		InheritRefs:   true,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.SupersededIDs) != 1 || res.SupersededIDs[0] != idActive {
+		t.Fatalf("SupersededIDs = %v, want [%s]", res.SupersededIDs, idActive)
+	}
+	recOld, _ := e.GetByID(ctx, idOld)
+	if recOld.SupersededBy != idRepl {
+		t.Fatalf("already-superseded target superseded_by = %q, want %q", recOld.SupersededBy, idRepl)
+	}
+	recNew, _ := e.GetByID(ctx, res.ID)
+	if recNew.Pinned || recNew.UpvoteCount != 0 || len(recNew.Refs) != 1 || recNew.Refs[0].Value != "active.go" {
+		t.Fatalf("inherited from inactive target unexpectedly: %+v", recNew)
+	}
+}

@@ -47,10 +47,11 @@ SELECT id, kind, title, body, search_text, created_at, updated_at,
   FROM memories`
 
 // insert writes a brand-new memory row + refs + minhash bands + FTS entry,
-// optionally superseding a prior record. It runs on the caller's transaction
-// connection c so that the write (and the preceding near-dup check) is atomic.
+// optionally superseding prior active records. It runs on the caller's
+// transaction connection c so that the write (and the preceding near-dup check)
+// is atomic.
 func (e *Engine) insert(ctx context.Context, c store.Conn, id string, nm NewMemory,
-	searchText string, sim uint64, bands [lshBands]uint64, now int64) error {
+	searchText string, sim uint64, bands [lshBands]uint64, now int64, supersedeIDs []string) error {
 	extraJSON, err := marshalExtra(nm.Extra)
 	if err != nil {
 		return err
@@ -81,16 +82,19 @@ func (e *Engine) insert(ctx context.Context, c store.Conn, id string, nm NewMemo
 			return err
 		}
 	}
-	if nm.SupersedesID != "" {
+	for _, tid := range supersedeIDs {
+		if tid == "" {
+			continue
+		}
 		if _, err := c.ExecContext(ctx,
 			`UPDATE memories SET status='superseded', superseded_by=?, updated_at=MAX(updated_at + 1, ?)
-			  WHERE id=? AND status='active'`, id, now, nm.SupersedesID); err != nil {
+			  WHERE id=? AND status='active'`, id, now, tid); err != nil {
 			return err
 		}
 		// Drop the superseded row from the FTS index so it stops surfacing as a
 		// lexical candidate (recall filters it by status anyway, but this keeps
 		// the candidate pool clean).
-		if err := e.lex.Delete(ctx, c, nm.SupersedesID); err != nil {
+		if err := e.lex.Delete(ctx, c, tid); err != nil {
 			return err
 		}
 	}
@@ -257,77 +261,230 @@ func bodySnippet(body string) string {
 // committed row inside its own immediate transaction and reinforces instead of
 // inserting a duplicate — the §7.9 convergence guarantee.
 func (e *Engine) Record(ctx context.Context, nm NewMemory) (id string, reinforced bool, conflicts []ConflictCandidate, err error) {
-	id, reinforced, _, conflicts, err = e.record(ctx, nm, false)
-	return id, reinforced, conflicts, err
+	res, err := e.record(ctx, nm, false)
+	return res.ID, res.Reinforced, res.Conflicts, err
 }
 
-// RecordReplacing is Record for a memory that replaces nm.SupersedesID in this
-// store. When the store does not hold that memory as the write commits, nothing
-// is written and the error is ErrNotHeld. replaced reports whether this call
-// turned that memory from active to superseded.
+// RecordReplacing is Record for a memory that replaces nm.SupersedesID or
+// nm.SupersedesIDs in this store. When the store does not hold every listed
+// memory as the write commits, nothing is written and the error is ErrNotHeld.
+// replaced reports whether this call turned at least one memory from active to
+// superseded.
 func (e *Engine) RecordReplacing(ctx context.Context, nm NewMemory) (id string, reinforced, replaced bool, conflicts []ConflictCandidate, err error) {
-	return e.record(ctx, nm, true)
+	res, err := e.record(ctx, nm, true)
+	return res.ID, res.Reinforced, len(res.SupersededIDs) > 0, res.Conflicts, err
 }
 
-func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (id string, reinforced, replaced bool, conflicts []ConflictCandidate, err error) {
+// RecordWithResult records a memory (optionally superseding one or more prior
+// memories) and returns the full RecordResult. When mustHold is true, any
+// absent target ID in SupersedesID/SupersedesIDs aborts with ErrNotHeld.
+func (e *Engine) RecordWithResult(ctx context.Context, nm NewMemory, mustHold bool) (RecordResult, error) {
+	return e.record(ctx, nm, mustHold)
+}
+
+func normalizeSupersedesIDs(single string, list []string) []string {
+	if single == "" && len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, 1+len(list))
+	out := make([]string, 0, 1+len(list))
+	add := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	add(single)
+	for _, raw := range list {
+		add(raw)
+	}
+	return out
+}
+
+func (e *Engine) unionTargetRefsTx(ctx context.Context, c store.Conn, targetIDs []string) ([]Ref, error) {
+	type refKey struct {
+		typ RefType
+		val string
+	}
+	seen := make(map[refKey]bool)
+	var out []Ref
+	for _, tid := range targetIDs {
+		refs, err := e.loadRefsTx(ctx, c, tid)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range refs {
+			k := refKey{typ: r.Type, val: r.Value}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			r.AnchorHash = ""
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func collectCarriedVotesTx(ctx context.Context, c store.Conn, targetIDs []string) (map[string]SessionVote, error) {
+	carried := make(map[string]SessionVote)
+	for _, tid := range targetIDs {
+		votes, err := loadVotesTx(ctx, c, tid)
+		if err != nil {
+			return nil, err
+		}
+		var verified []SessionVote
+		for _, sv := range votes {
+			if sv.Verdict == VerdictVerified {
+				verified = append(verified, sv)
+			}
+		}
+		if len(verified) > 0 {
+			carried, _ = mergeVotes(carried, verified)
+		}
+	}
+	return carried, nil
+}
+
+func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (RecordResult, error) {
 	if !nm.Kind.Valid() {
-		return "", false, false, nil, errInvalidKind
+		return RecordResult{}, errInvalidKind
 	}
 	if err := checkNewMemory(nm); err != nil {
-		return "", false, false, nil, err
+		return RecordResult{}, err
 	}
 	if nm.Kind == KindDoNotRepeat {
 		nm.Pinned = true
 	}
-	nm.Refs, err = e.snapshotRefs(ctx, nm.Worktree, nm.Refs)
-	if err != nil {
-		return "", false, false, nil, err
+	targetIDs := normalizeSupersedesIDs(nm.SupersedesID, nm.SupersedesIDs)
+	primarySupersedes := ""
+	if len(targetIDs) > 0 {
+		primarySupersedes = targetIDs[0]
 	}
-	searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	if !nm.InheritRefs || len(targetIDs) == 0 {
+		var err error
+		nm.Refs, err = e.snapshotRefs(ctx, nm.Worktree, nm.Refs)
+		if err != nil {
+			return RecordResult{}, err
+		}
+	}
 	set := shingleSet(nm.Body)
 	bands := bandHashes(minHashSignature(set))
 	sim := simHash64(set)
 	now := e.clk.Now().UnixMilli()
 
+	var res RecordResult
 	if txErr := e.st.WriteTx(ctx, func(c store.Conn) error {
-		prior := ""
-		if nm.SupersedesID != "" {
-			err := c.QueryRowContext(ctx, `SELECT status FROM memories WHERE id=?`, nm.SupersedesID).Scan(&prior)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		type activeTarget struct {
+			id        string
+			updatedAt int64
+		}
+		var activeTargets []activeTarget
+		anyPinned := false
+		for _, tid := range targetIDs {
+			var status string
+			var pinned int
+			var updatedAt int64
+			err := c.QueryRowContext(ctx,
+				`SELECT status, pinned, updated_at FROM memories WHERE id=?`, tid).Scan(&status, &pinned, &updatedAt)
+			if errors.Is(err, sql.ErrNoRows) {
+				if mustHold {
+					// Checked in the write transaction, so a memory forgotten meanwhile cannot let the write land beside nothing.
+					return ErrNotHeld
+				}
+				continue
+			}
+			if err != nil {
 				return err
 			}
+			if status == "active" {
+				activeTargets = append(activeTargets, activeTarget{id: tid, updatedAt: updatedAt})
+				if pinned != 0 {
+					anyPinned = true
+				}
+			}
 		}
-		if mustHold && prior == "" {
-			// Checked in the write transaction, so a memory forgotten meanwhile cannot let the write land beside nothing.
-			return ErrNotHeld
+
+		excludeIDs := make(map[string]bool, len(targetIDs))
+		for _, tid := range targetIDs {
+			excludeIDs[tid] = true
 		}
-		candID, found, mid, ferr := e.findNearDup(ctx, c, nm.Kind, bands, set, nm.SupersedesID)
+		candID, found, mid, ferr := e.findNearDup(ctx, c, nm.Kind, bands, set, excludeIDs)
 		if ferr != nil {
 			return ferr
 		}
 		if found {
-			id, reinforced = candID, true
+			res = RecordResult{ID: candID, Reinforced: true}
 			return e.reinforceAndRefreshTx(ctx, c, candID, nm, now)
 		}
-		id, reinforced = ids.New(), false
-		if err := e.insert(ctx, c, id, nm, searchText, sim, bands, now); err != nil {
+
+		if anyPinned {
+			nm.Pinned = true
+		}
+		activeTargetIDs := make([]string, len(activeTargets))
+		for i, t := range activeTargets {
+			activeTargetIDs[i] = t.id
+		}
+		if nm.InheritRefs && len(activeTargetIDs) > 0 {
+			unionedRefs, err := e.unionTargetRefsTx(ctx, c, activeTargetIDs)
+			if err != nil {
+				return err
+			}
+			nm.Refs, err = e.snapshotRefs(ctx, nm.Worktree, unionedRefs)
+			if err != nil {
+				return err
+			}
+		}
+		searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+
+		var carriedVotes map[string]SessionVote
+		if len(activeTargetIDs) > 0 {
+			var err error
+			carriedVotes, err = collectCarriedVotesTx(ctx, c, activeTargetIDs)
+			if err != nil {
+				return err
+			}
+		}
+
+		newID := ids.New()
+		insertNM := nm
+		insertNM.SupersedesID = primarySupersedes
+		if err := e.insert(ctx, c, newID, insertNM, searchText, sim, bands, now, activeTargetIDs); err != nil {
 			return err
 		}
-		replaced = prior == "active"
-		if err := e.markDirty(ctx, c, id, now); err != nil {
+		if len(carriedVotes) > 0 {
+			if err := writeVotesTx(ctx, c, newID, carriedVotes); err != nil {
+				return err
+			}
+			derived := deriveFeedback(carriedVotes)
+			if _, err := c.ExecContext(ctx,
+				`UPDATE memories
+				    SET upvote_count = ?, noise_count = ?, downvote_count = ?,
+				        last_verified_at = ?, disputed_at = ?, dispute_reason = ?,
+				        active_dispute_count = ?
+				  WHERE id = ?`,
+				derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
+				derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
+				derived.ActiveDisputeCount, newID); err != nil {
+				return err
+			}
+		}
+		if err := e.markDirty(ctx, c, newID, now); err != nil {
 			return err
 		}
-		if replaced {
+		for _, t := range activeTargets {
 			// insert() just flipped the superseded row to status='superseded' — an
 			// explicit, locally-authored state change (not compaction), so it must
 			// propagate like any other authored write.
-			// The write transaction holds the store's write lock from the status read through insert's update, so the row cannot change in between.
-			if err := e.markDirty(ctx, c, nm.SupersedesID, now); err != nil {
+			if err := e.markDirty(ctx, c, t.id, max(t.updatedAt+1, now)); err != nil {
 				return err
 			}
 		}
 		// Advisory contradiction suspects, judged by the recording agent. Same
 		// transaction, so the read is consistent with the insert; never blocks it.
+		var conflicts []ConflictCandidate
 		if conflictKinds[nm.Kind] {
 			seen := map[string]bool{}
 			for _, m := range mid {
@@ -336,7 +493,7 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (id st
 					conflicts = append(conflicts, m)
 				}
 			}
-			if refCands, rerr := e.refConflicts(ctx, c, nm.Kind, id, nm.Refs); rerr == nil {
+			if refCands, rerr := e.refConflicts(ctx, c, nm.Kind, newID, nm.Refs); rerr == nil {
 				for _, m := range refCands {
 					if !seen[m.ID] {
 						seen[m.ID] = true
@@ -348,9 +505,15 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (id st
 				conflicts = conflicts[:maxConflictCandidates]
 			}
 		}
+		res = RecordResult{
+			ID:            newID,
+			Reinforced:    false,
+			SupersededIDs: activeTargetIDs,
+			Conflicts:     conflicts,
+		}
 		return nil
 	}); txErr != nil {
-		return "", false, false, nil, txErr
+		return RecordResult{}, txErr
 	}
 
 	// Best-effort counter bump. It MUST run outside the WriteTx above: the
@@ -358,7 +521,7 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (id st
 	// its own WriteTx) while holding it would deadlock. A failed stat must not
 	// fail an already-committed Record, so the error is intentionally ignored.
 	_ = e.led.Incr(ctx, "lifetime", "memories_recorded", 1)
-	return id, reinforced, replaced, conflicts, nil
+	return res, nil
 }
 
 // midCandidate is an internal pairing of a ConflictCandidate with its Jaccard
@@ -375,7 +538,7 @@ type midCandidate struct {
 // suspects Record surfaces. Middle-band candidates are returned sorted by
 // Jaccard descending so the highest-similarity suspects survive the cap in Record.
 func (e *Engine) findNearDup(ctx context.Context, c store.Conn, kind Kind,
-	bands [lshBands]uint64, set map[string]struct{}, excludeID string) (string, bool, []ConflictCandidate, error) {
+	bands [lshBands]uint64, set map[string]struct{}, excludeIDs map[string]bool) (string, bool, []ConflictCandidate, error) {
 	seen := map[string]bool{}
 	var candidates []string
 	for b := 0; b < lshBands; b++ {
@@ -407,7 +570,7 @@ func (e *Engine) findNearDup(ctx context.Context, c store.Conn, kind Kind,
 	}
 	var mid []midCandidate
 	for _, id := range candidates {
-		if excludeID != "" && id == excludeID {
+		if excludeIDs[id] {
 			continue
 		}
 		var title, body string

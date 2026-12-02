@@ -77,7 +77,7 @@ func (e *Engine) ImportMemory(ctx context.Context, im ImportMemory) (ImportOutco
 			return nil
 		}
 
-		candID, found, _, ferr := e.findNearDup(ctx, c, im.Kind, bands, set, "")
+		candID, found, _, ferr := e.findNearDup(ctx, c, im.Kind, bands, set, nil)
 		if ferr != nil {
 			return ferr
 		}
@@ -114,7 +114,7 @@ func (e *Engine) ImportMemory(ctx context.Context, im ImportMemory) (ImportOutco
 		// insert stamps both created_at and updated_at from im.CreatedAt, so an
 		// imported memory preserves its original timestamps rather than appearing
 		// artificially fresh in recency-ranked recall.
-		if err := e.insert(ctx, c, im.ID, nm, searchText, sim, bands, im.CreatedAt); err != nil {
+		if err := e.insert(ctx, c, im.ID, nm, searchText, sim, bands, im.CreatedAt, nil); err != nil {
 			return err
 		}
 		// im.ID may carry a stale memory_sync_merges alias from an earlier merge

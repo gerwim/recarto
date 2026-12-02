@@ -112,7 +112,7 @@ func insertActive(t *testing.T, e *Engine, kind Kind, body string, lastUsedEpoch
 	st := BuildSearchText(nm.Title, nm.Body, nm.Refs)
 	set := shingleSet(nm.Body)
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
-		if err := e.insert(ctx, c, id, nm, st, simHash64(set), bandHashes(minHashSignature(set)), 1); err != nil {
+		if err := e.insert(ctx, c, id, nm, st, simHash64(set), bandHashes(minHashSignature(set)), 1, nil); err != nil {
 			return err
 		}
 		_, err := c.ExecContext(ctx, `UPDATE memories SET last_used_epoch=? WHERE id=?`, lastUsedEpoch, id)

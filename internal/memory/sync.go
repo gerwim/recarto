@@ -671,7 +671,7 @@ func (e *Engine) syncInsertAbsentTx(ctx context.Context, c store.Conn, rec syncw
 	// the target's own superseded update syncs independently.
 	insertNM := nm
 	insertNM.SupersedesID = ""
-	if err := e.insert(ctx, c, rec.ID, insertNM, searchText, sim, bands, rec.CreatedAt); err != nil {
+	if err := e.insert(ctx, c, rec.ID, insertNM, searchText, sim, bands, rec.CreatedAt, nil); err != nil {
 		return SyncNoop, "", err
 	}
 	if err := e.clearSyncMerge(ctx, c, rec.ID); err != nil {
@@ -746,7 +746,7 @@ func (e *Engine) syncApplyAbsent(ctx context.Context, c store.Conn, rec syncwire
 	}
 
 	if effectiveStatus == "active" && rec.SupersedesID == "" {
-		candID, found, _, err := e.findNearDup(ctx, c, nm.Kind, bands, set, "")
+		candID, found, _, err := e.findNearDup(ctx, c, nm.Kind, bands, set, nil)
 		if err != nil {
 			return SyncNoop, "", err
 		}

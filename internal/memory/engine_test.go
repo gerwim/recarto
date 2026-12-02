@@ -36,7 +36,7 @@ func TestInsertAndGetByID(t *testing.T) {
 	// insert runs on a transaction connection; wrap it in a WriteTx like Record does.
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		return e.insert(ctx, c, id, nm, st, simHash64(set), bandHashes(minHashSignature(set)),
-			clk.Now().UnixMilli())
+			clk.Now().UnixMilli(), nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +451,7 @@ func TestRecordNoConflictsBelowJaccardFloor(t *testing.T) {
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		return e.insert(ctx, c, priorID, priorNM,
 			BuildSearchText(priorNM.Title, priorNM.Body, nil),
-			simHash64(priorSet), newBands, now) // <-- same bands as new body
+			simHash64(priorSet), newBands, now, nil) // <-- same bands as new body
 	}); err != nil {
 		t.Fatal(err)
 	}

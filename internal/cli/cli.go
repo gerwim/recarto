@@ -157,7 +157,7 @@ func usage(w io.Writer) error {
   memory <sub>      inspect or rate memories (show|rate|disputed)
   index             build/refresh the code graph for this worktree (--force: full rebuild/heal)
   graph <sub>       query the code graph (search|grep|callers|callees|impls|annotated|outline|arch|query|snippet)
-  compact           prune/decay memory + drop the graph of dead and unused worktrees (--force --dry-run --budget-tokens --vacuum)
+  compact           prune/decay memory + drop the graph of dead and unused worktrees (--force --dry-run --budget-tokens --vacuum --clusters --min-sim)
   snapshot          export|import the committable team memory (.recarto/memory.jsonl)
   todo list|done    list open todos, or mark one done
   update            self-update to the latest (or a chosen) release (--version --list --check --yes)
