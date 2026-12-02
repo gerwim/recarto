@@ -1601,18 +1601,19 @@ func TestSyncCRDTNewerAliasAddedRefUpdatesSearchTextAndFTS(t *testing.T) {
 	}
 }
 
+type aliasNonActiveCase struct {
+	name         string
+	status       string
+	supersededBy string
+	kind         Kind
+	votes        []syncwire.Vote
+	wantActive   bool
+	wantSup      string
+	wantDispute  int
+}
+
 func TestSyncApplyAliasNonActiveTransitionsCanonicalAndKeepsAlias(t *testing.T) {
-	ctx := context.Background()
-	cases := []struct {
-		name         string
-		status       string
-		supersededBy string
-		kind         Kind
-		votes        []syncwire.Vote
-		wantActive   bool
-		wantSup      string
-		wantDispute  int
-	}{
+	cases := []aliasNonActiveCase{
 		{
 			name:         "superseded_with_vote",
 			status:       "superseded",
@@ -1630,116 +1631,122 @@ func TestSyncApplyAliasNonActiveTransitionsCanonicalAndKeepsAlias(t *testing.T) 
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
-			body := "uniquealiasnonactivetoken always retry idempotent operations on timeout"
-			xID, _, _, err := e.Record(ctx, NewMemory{
-				Kind: tc.kind, Title: "canon", Body: body,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			yID := "alias-" + tc.name
-			yRec := syncwire.Record{
-				ID: yID, Kind: string(tc.kind), Title: "canon",
-				Body: body + "!", CreatedAt: 2_000_000, UpdatedAt: 2_000_000, Status: "active", Confidence: 0.7,
-			}
-			if out, canon, err := e.SyncApply(ctx, yRec); err != nil || out != SyncReinforced || canon != xID {
-				t.Fatalf("initial alias apply: out=%v canon=%s err=%v", out, canon, err)
-			}
-
-			// Newer non-active update for Y must transition X and keep alias Y->X.
-			yUpdate := yRec
-			yUpdate.UpdatedAt = 3_000_000
-			yUpdate.Status = tc.status
-			yUpdate.SupersededBy = tc.supersededBy
-			yUpdate.Votes = tc.votes
-			out, canon, err := e.SyncApply(ctx, yUpdate)
-			if err != nil || out != SyncUpdated || canon != xID {
-				t.Fatalf("non-active alias apply: out=%v canon=%s err=%v", out, canon, err)
-			}
-
-			if yGot, err := e.GetByID(ctx, yID); err != nil || yGot != nil {
-				t.Fatalf("expected no duplicate row at %s, got rec=%+v err=%v", yID, yGot, err)
-			}
-			got, err := e.GetByID(ctx, xID)
-			if err != nil || got == nil {
-				t.Fatalf("GetByID(%s): rec=%+v err=%v", xID, got, err)
-			}
-			if got.Status != tc.status || got.SupersededBy != tc.supersededBy || got.ActiveDisputeCount != tc.wantDispute {
-				t.Fatalf("canonical row = %+v, want status=%s sup=%s dispute=%d", got, tc.status, tc.supersededBy, tc.wantDispute)
-			}
-
-			var ftsCount int
-			if err := e.st.DB.QueryRow(`SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'uniquealiasnonactivetoken'`).Scan(&ftsCount); err != nil {
-				t.Fatal(err)
-			}
-			if ftsCount != 0 {
-				t.Fatalf("expected 0 FTS rows for non-active canonical, got %d", ftsCount)
-			}
-
-			var mappedCanon string
-			var mergedAt int64
-			if err := e.st.DB.QueryRow(`SELECT canonical_id, updated_at FROM memory_sync_merges WHERE id = ?`, yID).Scan(&mappedCanon, &mergedAt); err != nil {
-				t.Fatalf("alias row missing: %v", err)
-			}
-			if mappedCanon != xID || mergedAt != 3_000_000 {
-				t.Fatalf("alias = (%s, %d), want (%s, 3000000)", mappedCanon, mergedAt, xID)
-			}
-
-			// Replay of the exact same non-active record yields SyncNoop.
-			if out2, canon2, err := e.SyncApply(ctx, yUpdate); err != nil || out2 != SyncNoop || canon2 != xID {
-				t.Fatalf("replay: out=%v canon=%s err=%v", out2, canon2, err)
-			}
-
-			// Tombstone for Y resolves through the preserved alias and deletes X.
-			tomb := syncwire.Record{ID: yID, Deleted: true, UpdatedAt: 4_000_000}
-			if out3, _, err := e.SyncApply(ctx, tomb); err != nil || out3 != SyncTombstoned {
-				t.Fatalf("tombstone via alias: out=%v err=%v", out3, err)
-			}
-			if xGot, err := e.GetByID(ctx, xID); err != nil || xGot != nil {
-				t.Fatalf("expected canonical %s deleted via alias tombstone, got rec=%+v err=%v", xID, xGot, err)
-			}
+			runSyncApplyAliasNonActiveCase(t, tc)
 		})
 	}
+	t.Run("older_non_active_merges_votes_only", testSyncApplyAliasOlderNonActiveVotesOnly)
+}
 
-	// Older non-active aliased update (rec.UpdatedAt <= local.updatedAt) carrying new dispute votes:
-	// X keeps its active status (below threshold), votes merge onto X, and no duplicate row Y is created.
-	t.Run("older_non_active_merges_votes_only", func(t *testing.T) {
-		e := newTestEngine(t, clock.NewFake(time.UnixMilli(5_000_000)))
-		body := "older non active alias vote merge keeps canonical active"
-		xID, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Title: "x", Body: body})
-		if err != nil {
-			t.Fatal(err)
-		}
-		yRec := syncwire.Record{
-			ID: "alias-older", Kind: string(KindLearning), Title: "x",
-			Body: body + "!", CreatedAt: 2_000_000, UpdatedAt: 2_000_000, Status: "active", Confidence: 0.7,
-		}
-		if out, canon, err := e.SyncApply(ctx, yRec); err != nil || out != SyncReinforced || canon != xID {
-			t.Fatalf("alias setup: out=%v canon=%s err=%v", out, canon, err)
-		}
-
-		olderUpdate := yRec
-		olderUpdate.UpdatedAt = 2_500_000 // <= local.updatedAt (5_000_000)
-		olderUpdate.Status = "superseded"
-		olderUpdate.SupersededBy = "other"
-		olderUpdate.Votes = []syncwire.Vote{{SessionID: "s-old", Verdict: "noisy", Reason: "meh", At: 2_500_000}}
-		out, canon, err := e.SyncApply(ctx, olderUpdate)
-		if err != nil || out != SyncUpdated || canon != xID {
-			t.Fatalf("older non-active apply: out=%v canon=%s err=%v", out, canon, err)
-		}
-		if yGot, err := e.GetByID(ctx, "alias-older"); err != nil || yGot != nil {
-			t.Fatalf("expected no duplicate row for alias-older, got rec=%+v err=%v", yGot, err)
-		}
-		got, err := e.GetByID(ctx, xID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Status != "active" || got.NoiseCount != 1 {
-			t.Fatalf("expected active with NoiseCount=1, got %+v", got)
-		}
+func runSyncApplyAliasNonActiveCase(t *testing.T, tc aliasNonActiveCase) {
+	t.Helper()
+	ctx := context.Background()
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
+	body := "uniquealiasnonactivetoken always retry idempotent operations on timeout"
+	xID, _, _, err := e.Record(ctx, NewMemory{
+		Kind: tc.kind, Title: "canon", Body: body,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	yID := "alias-" + tc.name
+	yRec := syncwire.Record{
+		ID: yID, Kind: string(tc.kind), Title: "canon",
+		Body: body + "!", CreatedAt: 2_000_000, UpdatedAt: 2_000_000, Status: "active", Confidence: 0.7,
+	}
+	if out, canon, err := e.SyncApply(ctx, yRec); err != nil || out != SyncReinforced || canon != xID {
+		t.Fatalf("initial alias apply: out=%v canon=%s err=%v", out, canon, err)
+	}
+
+	// Newer non-active update for Y must transition X and keep alias Y->X.
+	yUpdate := yRec
+	yUpdate.UpdatedAt = 3_000_000
+	yUpdate.Status = tc.status
+	yUpdate.SupersededBy = tc.supersededBy
+	yUpdate.Votes = tc.votes
+	out, canon, err := e.SyncApply(ctx, yUpdate)
+	if err != nil || out != SyncUpdated || canon != xID {
+		t.Fatalf("non-active alias apply: out=%v canon=%s err=%v", out, canon, err)
+	}
+
+	if yGot, err := e.GetByID(ctx, yID); err != nil || yGot != nil {
+		t.Fatalf("expected no duplicate row at %s, got rec=%+v err=%v", yID, yGot, err)
+	}
+	got, err := e.GetByID(ctx, xID)
+	if err != nil || got == nil {
+		t.Fatalf("GetByID(%s): rec=%+v err=%v", xID, got, err)
+	}
+	if got.Status != tc.status || got.SupersededBy != tc.supersededBy || got.ActiveDisputeCount != tc.wantDispute {
+		t.Fatalf("canonical row = %+v, want status=%s sup=%s dispute=%d", got, tc.status, tc.supersededBy, tc.wantDispute)
+	}
+
+	var ftsCount int
+	if err := e.st.DB.QueryRow(`SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'uniquealiasnonactivetoken'`).Scan(&ftsCount); err != nil {
+		t.Fatal(err)
+	}
+	if ftsCount != 0 {
+		t.Fatalf("expected 0 FTS rows for non-active canonical, got %d", ftsCount)
+	}
+
+	var mappedCanon string
+	var mergedAt int64
+	if err := e.st.DB.QueryRow(`SELECT canonical_id, updated_at FROM memory_sync_merges WHERE id = ?`, yID).Scan(&mappedCanon, &mergedAt); err != nil {
+		t.Fatalf("alias row missing: %v", err)
+	}
+	if mappedCanon != xID || mergedAt != 3_000_000 {
+		t.Fatalf("alias = (%s, %d), want (%s, 3000000)", mappedCanon, mergedAt, xID)
+	}
+
+	// Replay of the exact same non-active record yields SyncNoop.
+	if out2, canon2, err := e.SyncApply(ctx, yUpdate); err != nil || out2 != SyncNoop || canon2 != xID {
+		t.Fatalf("replay: out=%v canon=%s err=%v", out2, canon2, err)
+	}
+
+	// Tombstone for Y resolves through the preserved alias and deletes X.
+	tomb := syncwire.Record{ID: yID, Deleted: true, UpdatedAt: 4_000_000}
+	if out3, _, err := e.SyncApply(ctx, tomb); err != nil || out3 != SyncTombstoned {
+		t.Fatalf("tombstone via alias: out=%v err=%v", out3, err)
+	}
+	if xGot, err := e.GetByID(ctx, xID); err != nil || xGot != nil {
+		t.Fatalf("expected canonical %s deleted via alias tombstone, got rec=%+v err=%v", xID, xGot, err)
+	}
+}
+
+func testSyncApplyAliasOlderNonActiveVotesOnly(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(5_000_000)))
+	body := "older non active alias vote merge keeps canonical active"
+	xID, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Title: "x", Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yRec := syncwire.Record{
+		ID: "alias-older", Kind: string(KindLearning), Title: "x",
+		Body: body + "!", CreatedAt: 2_000_000, UpdatedAt: 2_000_000, Status: "active", Confidence: 0.7,
+	}
+	if out, canon, err := e.SyncApply(ctx, yRec); err != nil || out != SyncReinforced || canon != xID {
+		t.Fatalf("alias setup: out=%v canon=%s err=%v", out, canon, err)
+	}
+
+	olderUpdate := yRec
+	olderUpdate.UpdatedAt = 2_500_000 // <= local.updatedAt (5_000_000)
+	olderUpdate.Status = "superseded"
+	olderUpdate.SupersededBy = "other"
+	olderUpdate.Votes = []syncwire.Vote{{SessionID: "s-old", Verdict: "noisy", Reason: "meh", At: 2_500_000}}
+	out, canon, err := e.SyncApply(ctx, olderUpdate)
+	if err != nil || out != SyncUpdated || canon != xID {
+		t.Fatalf("older non-active apply: out=%v canon=%s err=%v", out, canon, err)
+	}
+	if yGot, err := e.GetByID(ctx, "alias-older"); err != nil || yGot != nil {
+		t.Fatalf("expected no duplicate row for alias-older, got rec=%+v err=%v", yGot, err)
+	}
+	got, err := e.GetByID(ctx, xID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "active" || got.NoiseCount != 1 {
+		t.Fatalf("expected active with NoiseCount=1, got %+v", got)
+	}
 }
 
 func TestSyncApplyReinforcePreservesConfidenceBump(t *testing.T) {

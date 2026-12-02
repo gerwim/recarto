@@ -129,99 +129,100 @@ func TestStage4TrustFramingGroupingAndBudgets(t *testing.T) {
 		}
 	}
 
-	// Standing preferences + recent bugs startup-drop / resume consistency.
-	t.Run("standing_plus_bugs_resume_consistency", func(t *testing.T) {
-		a := newTestApp(t, "main")
-		ctx := context.Background()
-		t.Setenv("RECARTO_SESSION_BUDGET", "550") // budgetCap = 166
-		var prefIDs []string
-		for i := range 6 {
-			id, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
-				Kind:   memory.KindPreference,
-				Title:  fmt.Sprintf("pref-%d", i),
-				Body:   strings.Repeat(fmt.Sprintf("word%d ", i), 25),
-				Branch: a.Git.Branch,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			prefIDs = append(prefIDs, id)
-		}
-		recordBug(t, a, "recent bug one", "fix")
-		blk := start(t, a, "s-pref", "startup")
-		if !strings.Contains(blk, "Standing rules:") || !strings.Contains(blk, "Prior observations") || !strings.Contains(blk, "recent bug one") {
-			t.Fatalf("expected standing rules + framed recent bug:\n%s", blk)
-		}
-		droppedCount := 0
-		for i, id := range prefIDs {
-			title := fmt.Sprintf("pref-%d", i)
-			inBlk := strings.Contains(blk, title)
-			shown, err := a.Ledger.Get(ctx, "session:s-pref", shownMetric+id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !inBlk {
-				droppedCount++
-				if shown != 0 {
-					t.Fatalf("dropped %s must remain unmarked in ledger, got %d", title, shown)
-				}
-			}
-		}
-		if droppedCount == 0 {
-			t.Fatalf("expected at least one pref-N dropped under tight budget:\n%s", blk)
-		}
-		if res := start(t, a, "s-pref", "resume"); res != "" {
-			t.Fatalf("resume must not inject startup-dropped preferences:\n%s", res)
-		}
-	})
+	t.Run("standing_plus_bugs_resume_consistency", testStage4StandingPlusBugsResumeConsistency)
+	t.Run("long_dispute_caveats_budget_and_resume", testStage4LongDisputeCaveatsBudgetAndResume)
+}
 
-	// Long dispute caveats in repo + workspace under tight budget + resume.
-	t.Run("long_dispute_caveats_budget_and_resume", func(t *testing.T) {
-		a := newWorkspaceTestApp(t, "main")
-		ctx := context.Background()
-		t.Setenv("RECARTO_SESSION_BUDGET", "520")
-		longReason := strings.Repeat("disputed reason ", 150) // >2000 chars
-
-		mustRecRate := func(eng *memory.Engine, nm memory.NewMemory, sess string) string {
-			id, _, _, err := eng.Record(ctx, nm)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := eng.Rate(ctx, memory.RateInput{ID: id, SessionID: sess, Verdict: memory.VerdictIncorrect, Reason: longReason}); err != nil {
-				t.Fatal(err)
-			}
-			return id
+func testStage4StandingPlusBugsResumeConsistency(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := context.Background()
+	t.Setenv("RECARTO_SESSION_BUDGET", "550") // budgetCap = 166
+	var prefIDs []string
+	for i := range 6 {
+		id, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+			Kind:   memory.KindPreference,
+			Title:  fmt.Sprintf("pref-%d", i),
+			Body:   strings.Repeat(fmt.Sprintf("word%d ", i), 25),
+			Branch: a.Git.Branch,
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-
-		id1 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 1", Body: "body one", Branch: a.Git.Branch}, "r1")
-		id2 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 2", Body: strings.Repeat("extra ", 60), Branch: a.Git.Branch}, "r2")
-		ws1 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 1", Body: "ws body one"}, "w1")
-		ws2 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 2", Body: strings.Repeat("ws extra ", 60)}, "w2")
-
-		blk := start(t, a, "s-disp", "startup")
-		if !strings.Contains(blk, "repo dec") || !strings.Contains(blk, "ws dec") {
-			t.Fatalf("expected at least one repo and one workspace disputed memory:\n%s", blk)
+		prefIDs = append(prefIDs, id)
+	}
+	recordBug(t, a, "recent bug one", "fix")
+	blk := start(t, a, "s-pref", "startup")
+	if !strings.Contains(blk, "Standing rules:") || !strings.Contains(blk, "Prior observations") || !strings.Contains(blk, "recent bug one") {
+		t.Fatalf("expected standing rules + framed recent bug:\n%s", blk)
+	}
+	droppedCount := 0
+	for i, id := range prefIDs {
+		title := fmt.Sprintf("pref-%d", i)
+		inBlk := strings.Contains(blk, title)
+		shown, err := a.Ledger.Get(ctx, "session:s-pref", shownMetric+id)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(blk, "⚠ disputed") {
-			t.Fatalf("expected clipped ⚠ disputed caveat in startup block:\n%s", blk)
-		}
-		if strings.Contains(blk, strings.Repeat("disputed reason ", 20)) {
-			t.Fatalf("dispute caveat was not clipped to caveatMax:\n%s", blk)
-		}
-		dropped := 0
-		for _, title := range []string{"repo dec 1", "repo dec 2", "ws dec 1", "ws dec 2"} {
-			if !strings.Contains(blk, title) {
-				dropped++
+		if !inBlk {
+			droppedCount++
+			if shown != 0 {
+				t.Fatalf("dropped %s must remain unmarked in ledger, got %d", title, shown)
 			}
 		}
-		_, _, _, _ = id1, id2, ws1, ws2
-		if dropped == 0 {
-			t.Fatalf("expected at least one disputed memory dropped under tight budget:\n%s", blk)
+	}
+	if droppedCount == 0 {
+		t.Fatalf("expected at least one pref-N dropped under tight budget:\n%s", blk)
+	}
+	if res := start(t, a, "s-pref", "resume"); res != "" {
+		t.Fatalf("resume must not inject startup-dropped preferences:\n%s", res)
+	}
+}
+
+func testStage4LongDisputeCaveatsBudgetAndResume(t *testing.T) {
+	a := newWorkspaceTestApp(t, "main")
+	ctx := context.Background()
+	t.Setenv("RECARTO_SESSION_BUDGET", "520")
+	longReason := strings.Repeat("disputed reason ", 150) // >2000 chars
+
+	mustRecRate := func(eng *memory.Engine, nm memory.NewMemory, sess string) string {
+		id, _, _, err := eng.Record(ctx, nm)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if res := start(t, a, "s-disp", "resume"); res != "" {
-			t.Fatalf("resume must not inject startup-dropped disputed memories:\n%s", res)
+		if _, err := eng.Rate(ctx, memory.RateInput{ID: id, SessionID: sess, Verdict: memory.VerdictIncorrect, Reason: longReason}); err != nil {
+			t.Fatal(err)
 		}
-	})
+		return id
+	}
+
+	id1 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 1", Body: "body one", Branch: a.Git.Branch}, "r1")
+	id2 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 2", Body: strings.Repeat("extra ", 60), Branch: a.Git.Branch}, "r2")
+	ws1 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 1", Body: "ws body one"}, "w1")
+	ws2 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 2", Body: strings.Repeat("ws extra ", 60)}, "w2")
+
+	blk := start(t, a, "s-disp", "startup")
+	if !strings.Contains(blk, "repo dec") || !strings.Contains(blk, "ws dec") {
+		t.Fatalf("expected at least one repo and one workspace disputed memory:\n%s", blk)
+	}
+	if !strings.Contains(blk, "⚠ disputed") {
+		t.Fatalf("expected clipped ⚠ disputed caveat in startup block:\n%s", blk)
+	}
+	if strings.Contains(blk, strings.Repeat("disputed reason ", 20)) {
+		t.Fatalf("dispute caveat was not clipped to caveatMax:\n%s", blk)
+	}
+	dropped := 0
+	for _, title := range []string{"repo dec 1", "repo dec 2", "ws dec 1", "ws dec 2"} {
+		if !strings.Contains(blk, title) {
+			dropped++
+		}
+	}
+	_, _, _, _ = id1, id2, ws1, ws2
+	if dropped == 0 {
+		t.Fatalf("expected at least one disputed memory dropped under tight budget:\n%s", blk)
+	}
+	if res := start(t, a, "s-disp", "resume"); res != "" {
+		t.Fatalf("resume must not inject startup-dropped disputed memories:\n%s", res)
+	}
 }
 
 func TestStage4MultiRepoAndSharedBugFraming(t *testing.T) {
