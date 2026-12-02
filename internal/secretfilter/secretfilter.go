@@ -3,6 +3,7 @@
 package secretfilter
 
 import (
+	"encoding/base64"
 	"fmt"
 	"math"
 	"reflect"
@@ -62,15 +63,22 @@ var (
 	reSlack            = regexp.MustCompile(`(xox[baprs]-)[A-Za-z0-9-]{10,}`)
 	reAnthropic        = regexp.MustCompile(`(sk-ant-)[A-Za-z0-9_-]{16,}`)
 	reOpenAIProj       = regexp.MustCompile(`(sk-proj-)[A-Za-z0-9_-]{16,}`)
+	reOpenAISvcAcct    = regexp.MustCompile(`(sk-svcacct-)[A-Za-z0-9_-]{16,}`)
+	reOpenAIAdmin      = regexp.MustCompile(`(sk-admin-)[A-Za-z0-9_-]{16,}`)
 	reLLMKey           = regexp.MustCompile(`(sk-)[A-Za-z0-9]{20,}`)
+	reGoogleAPIKey     = regexp.MustCompile(`(AIza)[0-9A-Za-z_-]{35}`)
+	reGitLabPAT        = regexp.MustCompile(`(glpat-)[A-Za-z0-9_-]{20,}`)
+	reNpmToken         = regexp.MustCompile(`(npm_)[A-Za-z0-9]{36}`)
 	reJWT              = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}`)
-	reBasicAuth        = regexp.MustCompile(`(?i)https?://([^\s/@:"'\x60]+):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)`)
 	reAnySchemeAuthURL = regexp.MustCompile(`(?i)\b[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)?://([^\s/@:"'\x60]*):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)`)
 	reFullAuthURL      = regexp.MustCompile(`^(?i)[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)?://([^\s/@:"'\x60]*):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)(?:[:/?#][^\s"'\x60]*)?$`)
 	reBearer           = regexp.MustCompile(`(?i)\bAuthorization["']?\s*:\s*["']?Bearer\s+(` + unquotedTokenPattern + `)`)
+	reBasicHeader      = regexp.MustCompile(`(?i)\bAuthorization["']?\s*:\s*["']?Basic\s+(` + unquotedTokenPattern + `)`)
+	reBase64Token      = regexp.MustCompile(`^[A-Za-z0-9+/]+={0,2}$`)
+	reDottedIdent      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
 
-	reTier2Key      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)["'\x60]?`)
-	reTier2FullKey  = regexp.MustCompile(`(?i)^[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)$`)
+	reTier2Key      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)(?:[_-][A-Za-z0-9_-]*)?["'\x60]?`)
+	reTier2FullKey  = regexp.MustCompile(`(?i)^[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)(?:[_-][A-Za-z0-9_-]*)?$`)
 	reTier2Assigned = regexp.MustCompile(`^[ \t]*(?::=|=|:)[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|(` + unquotedTokenPattern + `))`)
 	reTier2Quoted   = regexp.MustCompile(`^[ \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60)`)
 
@@ -182,11 +190,46 @@ var tier1Rules = []tier1Rule{
 		boundary:        dashTokenBoundary,
 	},
 	{
+		name:            "openai_service_account_key",
+		re:              reOpenAISvcAcct,
+		staticPrefix:    func([]string) string { return "sk-svcacct-..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
+		name:            "openai_admin_key",
+		re:              reOpenAIAdmin,
+		staticPrefix:    func([]string) string { return "sk-admin-..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
 		name:            "llm_api_key",
 		re:              reLLMKey,
 		staticPrefix:    func([]string) string { return "sk-..." },
 		skipAllowlisted: true,
 		boundary:        llmKeyBoundary,
+	},
+	{
+		name:            "google_api_key",
+		re:              reGoogleAPIKey,
+		staticPrefix:    func([]string) string { return "AIza..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
+		name:            "gitlab_token",
+		re:              reGitLabPAT,
+		staticPrefix:    func([]string) string { return "glpat-..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
+		name:            "npm_token",
+		re:              reNpmToken,
+		staticPrefix:    func([]string) string { return "npm_..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
 	},
 	{
 		name:            "jwt",
@@ -235,7 +278,7 @@ func CheckText(field, text string) error {
 	}
 
 	// Basic-auth URLs (rule 12).
-	for _, m := range reBasicAuth.FindAllStringSubmatch(text, -1) {
+	for _, m := range reAnySchemeAuthURL.FindAllStringSubmatch(text, -1) {
 		pass, host := m[2], m[3]
 		if isPlaceholderHost(host) || isPlaceholderPassword(pass) {
 			continue
@@ -262,14 +305,37 @@ func CheckText(field, text string) error {
 		}
 	}
 
+	// Authorization: Basic <base64>.
+	for _, m := range reBasicHeader.FindAllStringSubmatch(text, -1) {
+		if isBasicAuthHeaderSecret(m[1]) {
+			return &RejectedError{
+				Finding: Finding{
+					Field: field,
+					Rule:  "basic_auth_header",
+				},
+			}
+		}
+	}
+
 	// Tier-2 contextual high-entropy secrets.
+	const tier2ValueWindow = 512
 	for _, keyLoc := range reTier2Key.FindAllStringIndex(text, -1) {
 		rest := text[keyLoc[1]:]
-		val := extractTier2Value(rest)
+		if len(rest) > tier2ValueWindow {
+			rest = rest[:tier2ValueWindow]
+		}
+		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+			rest = rest[:nl]
+		}
+		rawVal, quoted := extractTier2Value(rest)
+		val := strings.TrimSpace(rawVal)
 		if val == "" {
 			continue
 		}
-		if isHighEntropySecret(strings.TrimSpace(val)) {
+		if !quoted && isUnquotedCodeExpr(val) {
+			continue
+		}
+		if isHighEntropySecret(val) {
 			return &RejectedError{
 				Finding: Finding{
 					Field: field,
@@ -282,17 +348,49 @@ func CheckText(field, text string) error {
 	return nil
 }
 
-func extractTier2Value(rest string) string {
-	for _, re := range []*regexp.Regexp{reTier2Assigned, reTier2Quoted} {
-		if m := re.FindStringSubmatch(rest); m != nil {
-			for _, g := range m[1:] {
-				if g != "" {
-					return g
-				}
+func isBasicAuthHeaderSecret(token string) bool {
+	if isAllowlistedCandidate(token) || len(token) < 8 || !reBase64Token.MatchString(token) {
+		return false
+	}
+	var decoded []byte
+	var err error
+	if strings.Contains(token, "=") || len(token)%4 == 0 {
+		decoded, err = base64.StdEncoding.DecodeString(token)
+	} else {
+		decoded, err = base64.RawStdEncoding.DecodeString(token)
+	}
+	if err != nil {
+		return false
+	}
+	if user, pass, ok := strings.Cut(string(decoded), ":"); ok {
+		if pass != "" {
+			return !isPlaceholderPassword(pass)
+		}
+		return len(user) >= 16 && !isPlaceholderPassword(user)
+	}
+	return len(token) >= 20 && hasMixedClasses(token)
+}
+
+func isUnquotedCodeExpr(val string) bool {
+	return strings.Contains(val, "(") || reDottedIdent.MatchString(val)
+}
+
+func extractTier2Value(rest string) (string, bool) {
+	if m := reTier2Assigned.FindStringSubmatch(rest); m != nil {
+		for i, g := range m[1:] {
+			if g != "" {
+				return g, i < 3
 			}
 		}
 	}
-	return ""
+	if m := reTier2Quoted.FindStringSubmatch(rest); m != nil {
+		for _, g := range m[1:] {
+			if g != "" {
+				return g, true
+			}
+		}
+	}
+	return "", false
 }
 
 // CheckExtra recursively walks extra (with sorted map keys for determinism),

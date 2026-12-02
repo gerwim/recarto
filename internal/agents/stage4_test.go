@@ -10,7 +10,6 @@ import (
 
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/ids"
-	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
 )
 
@@ -32,12 +31,30 @@ func TestStage4SymbolOnlyDeferredLearningSurfacing(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	pinnedID, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind:   memory.KindLearning,
+		Title:  "RetryHelper pinned invariant",
+		Body:   "RetryHelper must stay idempotent",
+		Branch: a.Git.Branch,
+		Pinned: true,
+		Refs:   []memory.Ref{{Type: memory.RefSymbol, Value: "RetryHelper"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	blk := start(t, a, "s1", "startup")
 	if strings.Contains(blk, "RetryHelper uses jitter") {
 		t.Fatalf("SessionStart must defer non-pinned symbol-anchored learning:\n%s", blk)
 	}
+	if !strings.Contains(blk, "RetryHelper pinned invariant") {
+		t.Fatalf("SessionStart must not defer pinned symbol-anchored learning:\n%s", blk)
+	}
 	if n, err := a.Ledger.Get(ctx, "session:s1", shownMetric+learnID); err != nil || n != 0 {
 		t.Fatalf("deferred learning should stay unmarked at SessionStart: n=%d, err=%v", n, err)
+	}
+	if n, err := a.Ledger.Get(ctx, "session:s1", shownMetric+pinnedID); err != nil || n != 1 {
+		t.Fatalf("pinned symbol learning should be marked shown at SessionStart: n=%d, err=%v", n, err)
 	}
 
 	// post-read surfaces the symbol-only learning with [xxxxxxxx], then dedups.
@@ -87,20 +104,28 @@ func TestStage4TrustFramingGroupingAndBudgets(t *testing.T) {
 		t.Fatalf("bug-only with memory-tools off:\n%s", bugOff)
 	}
 
-	// Bug-only under budget smaller than framing (RECARTO_SESSION_BUDGET=40) drops bugs cleanly.
-	for _, memTools := range []bool{true, false} {
+	// Bug-only under budget smaller than framing drops bugs cleanly.
+	for _, tc := range []struct {
+		name     string
+		budget   string
+		disabled []*features.Feature
+	}{
+		{"mem_tools_on", "40", nil},
+		{"mem_tools_off", "20", []*features.Feature{features.MemoryTools}},
+		{"session_memories_off", "40", []*features.Feature{features.SessionMemories}},
+	} {
 		a := newTestApp(t, "main")
-		t.Setenv("RECARTO_SESSION_BUDGET", "40")
-		if !memTools {
-			a.Features = off(features.SessionMemories)
+		t.Setenv("RECARTO_SESSION_BUDGET", tc.budget)
+		if len(tc.disabled) > 0 {
+			a.Features = off(tc.disabled...)
 		}
 		bID := recordBug(t, a, "tight budget bug", "fix")
 		blk := start(t, a, "s-tight", "startup")
 		if strings.Contains(blk, "Prior observations") || strings.Contains(blk, "tight budget bug") {
-			t.Fatalf("budget=40 should drop bugs and framing (SessionMemories=%v):\n%s", memTools, blk)
+			t.Fatalf("%s: budget=%s should drop bugs and framing:\n%s", tc.name, tc.budget, blk)
 		}
 		if n, err := a.Ledger.Get(context.Background(), "session:s-tight", shownMetric+bID); err != nil || n != 0 {
-			t.Fatalf("dropped bug must remain unmarked in ledger: n=%d err=%v", n, err)
+			t.Fatalf("%s: dropped bug must remain unmarked in ledger: n=%d err=%v", tc.name, n, err)
 		}
 	}
 
@@ -109,20 +134,41 @@ func TestStage4TrustFramingGroupingAndBudgets(t *testing.T) {
 		a := newTestApp(t, "main")
 		ctx := context.Background()
 		t.Setenv("RECARTO_SESSION_BUDGET", "550") // budgetCap = 166
+		var prefIDs []string
 		for i := range 6 {
-			if _, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+			id, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
 				Kind:   memory.KindPreference,
 				Title:  fmt.Sprintf("pref-%d", i),
 				Body:   strings.Repeat(fmt.Sprintf("word%d ", i), 25),
 				Branch: a.Git.Branch,
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
+			prefIDs = append(prefIDs, id)
 		}
 		recordBug(t, a, "recent bug one", "fix")
 		blk := start(t, a, "s-pref", "startup")
 		if !strings.Contains(blk, "Standing rules:") || !strings.Contains(blk, "Prior observations") || !strings.Contains(blk, "recent bug one") {
 			t.Fatalf("expected standing rules + framed recent bug:\n%s", blk)
+		}
+		droppedCount := 0
+		for i, id := range prefIDs {
+			title := fmt.Sprintf("pref-%d", i)
+			inBlk := strings.Contains(blk, title)
+			shown, err := a.Ledger.Get(ctx, "session:s-pref", shownMetric+id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !inBlk {
+				droppedCount++
+				if shown != 0 {
+					t.Fatalf("dropped %s must remain unmarked in ledger, got %d", title, shown)
+				}
+			}
+		}
+		if droppedCount == 0 {
+			t.Fatalf("expected at least one pref-N dropped under tight budget:\n%s", blk)
 		}
 		if res := start(t, a, "s-pref", "resume"); res != "" {
 			t.Fatalf("resume must not inject startup-dropped preferences:\n%s", res)
@@ -136,19 +182,41 @@ func TestStage4TrustFramingGroupingAndBudgets(t *testing.T) {
 		t.Setenv("RECARTO_SESSION_BUDGET", "520")
 		longReason := strings.Repeat("disputed reason ", 150) // >2000 chars
 
-		id1, _, _, _ := a.Engine.Record(ctx, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 1", Body: "body one", Branch: a.Git.Branch})
-		id2, _, _, _ := a.Engine.Record(ctx, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 2", Body: strings.Repeat("extra ", 60), Branch: a.Git.Branch})
-		_, _ = a.Engine.Rate(ctx, memory.RateInput{ID: id1, SessionID: "r1", Verdict: memory.VerdictIncorrect, Reason: longReason})
-		_, _ = a.Engine.Rate(ctx, memory.RateInput{ID: id2, SessionID: "r2", Verdict: memory.VerdictIncorrect, Reason: longReason})
+		mustRecRate := func(eng *memory.Engine, nm memory.NewMemory, sess string) string {
+			id, _, _, err := eng.Record(ctx, nm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eng.Rate(ctx, memory.RateInput{ID: id, SessionID: sess, Verdict: memory.VerdictIncorrect, Reason: longReason}); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
 
-		ws1, _, _, _ := a.Workspace.Engine.Record(ctx, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 1", Body: "ws body one"})
-		ws2, _, _, _ := a.Workspace.Engine.Record(ctx, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 2", Body: strings.Repeat("ws extra ", 60)})
-		_, _ = a.Workspace.Engine.Rate(ctx, memory.RateInput{ID: ws1, SessionID: "w1", Verdict: memory.VerdictIncorrect, Reason: longReason})
-		_, _ = a.Workspace.Engine.Rate(ctx, memory.RateInput{ID: ws2, SessionID: "w2", Verdict: memory.VerdictIncorrect, Reason: longReason})
+		id1 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 1", Body: "body one", Branch: a.Git.Branch}, "r1")
+		id2 := mustRecRate(a.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "repo dec 2", Body: strings.Repeat("extra ", 60), Branch: a.Git.Branch}, "r2")
+		ws1 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 1", Body: "ws body one"}, "w1")
+		ws2 := mustRecRate(a.Workspace.Engine, memory.NewMemory{Kind: memory.KindDecision, Title: "ws dec 2", Body: strings.Repeat("ws extra ", 60)}, "w2")
 
 		blk := start(t, a, "s-disp", "startup")
+		if !strings.Contains(blk, "repo dec") || !strings.Contains(blk, "ws dec") {
+			t.Fatalf("expected at least one repo and one workspace disputed memory:\n%s", blk)
+		}
+		if !strings.Contains(blk, "⚠ disputed") {
+			t.Fatalf("expected clipped ⚠ disputed caveat in startup block:\n%s", blk)
+		}
 		if strings.Contains(blk, strings.Repeat("disputed reason ", 20)) {
 			t.Fatalf("dispute caveat was not clipped to caveatMax:\n%s", blk)
+		}
+		dropped := 0
+		for _, title := range []string{"repo dec 1", "repo dec 2", "ws dec 1", "ws dec 2"} {
+			if !strings.Contains(blk, title) {
+				dropped++
+			}
+		}
+		_, _, _, _ = id1, id2, ws1, ws2
+		if dropped == 0 {
+			t.Fatalf("expected at least one disputed memory dropped under tight budget:\n%s", blk)
 		}
 		if res := start(t, a, "s-disp", "resume"); res != "" {
 			t.Fatalf("resume must not inject startup-dropped disputed memories:\n%s", res)
@@ -181,8 +249,8 @@ func TestStage4MultiRepoAndSharedBugFraming(t *testing.T) {
 	extraRepo := s.goRepo("extra-repo")
 	a := s.open(mainRepo, extraRepo)
 	blk := start(t, a, "s-git", "startup")
-	if !strings.Contains(blk, "Also serving repos: extra-repo") {
-		t.Fatalf("git repo with RECARTO_REPOS lost Also serving repos line:\n%s", blk)
+	if !strings.Contains(blk, "Also serving repos: extra-repo") || strings.Count(blk, "Also serving repos:") != 1 {
+		t.Fatalf("git repo with RECARTO_REPOS must have single Also serving repos line:\n%s", blk)
 	}
 }
 
@@ -269,8 +337,78 @@ func TestStage4SearchHintCompactIDAndCap(t *testing.T) {
 	if len(hint) > hintMax {
 		t.Fatalf("search hint exceeded hintMax (%d > %d):\n%s", len(hint), hintMax, hint)
 	}
-	if !strings.Contains(hint, "["+ids.Short(bugIDs[0])+"]") {
-		t.Fatalf("search hint missing compact ID tag:\n%s", hint)
+	if !strings.Contains(hint, "Known bugs in this code") {
+		t.Fatalf("search hint missing heading:\n%s", hint)
 	}
-	_ = ledger.EstimateTokens(hint)
+	rendered := 0
+	for _, id := range bugIDs {
+		if strings.Contains(hint, "["+ids.Short(id)+"]") {
+			rendered++
+		}
+	}
+	if rendered == 0 || rendered >= len(bugIDs) {
+		t.Fatalf("expected partial capped bug list (1..%d), rendered %d:\n%s", len(bugIDs)-1, rendered, hint)
+	}
+}
+
+func TestStage4CrossFileSymbolDoesNotBurnDedup(t *testing.T) {
+	a, dir := newTreeApp(t)
+	ctx := context.Background()
+
+	writeIndexed(t, a, "a.go", []byte("package p\n\nfunc New() int { return 1 }\n"))
+	writeIndexed(t, a, "b.go", []byte("package p\n\nfunc New() int { return 2 }\nfunc OnlySym() int { return 3 }\n"))
+
+	aMemID, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind:   memory.KindLearning,
+		Title:  "a.go New invariant",
+		Body:   "a.go New must stay pure",
+		Branch: a.Git.Branch,
+		Refs: []memory.Ref{
+			{Type: memory.RefFile, Value: "a.go"},
+			{Type: memory.RefSymbol, Value: "New"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	symOnlyID, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind:   memory.KindLearning,
+		Title:  "OnlySym note",
+		Body:   "OnlySym is pure symbol-only",
+		Branch: a.Git.Branch,
+		Refs:   []memory.Ref{{Type: memory.RefSymbol, Value: "OnlySym"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start(t, a, "s-cross", "startup")
+
+	// Reading b.go surfaces OnlySym, must NOT surface a.go's memory via shared symbol New,
+	// and must leave aMemID unmarked in the session dedup ledger.
+	readB := handle(t, a, Event{Kind: KindPostRead, SessionID: "s-cross", FilePath: filepath.Join(dir, "b.go")})
+	if strings.Contains(readB, "a.go New invariant") {
+		t.Fatalf("post-read on b.go surfaced a.go-anchored memory:\n%s", readB)
+	}
+	if !strings.Contains(readB, shortIDTag(symOnlyID)+"OnlySym note") {
+		t.Fatalf("post-read on b.go should still surface pure symbol-only memory:\n%s", readB)
+	}
+	if n, err := a.Ledger.Get(ctx, "session:s-cross", shownMetric+aMemID); err != nil || n != 0 {
+		t.Fatalf("cross-file symbol must not burn dedup slot: n=%d err=%v", n, err)
+	}
+
+	// Editing b.go also must not surface aMemID.
+	editB := handle(t, a, Event{Kind: KindPostEdit, SessionID: "s-cross", FilePath: filepath.Join(dir, "b.go")})
+	if strings.Contains(editB, "a.go New invariant") {
+		t.Fatalf("post-edit on b.go surfaced a.go-anchored memory:\n%s", editB)
+	}
+
+	// Subsequently reading a.go surfaces aMemID once, then dedups.
+	readA1 := handle(t, a, Event{Kind: KindPostRead, SessionID: "s-cross", FilePath: filepath.Join(dir, "a.go")})
+	if !strings.Contains(readA1, shortIDTag(aMemID)+"a.go New invariant") {
+		t.Fatalf("post-read on a.go did not surface a.go-anchored memory:\n%s", readA1)
+	}
+	if readA2 := handle(t, a, Event{Kind: KindPostRead, SessionID: "s-cross", FilePath: filepath.Join(dir, "a.go")}); readA2 != "" {
+		t.Fatalf("second post-read on a.go was not deduped:\n%s", readA2)
+	}
 }

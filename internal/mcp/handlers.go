@@ -129,6 +129,11 @@ func resolveSupersedesIDs(ctx context.Context, a *app.App, in RecordMemoryInput,
 		if err != nil {
 			return nil, err
 		}
+		if !found {
+			if !routed {
+				return nil, fmt.Errorf("supersedes target %q not found", raw)
+			}
+		}
 		resolved := raw
 		if found {
 			resolved = res.ID

@@ -243,3 +243,80 @@ func TestBodyHashPythonIndentationAndStatementBoundaries(t *testing.T) {
 		t.Fatal("JS return\\n1 vs return 1 produced identical BodyHash")
 	}
 }
+
+func TestBodyHashMultilineLiteralCRLFParity(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	cases := []struct {
+		name, lang, path, sym string
+		lf, changed           string
+	}{
+		{
+			name:    "python_docstring",
+			lang:    "python",
+			path:    "a.py",
+			sym:     "f",
+			lf:      "def f():\n    \"\"\"line one\n    line two\"\"\"\n    return 1\n",
+			changed: "def f():\n    \"\"\"line one\n    line TWO\"\"\"\n    return 1\n",
+		},
+		{
+			name:    "typescript_template_interp",
+			lang:    "typescript",
+			path:    "a.ts",
+			sym:     "f",
+			lf:      "function f(x: number): string {\n  return `line one\n${x}\nline two`;\n}\n",
+			changed: "function f(x: number): string {\n  return `line one\n${x}\nline TWO`;\n}\n",
+		},
+		{
+			name:    "javascript_template",
+			lang:    "javascript",
+			path:    "a.js",
+			sym:     "f",
+			lf:      "function f() {\n  return `line one\nline two`;\n}\n",
+			changed: "function f() {\n  return `line one\nline TWO`;\n}\n",
+		},
+		{
+			name:    "go_raw_string",
+			lang:    "go",
+			path:    "a.go",
+			sym:     "f",
+			lf:      "package p\nfunc f() string {\n\treturn `line one\nline two`\n}\n",
+			changed: "package p\nfunc f() string {\n\treturn `line one\nline TWO`\n}\n",
+		},
+		{
+			name:    "csharp_verbatim_and_interp",
+			lang:    "csharp",
+			path:    "A.cs",
+			sym:     "F",
+			lf:      "class C {\n  string F(int x) {\n    var a = @\"line one\nline two\";\n    var b = $@\"val {x}\nline two\";\n    return a + b;\n  }\n}\n",
+			changed: "class C {\n  string F(int x) {\n    var a = @\"line one\nline TWO\";\n    var b = $@\"val {x}\nline two\";\n    return a + b;\n  }\n}\n",
+		},
+		{
+			name:    "rust_multiline_and_raw",
+			lang:    "rust",
+			path:    "a.rs",
+			sym:     "f",
+			lf:      "fn f() -> (&'static str, &'static str) {\n    (\"line one\nline two\", r#\"raw one\nraw two\"#)\n}\n",
+			changed: "fn f() -> (&'static str, &'static str) {\n    (\"line one\nline TWO\", r#\"raw one\nraw two\"#)\n}\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			crlf := strings.ReplaceAll(tc.lf, "\n", "\r\n")
+			hLF := parseOneSymbol(t, r, tc.lang, tc.path, tc.lf, tc.sym)
+			hCRLF := parseOneSymbol(t, r, tc.lang, tc.path, crlf, tc.sym)
+			if hLF != hCRLF {
+				t.Fatalf("%s: LF=%s != CRLF=%s", tc.name, hLF, hCRLF)
+			}
+			hChanged := parseOneSymbol(t, r, tc.lang, tc.path, tc.changed, tc.sym)
+			if hLF == hChanged {
+				t.Fatalf("%s: content change produced identical hash %s", tc.name, hLF)
+			}
+		})
+	}
+}

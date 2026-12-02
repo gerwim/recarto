@@ -76,3 +76,73 @@ func TestGuidanceForCodeMatchesBySymbol(t *testing.T) {
 		t.Fatalf("symbol-anchored guardrail not surfaced; got %v", got)
 	}
 }
+
+func TestForCodeExcludesCrossFileSymbolMatches(t *testing.T) {
+	eng := newTestEngine(t, clock.NewFake(time.UnixMilli(10_000_000)))
+	ctx := context.Background()
+
+	kinds := []struct {
+		name string
+		kind Kind
+		fn   func(context.Context, string, []string, []string) ([]*Record, error)
+	}{
+		{"bugs", KindBug, eng.BugsForCode},
+		{"guidance", KindLearning, eng.GuidanceForCode},
+		{"todos", KindTodo, eng.TodosForCode},
+	}
+
+	for _, tc := range kinds {
+		t.Run(tc.name, func(t *testing.T) {
+			fileSymID, _, _, err := eng.Record(ctx, NewMemory{
+				Kind: tc.kind, Title: tc.name + "-a-only", Body: "anchored to a.go " + tc.name,
+				Branch: "main",
+				Refs:   []Ref{{Type: RefFile, Value: "a.go"}, {Type: RefSymbol, Value: "New"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pureSymID, _, _, err := eng.Record(ctx, NewMemory{
+				Kind: tc.kind, Title: tc.name + "-pure-sym", Body: "pure symbol " + tc.name,
+				Branch: "main",
+				Refs:   []Ref{{Type: RefSymbol, Value: "New"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			gotA, err := tc.fn(ctx, "main", []string{"a.go"}, []string{"New"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotB, err := tc.fn(ctx, "main", []string{"b.go"}, []string{"New"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotSymOnly, err := tc.fn(ctx, "main", nil, []string{"New"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			hasID := func(recs []*Record, id string) bool {
+				for _, r := range recs {
+					if r.ID == id {
+						return true
+					}
+				}
+				return false
+			}
+			if !hasID(gotA, fileSymID) || !hasID(gotA, pureSymID) {
+				t.Fatalf("a.go should match both fileSymID and pureSymID; got %d", len(gotA))
+			}
+			if hasID(gotB, fileSymID) {
+				t.Fatalf("b.go must not match a.go-anchored memory via shared symbol New")
+			}
+			if !hasID(gotB, pureSymID) {
+				t.Fatalf("b.go must still match pure symbol-only memory")
+			}
+			if !hasID(gotSymOnly, fileSymID) || !hasID(gotSymOnly, pureSymID) {
+				t.Fatalf("files=nil symbol lookup should match both memories")
+			}
+		})
+	}
+}
