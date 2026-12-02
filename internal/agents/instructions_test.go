@@ -73,7 +73,7 @@ func TestInstructionsAllOnUnchanged(t *testing.T) {
 var (
 	memoryNames = []string{
 		"record_memory", "record_bug", "recall_memory", "search_bugs",
-		"get_memory", "list_memory", "complete_todo", "forget_memory",
+		"get_memory", "list_memory", "complete_todo", "forget_memory", "rate_memory",
 	}
 	graphNames = []string{
 		"search_graph", "trace_call_path", "get_architecture", "query_graph",

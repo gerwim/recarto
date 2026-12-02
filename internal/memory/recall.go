@@ -502,12 +502,23 @@ func (e *Engine) pinnedIDs(ctx context.Context, branch string) ([]string, error)
 // durable knowledge and open work surface without a task hint. Bugs are
 // excluded: they surface just-in-time on code contact.
 func (e *Engine) baselineIDs(ctx context.Context, branch string, limit int) ([]string, error) {
+	// Defer non-pinned file/symbol-anchored learnings so they surface just-in-time
+	// via post-read/post-edit or recall_memory instead of crowding SessionStart.
 	rows, err := e.st.DB.QueryContext(ctx,
 		`SELECT id FROM memories
 		  WHERE status='active'
 		    AND kind IN ('preference','learning','decision','do_not_repeat','todo')
 		    AND (branch IS NULL OR branch=?)
-		  ORDER BY updated_at DESC
+		    AND NOT (
+		      kind = 'learning'
+		      AND pinned = 0
+		      AND EXISTS (
+		        SELECT 1 FROM memory_refs r
+		         WHERE r.memory_id = memories.id
+		           AND r.ref_type IN ('file','symbol')
+		      )
+		    )
+		  ORDER BY pinned DESC, updated_at DESC
 		  LIMIT ?`, branch, limit)
 	if err != nil {
 		return nil, err

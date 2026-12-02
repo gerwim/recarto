@@ -86,7 +86,7 @@ func TestSessionStartTiersFollowFeatures(t *testing.T) {
 		{off(features.RecentBugs), []string{bugs}, []string{learned, codeMap}},
 		{off(features.Todos), []string{todo}, []string{learned}},
 		{off(features.GraphTools), []string{query}, []string{codeMap}},
-		{off(features.MemoryTools), []string{nudge, "search_bugs"}, []string{learned, "Recent bugs:\n- reindex drops edges"}},
+		{off(features.MemoryTools), []string{nudge, "search_bugs", "rate_memory"}, []string{learned, "Recent bugs:\n- [", "reindex drops edges"}},
 	} {
 		got := start(fmt.Sprint(tc.f), tc.f)
 		for _, s := range tc.gone {
@@ -255,7 +255,8 @@ func TestSearchHintsFollowFeatures(t *testing.T) {
 		return res.Context
 	}
 	if got := grep("on", nil); !strings.Contains(got, "widget.go:3") || !strings.Contains(got, "get_code_snippet") ||
-		!strings.Contains(got, "Known bugs in this code (recarto MCP tool `search_bugs` for detail):\n- ⚠ Widget overflow") {
+		!strings.Contains(got, "Known bugs in this code (recarto MCP tool `search_bugs` for detail):\n- ⚠ [") ||
+		!strings.Contains(got, "Widget overflow") {
 		t.Fatalf("all on:\n%s", got)
 	}
 	if got := grep("off", off(features.SearchHints)); got != "" {

@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/gitctx"
+	"github.com/gerwim/recarto/internal/ids"
 	"github.com/gerwim/recarto/internal/memory"
 )
 
@@ -348,5 +350,124 @@ func TestMCPAnchorDriftDetectionPrecedenceAndVerifyClear(t *testing.T) {
 	gotCleared, err := getMemory(ctx, a, GetMemoryInput{ID: recOut.ID})
 	if err != nil || gotCleared.Memory.Caveat != "" {
 		t.Fatalf("expected cleared caveat after verify, got %q", gotCleared.Memory.Caveat)
+	}
+}
+
+func TestShortIDResolutionAndAmbiguityAcrossMCPTools(t *testing.T) {
+	ctx := context.Background()
+	a := newWorkspaceApp(t, "main")
+
+	// Record a learning, a todo, and a target to supersede.
+	learnOut, err := recordMemory(ctx, a, RecordMemoryInput{Kind: "learning", Title: "short learn", Body: "unique short learn body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	todoOut, err := recordMemory(ctx, a, RecordMemoryInput{Kind: "todo", Title: "short todo", Body: "unique short todo body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	supTarget, err := recordMemory(ctx, a, RecordMemoryInput{Kind: "decision", Title: "old dec", Body: "unique old decision body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// get_memory accepts [xxxxxxxx], rate_memory accepts xxxxxxxx, complete_todo accepts >=6 prefix,
+	// record_memory(supersedes_id) accepts [xxxxxxxx], forget_memory accepts xxxxxxxx.
+	got, err := getMemory(ctx, a, GetMemoryInput{ID: "[" + ids.Short(learnOut.ID) + "]"})
+	if err != nil || !got.Found || got.Memory.ID != learnOut.ID {
+		t.Fatalf("getMemory short id = (%+v, %v), want %s", got, err, learnOut.ID)
+	}
+
+	rateOut, err := rateMemory(ctx, a, "mcp:s1", RateMemoryInput{
+		Items: []RateMemoryItemInput{{ID: ids.Short(learnOut.ID), Verdict: "verified"}},
+	})
+	if err != nil || len(rateOut.Results) != 1 || rateOut.Results[0].ID != learnOut.ID || rateOut.Results[0].Action != "verified" {
+		t.Fatalf("rateMemory short id = (%+v, %v), want verified %s", rateOut, err, learnOut.ID)
+	}
+
+	doneOut, err := completeTodo(ctx, a, CompleteTodoInput{ID: todoOut.ID[:18]})
+	if err != nil || !doneOut.Completed {
+		t.Fatalf("completeTodo short prefix = (%+v, %v), want Completed=true", doneOut, err)
+	}
+
+	supOut, err := recordMemory(ctx, a, RecordMemoryInput{
+		Kind: "decision", Title: "new dec", Body: "unique new decision body",
+		SupersedesID: "[" + ids.Short(supTarget.ID) + "]",
+	})
+	if err != nil || supOut.ID == "" {
+		t.Fatalf("recordMemory supersedes short id = (%+v, %v)", supOut, err)
+	}
+	oldRec, _ := a.Engine.GetByID(ctx, supTarget.ID)
+	if oldRec == nil || oldRec.Status != "superseded" {
+		t.Fatalf("expected %s to be superseded, got %+v", supTarget.ID, oldRec)
+	}
+
+	forgetOut, err := forgetMemory(ctx, a, ForgetMemoryInput{ID: ids.Short(learnOut.ID), Reason: "cleanup"})
+	if err != nil || !forgetOut.Forgotten {
+		t.Fatalf("forgetMemory short id = (%+v, %v), want Forgotten=true", forgetOut, err)
+	}
+
+	// Cross-store ambiguity: two todos sharing suffix "beef5678" in repo and workspace.
+	amb1 := "019f2cd8-0001-7abf-90ea-b1febeef5678"
+	amb2 := "019f2cd8-0002-7abf-90ea-b1febeef5678"
+	if _, err := a.Store.DB.ExecContext(ctx,
+		`INSERT INTO memories (id, kind, title, body, source, status, created_at, updated_at)
+		 VALUES (?, 'todo', 'amb1', 'amb1 body', 'manual', 'active', 1000, 1000)`, amb1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Workspace.Store.DB.ExecContext(ctx,
+		`INSERT INTO memories (id, kind, title, body, source, status, created_at, updated_at)
+		 VALUES (?, 'todo', 'amb2', 'amb2 body', 'manual', 'active', 1000, 1000)`, amb2); err != nil {
+		t.Fatal(err)
+	}
+
+	assertAmbiguous := func(name string, err error) {
+		t.Helper()
+		var amb *memory.AmbiguousIDError
+		if !errors.As(err, &amb) || len(amb.Matches) < 2 {
+			t.Fatalf("%s: expected AmbiguousIDError with >=2 matches, got %v", name, err)
+		}
+	}
+
+	_, err = getMemory(ctx, a, GetMemoryInput{ID: "[beef5678]"})
+	assertAmbiguous("getMemory", err)
+
+	_, err = completeTodo(ctx, a, CompleteTodoInput{ID: "beef5678"})
+	assertAmbiguous("completeTodo", err)
+
+	_, err = forgetMemory(ctx, a, ForgetMemoryInput{ID: "beef5678"})
+	assertAmbiguous("forgetMemory", err)
+
+	// Insert a second matching ID in primary repo to test recordMemory ambiguity.
+	amb3 := "019f2cd8-0003-7abf-90ea-b1febeef5678"
+	if _, err := a.Store.DB.ExecContext(ctx,
+		`INSERT INTO memories (id, kind, title, body, source, status, created_at, updated_at)
+		 VALUES (?, 'todo', 'amb3', 'amb3 body', 'manual', 'active', 1000, 1000)`, amb3); err != nil {
+		t.Fatal(err)
+	}
+	_, err = recordMemory(ctx, a, RecordMemoryInput{
+		Kind: "decision", Title: "sup amb", Body: "sup amb body", SupersedesID: "beef5678",
+	})
+	assertAmbiguous("recordMemory", err)
+
+	// Atomic batch pre-resolution: item 0 is valid (supOut.ID), item 1 is ambiguous ("beef5678").
+	// Item 0 must NOT be voted on when item 1 fails pre-resolution.
+	_, err = rateMemory(ctx, a, "mcp:s2", RateMemoryInput{
+		Items: []RateMemoryItemInput{
+			{ID: ids.Short(supOut.ID), Verdict: "verified"},
+			{ID: "beef5678", Verdict: "verified"},
+		},
+	})
+	assertAmbiguous("rateMemory batch", err)
+	after, _ := a.Engine.GetByID(ctx, supOut.ID)
+	if after.UpvoteCount != 0 {
+		t.Fatalf("batch ambiguity still mutated item 0: UpvoteCount = %d, want 0", after.UpvoteCount)
+	}
+	// Ambiguous forget/complete must have left amb1/amb2/amb3 active.
+	for _, id := range []string{amb1, amb3} {
+		r, _ := a.Engine.GetByID(ctx, id)
+		if r == nil || r.Status != "active" {
+			t.Fatalf("ambiguous op modified %s: %+v", id, r)
+		}
 	}
 }

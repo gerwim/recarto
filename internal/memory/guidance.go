@@ -12,51 +12,65 @@ import (
 // (BugsForCode, TodosForCode, GuidanceForCode): a memory anchored to a file/symbol
 // reappears the moment that code is touched.
 func (e *Engine) memoriesForCodeByKinds(ctx context.Context, branch string, kinds []Kind, files, symbols []string) ([]*Record, error) {
-	type qref struct{ t, v string }
-	var qrefs []qref
-	for _, f := range files {
-		qrefs = append(qrefs, qref{string(RefFile), f})
-	}
-	for _, s := range symbols {
-		qrefs = append(qrefs, qref{string(RefSymbol), s})
-	}
-	if len(qrefs) == 0 || len(kinds) == 0 {
+	if (len(files) == 0 && len(symbols) == 0) || len(kinds) == 0 {
 		return nil, nil
 	}
-	placeholders := make([]string, len(kinds))
-	for i := range kinds {
-		placeholders[i] = "?"
-	}
+	kindPlaceholders := strings.Repeat("?,", len(kinds))
+	kindPlaceholders = kindPlaceholders[:len(kindPlaceholders)-1]
+
 	idset := map[string]bool{}
-	for _, qr := range qrefs {
-		args := []any{qr.t, qr.v}
-		for _, k := range kinds {
-			args = append(args, string(k))
-		}
-		args = append(args, branch)
-		rows, err := e.st.DB.QueryContext(ctx,
-			`SELECT m.id FROM memory_refs r
-			   JOIN memories m ON m.id = r.memory_id
-			  WHERE r.ref_type=? AND r.ref_value=?
-			    AND m.kind IN (`+strings.Join(placeholders, ",")+`) AND m.status='active'
-			    AND (m.branch IS NULL OR m.branch=?)`,
-			args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return nil, err
+	const chunkSize = 400
+	queryRefs := func(refType RefType, vals []string) error {
+		for start := 0; start < len(vals); start += chunkSize {
+			end := start + chunkSize
+			if end > len(vals) {
+				end = len(vals)
 			}
-			idset[id] = true
-		}
-		if err := rows.Err(); err != nil {
+			chunk := vals[start:end]
+			valPlaceholders := strings.Repeat("?,", len(chunk))
+			valPlaceholders = valPlaceholders[:len(valPlaceholders)-1]
+
+			args := make([]any, 0, 1+len(chunk)+len(kinds)+1)
+			args = append(args, string(refType))
+			for _, v := range chunk {
+				args = append(args, v)
+			}
+			for _, k := range kinds {
+				args = append(args, string(k))
+			}
+			args = append(args, branch)
+
+			rows, err := e.st.DB.QueryContext(ctx,
+				`SELECT m.id FROM memory_refs r
+				   JOIN memories m ON m.id = r.memory_id
+				  WHERE r.ref_type=? AND r.ref_value IN (`+valPlaceholders+`)
+				    AND m.kind IN (`+kindPlaceholders+`) AND m.status='active'
+				    AND (m.branch IS NULL OR m.branch=?)`,
+				args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return err
+				}
+				idset[id] = true
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
 			rows.Close()
-			return nil, err
 		}
-		rows.Close()
+		return nil
+	}
+	if err := queryRefs(RefFile, files); err != nil {
+		return nil, err
+	}
+	if err := queryRefs(RefSymbol, symbols); err != nil {
+		return nil, err
 	}
 	recs, err := e.loadByIDs(ctx, idset)
 	if err != nil {

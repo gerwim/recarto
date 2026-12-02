@@ -45,3 +45,34 @@ SELECT n.kind, n.name, n.qualified_name, n.parent_name, n.signature, n.start_lin
 	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
 	return out, nil
 }
+
+// FileSymbolNames returns the deduplicated non-empty symbol names (name and
+// qualified_name) defined in path for worktree, without modifying ledger stats.
+// Returns (nil, nil) when the file is not indexed.
+func (e *Engine) FileSymbolNames(ctx context.Context, worktree, path string) ([]string, error) {
+	rows, err := e.st.DB.QueryContext(ctx, `
+SELECT n.name, n.qualified_name
+  FROM nodes n JOIN files f ON f.id = n.file_id
+ WHERE f.worktree = ? AND f.path = ?`, worktree, path)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	var out []string
+	for rows.Next() {
+		var name, qname string
+		if err := rows.Scan(&name, &qname); err != nil {
+			return nil, err
+		}
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+		if qname != "" && !seen[qname] {
+			seen[qname] = true
+			out = append(out, qname)
+		}
+	}
+	return out, rows.Err()
+}

@@ -52,7 +52,15 @@ func todoDone(ctx context.Context, a *app.App, w io.Writer, args []string) error
 	if len(args) == 0 {
 		return fmt.Errorf("todo done: id required")
 	}
-	ok, err := a.Engine.CompleteTodo(ctx, args[0])
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), args[0])
+	if err != nil {
+		return err
+	}
+	if !found {
+		fmt.Fprintf(w, "no active todo with id %s\n", args[0])
+		return nil
+	}
+	ok, err := res.Target.Engine.CompleteTodo(ctx, res.ID)
 	if err != nil {
 		return err
 	}
@@ -60,6 +68,6 @@ func todoDone(ctx context.Context, a *app.App, w io.Writer, args []string) error
 		fmt.Fprintf(w, "no active todo with id %s\n", args[0])
 		return nil
 	}
-	fmt.Fprintf(w, "done %s\n", args[0])
+	fmt.Fprintf(w, "done %s\n", res.ID)
 	return nil
 }

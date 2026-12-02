@@ -209,3 +209,46 @@ func TestCLIMemoryDisputedIncludeDriftedAndRateVerify(t *testing.T) {
 		t.Fatalf("verified memory still listed as drifted:\n%s", buf.String())
 	}
 }
+
+func TestCLIMemoryRateShortIDAndAmbiguity(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := context.Background()
+
+	origHostname := osHostname
+	t.Cleanup(func() { osHostname = origHostname })
+	osHostname = func() (string, error) { return "test-host", nil }
+
+	id, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind: memory.KindLearning, Title: "cli short rate", Body: "rate by suffix", Branch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	short := id[len(id)-8:]
+	if err := Memory(ctx, a, &buf, []string{"rate", "[" + short + "]", "verified"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), id+": verified") {
+		t.Fatalf("rate short id output = %q, want %s: verified", buf.String(), id)
+	}
+
+	amb1 := "019f2cd8-0001-7abf-90ea-b1fe55667788"
+	amb2 := "019f2cd8-0002-7abf-90ea-b1fe55667788"
+	for _, aid := range []string{amb1, amb2} {
+		if _, err := a.Store.DB.ExecContext(ctx,
+			`INSERT INTO memories (id, kind, title, body, source, status, created_at, updated_at)
+			 VALUES (?, 'learning', 'amb', 'amb body', 'cli', 'active', 1000, 1000)`, aid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = Memory(ctx, a, &bytes.Buffer{}, []string{"rate", "55667788", "verified"})
+	if err == nil || !strings.Contains(err.Error(), amb1) || !strings.Contains(err.Error(), amb2) {
+		t.Fatalf("expected ambiguity error naming both candidates, got %v", err)
+	}
+	for _, aid := range []string{amb1, amb2} {
+		if r, _ := a.Engine.GetByID(ctx, aid); r.UpvoteCount != 0 {
+			t.Fatalf("ambiguous rate modified %s", aid)
+		}
+	}
+}

@@ -19,7 +19,7 @@ func serverInstructions(f features.Set) string {
 		b.WriteString(" Its tools are those of the `recarto` MCP server: if your host loads tools on demand, load them by that name before calling them.")
 	}
 	if f.On(features.MemoryTools) {
-		b.WriteString(" Before changing code, call `recall_memory` with the task and `search_bugs`. Record what you learn with `record_memory` and bug fixes with `record_bug`, anchored to the files or symbols they concern, and record a `preference` when the user corrects your approach.")
+		b.WriteString(" Before changing code, call `recall_memory` with the task and `search_bugs`. Record what you learn with `record_memory` and bug fixes with `record_bug`, anchored to the files or symbols they concern, and record a `preference` when the user corrects your approach. Use `rate_memory` to verify, dispute, or replace stale/wrong/noisy memories.")
 		if f.On(features.Todos) {
 			b.WriteString(" Track open work as a `todo` memory and close it with `complete_todo`.")
 		}

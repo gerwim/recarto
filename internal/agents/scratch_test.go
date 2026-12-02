@@ -464,7 +464,8 @@ func TestScratchSeveralRepos(t *testing.T) {
 	}
 	b := start(t, a, "s", "startup")
 	for _, w := range []string{
-		"[do_not_repeat, recarto] RECARTO-PIN", "[decision, second] SECOND-DECISION", "- RECARTO-BUG", "- SECOND-BUG",
+		"[do_not_repeat, recarto] [", "] RECARTO-PIN", "[decision, second] [", "] SECOND-DECISION",
+		"[bug, recarto] [", "] RECARTO-BUG", "[bug, second] [", "] SECOND-BUG",
 		"\nrecarto: 1 files, 1 symbols\n", "\nsecond: 1 files, 1 symbols\n", "- recarto: 1 files", "- second: 1 files",
 		"WS-DECISION", "with one of: recarto, second",
 	} {
@@ -478,7 +479,7 @@ func TestScratchSeveralRepos(t *testing.T) {
 
 	remember(t, rc(t, a, second), memory.KindLearning, "NEW-LEARNING", "x")
 	res := start(t, a, "s", "resume")
-	if !strings.Contains(res, "[learning, second] NEW-LEARNING") || strings.Contains(res, "DECISION") ||
+	if !strings.Contains(res, "[learning, second] [") || !strings.Contains(res, "] NEW-LEARNING") || strings.Contains(res, "DECISION") ||
 		strings.Contains(res, codeMapHeader) || strings.Contains(res, "files,") {
 		t.Fatalf("resume:\n%s", res)
 	}
@@ -497,7 +498,7 @@ func TestScratchFirstIndexesSideBySide(t *testing.T) {
 				repos = []string{big, second}
 			}
 			a := s.open(s.folder, repos...)
-			remember(t, rc(t, a, second), memory.KindLearning, "NoSuchHelper wraps the retries", "x", memory.Ref{Type: memory.RefSymbol, Value: "NoSuchHelper"})
+			remember(t, rc(t, a, second), memory.KindDecision, "NoSuchHelper wraps the retries", "x", memory.Ref{Type: memory.RefSymbol, Value: "NoSuchHelper"})
 			src := newGated(graph.NewSource(big), false)
 			stop := make(chan struct{})
 			openGate := sync.OnceFunc(func() { close(src.gate) })
@@ -671,15 +672,16 @@ func TestScratchOneMemoryInTwoStores(t *testing.T) {
 	remember(t, r1, memory.KindLearning, "OWN-1", "the first clone's own note on retries")
 	remember(t, r2, memory.KindLearning, "OWN-2", "the second clone's own note on caching")
 	b := start(t, a, "s", "startup")
-	if strings.Count(b, "] SHARED\n") != 1 || !strings.Contains(b, "[learning, app-1] SHARED") ||
-		!strings.Contains(b, "[learning, app-1] OWN-1") || !strings.Contains(b, "[learning, app-2] OWN-2") {
+	if strings.Count(b, "] SHARED\n") != 1 || !strings.Contains(b, "[learning, app-1] [shared1] SHARED") ||
+		!strings.Contains(b, "[learning, app-1] [") || !strings.Contains(b, "] OWN-1") ||
+		!strings.Contains(b, "[learning, app-2] [") || !strings.Contains(b, "] OWN-2") {
 		t.Fatalf("block:\n%s", b)
 	}
 	if res := start(t, a, "s", "resume"); res != "" {
 		t.Fatalf("resume with nothing new:\n%s", res)
 	}
 	syncedMemory(t, s.clk.Now().UnixMilli(), "shared-2", "SHARED-2", r2, r1)
-	if res := start(t, a, "s", "resume"); strings.Count(res, "] SHARED-2\n") != 1 || !strings.Contains(res, "[learning, app-1] SHARED-2") {
+	if res := start(t, a, "s", "resume"); strings.Count(res, "] SHARED-2\n") != 1 || !strings.Contains(res, "[learning, app-1] [shared2] SHARED-2") {
 		t.Fatalf("resume:\n%s", res)
 	}
 	if res := start(t, a, "s", "resume"); res != "" {
@@ -921,7 +923,8 @@ func TestScratchSeveralReposOneUnselectable(t *testing.T) {
 	blk := start(t, b, "s", "compact")
 	label := r + " (the repo argument cannot select it)"
 	if !strings.Contains(blk, "with one of: second;") || !strings.Contains(blk, "\n"+label+": ") ||
-		!strings.Contains(blk, "\nRecent bugs:\n- RECARTO-BUG") {
+		!strings.Contains(blk, "\nRecent bugs (recarto MCP tool `search_bugs` for detail):\n- [bug, "+label+"] [") ||
+		!strings.Contains(blk, "] RECARTO-BUG") {
 		t.Fatalf("block:\n%s", blk)
 	}
 }
