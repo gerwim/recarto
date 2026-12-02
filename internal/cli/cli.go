@@ -149,7 +149,7 @@ func usage(w io.Writer) error {
   status            repo id, branch, store size, indexed worktrees, memory counts, ledger
   doctor            health checks (db, WAL, integrity, git) (--quick: faster integrity check)
   repair            rebuild a corrupt store, salvaging memories (--path <store.db>)
-  remember <kind>   record a memory (--title --body --files --symbols --tags --pin --global)
+  remember <kind>   record a memory (--title --body --files --symbols --tags --pin --global --allow-secret)
   forget <id>       hard-delete a memory by id
   recall [hint]     ranked, budgeted recall (--files --symbols --kind --limit --budget)
   bug add|search    record or search bug memories

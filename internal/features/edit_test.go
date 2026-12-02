@@ -136,7 +136,7 @@ func TestEditorEndsOnAStopSignal(t *testing.T) {
 
 func TestEditorTogglesAndSavesAtOnce(t *testing.T) {
 	e := newEditor(t)
-	// down twice to recent-bugs, toggle it off; end to auto-repair, toggle off,
+	// down twice to recent-bugs, toggle it off; end to secret-filter, toggle off,
 	// then back on; quit.
 	in := strings.NewReader("jj \x1b[F x\x1b[Aq")
 	var out strings.Builder
@@ -147,10 +147,10 @@ func TestEditorTogglesAndSavesAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.On(RecentBugs) || !s.On(AutoRepair) || !s.On(Sync) {
+	if s.On(RecentBugs) || !s.On(SecretFilter) || !s.On(Sync) {
 		t.Errorf("saved %v", s)
 	}
-	if e.cursor != len(all)-2 || e.status != "Saved auto-repair = true" {
+	if e.cursor != len(all)-2 || e.status != "Saved secret-filter = true" {
 		t.Errorf("cursor %d, status %q", e.cursor, e.status)
 	}
 }

@@ -273,6 +273,9 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (id st
 	if !nm.Kind.Valid() {
 		return "", false, false, nil, errInvalidKind
 	}
+	if err := checkNewMemory(nm); err != nil {
+		return "", false, false, nil, err
+	}
 	if nm.Kind == KindDoNotRepeat {
 		nm.Pinned = true
 	}

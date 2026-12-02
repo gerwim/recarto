@@ -66,6 +66,7 @@ var (
 	AutoCompact    = add(memoryStore, "auto-compact", "Prune and decay stale memories automatically")
 	Sync           = add(memoryStore, "sync", "Sync memories with RECARTO_SYNC_URL when it is set")
 	AutoRepair     = add(memoryStore, "auto-repair", "Rebuild a corrupt store, keeping your memories")
+	SecretFilter   = add(memoryStore, "secret-filter", "Block secrets and credentials on memory writes")
 )
 
 // All returns every feature in display order.

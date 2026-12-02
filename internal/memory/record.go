@@ -67,6 +67,7 @@ type NewMemory struct {
 	Pinned       bool
 	SupersedesID string         // optional: a prior memory this one supersedes
 	Extra        map[string]any // kind-specific fields (bug: error_message, ...)
+	AllowSecret  bool           // CLI-only override; never persisted or exposed on MCP tools
 }
 
 // Record is a stored memory row plus its refs.

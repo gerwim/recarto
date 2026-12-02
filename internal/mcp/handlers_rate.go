@@ -91,20 +91,33 @@ func validateRateBatch(a *app.App, items []RateMemoryItemInput) error {
 		if v.IsDispute() && strings.TrimSpace(item.Reason) == "" {
 			return fmt.Errorf("items[%d]: reason is required for %s verdict", i, item.Verdict)
 		}
-		if item.Replacement == nil {
-			continue
-		}
-		if !v.IsDispute() {
-			return fmt.Errorf("items[%d]: replacement is only valid with outdated or incorrect verdicts", i)
-		}
-		if strings.TrimSpace(item.Replacement.Body) == "" {
-			return fmt.Errorf("items[%d]: replacement body is required", i)
-		}
-		if item.Replacement.Kind != "" {
-			k := memory.Kind(item.Replacement.Kind)
-			if !k.Valid() || k == memory.KindFeedback || (k == memory.KindTodo && !a.Features.On(features.Todos)) {
-				return fmt.Errorf("items[%d]: invalid replacement kind %q", i, item.Replacement.Kind)
+		if item.Replacement != nil {
+			if !v.IsDispute() {
+				return fmt.Errorf("items[%d]: replacement is only valid with outdated or incorrect verdicts", i)
 			}
+			if strings.TrimSpace(item.Replacement.Body) == "" {
+				return fmt.Errorf("items[%d]: replacement body is required", i)
+			}
+			if item.Replacement.Kind != "" {
+				k := memory.Kind(item.Replacement.Kind)
+				if !k.Valid() || k == memory.KindFeedback || (k == memory.KindTodo && !a.Features.On(features.Todos)) {
+					return fmt.Errorf("items[%d]: invalid replacement kind %q", i, item.Replacement.Kind)
+				}
+			}
+		}
+		var rep *memory.RateReplacement
+		if item.Replacement != nil {
+			rep = &memory.RateReplacement{
+				Title: item.Replacement.Title,
+				Body:  item.Replacement.Body,
+				Refs:  refsFrom("", nil, nil, item.Replacement.Tags),
+			}
+		}
+		if err := memory.CheckRateSecrets(memory.RateInput{
+			Reason:      item.Reason,
+			Replacement: rep,
+		}); err != nil {
+			return fmt.Errorf("items[%d]: %w", i, err)
 		}
 	}
 	return nil

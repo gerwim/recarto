@@ -41,6 +41,7 @@ func bugAdd(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	file := fs.String("file", "", "file that was fixed")
 	symbols := fs.String("symbols", "", "comma-separated related symbol names")
 	tags := fs.String("tags", "", "comma-separated tags")
+	allowSecret := fs.Bool("allow-secret", false, "allow content that looks like a secret")
 	if helped, err := parseFlags(fs, args); err != nil || helped {
 		return err
 	}
@@ -74,15 +75,16 @@ func bugAdd(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	}
 
 	id, reinforced, _, err := a.Engine.Record(ctx, memory.NewMemory{
-		Kind:     memory.KindBug,
-		Title:    *msg,
-		Body:     body,
-		Refs:     refs,
-		Branch:   a.Git.Branch,
-		Worktree: a.Git.Worktree,
-		Author:   "cli",
-		Source:   "cli",
-		Extra:    extra,
+		Kind:        memory.KindBug,
+		Title:       *msg,
+		Body:        body,
+		Refs:        refs,
+		Branch:      a.Git.Branch,
+		Worktree:    a.Git.Worktree,
+		Author:      "cli",
+		Source:      "cli",
+		Extra:       extra,
+		AllowSecret: *allowSecret,
 	})
 	if err != nil {
 		return err

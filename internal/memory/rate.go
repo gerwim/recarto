@@ -83,6 +83,7 @@ type RateInput struct {
 	Verdict     Verdict
 	Reason      string
 	Replacement *RateReplacement
+	AllowSecret bool // CLI-only override; never persisted or exposed on MCP tools
 }
 
 // RateResult is the outcome returned by Engine.Rate.
@@ -554,6 +555,9 @@ func (e *Engine) rateVoteOnlyTx(ctx context.Context, c store.Conn, in RateInput,
 func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 	reason, err := validateRateInput(in)
 	if err != nil {
+		return RateResult{}, err
+	}
+	if err := CheckRateSecrets(in); err != nil {
 		return RateResult{}, err
 	}
 
