@@ -714,10 +714,37 @@ func TestCheckTextUnquotedCodeExpressions(t *testing.T) {
 		"apiKey: process.env.OPENAI_API_KEY",
 		"api_key: cfg.Auth.ApiKey",
 		"password: hashPasswordWithArgon2id(input)",
+		"password: crypto.hashPasswordWithArgon2id(req.Body.Password, salt)",
+		`password: os.Getenv("DB_PASSWORD")`,
+		`password: config.GetSecretFromEnvironment("DB_PASSWORD")`,
+		"password: hashPasswordWithArgon2id(getInput(ctx))",
+		"password: hashPasswordWithArgon2id(input).Hex()",
+		"{password: hashPasswordWithArgon2id(input)}",
 	} {
 		if err := CheckText("body", safe); err != nil {
 			t.Errorf("unexpected rejection for unquoted code expr %q: %v", safe, err)
 		}
+	}
+
+	// Non-code unquoted values containing '(' or malformed calls must still be rejected.
+	for _, tc := range []struct {
+		input      string
+		wantHidden string
+	}{
+		{"password=Xy9(kL2$mP7@qR4!vZ8&nW3", "Xy9(kL2$mP7@qR4!vZ8&nW3"},
+		{"password=Xy9(kL2$mP7@qR4!vZ8&nW3)", "Xy9(kL2$mP7@qR4!vZ8&nW3"},
+		{"password=kL2$mP7@qR4(vZ8&nW3!xY5)", "kL2$mP7@qR4(vZ8&nW3!xY5"},
+		{"password=9Ab3Cd5Ef7Gh(input_val)", "9Ab3Cd5Ef7Gh(input_val"},
+		{"password=(Xy9kL2$mP7@qR4!vZ8&nW3)", "Xy9kL2$mP7@qR4!vZ8&nW3"},
+		{"password=hashPasswordWithArgon2id(input", "hashPasswordWithArgon2id(input"},
+		{"password=hashPasswordWithArgon2id(input)Xy9kL2$mP7", "Xy9kL2$mP7"},
+		{`password=hash("Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx")`, "Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx"},
+		{`password=config.GetSecretFromEnvironment("Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx")`, "Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx"},
+		{`password = "hashPasswordWithArgon2id(input)"`, "hashPasswordWithArgon2id(input)"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			assertRejected(t, CheckText("body", tc.input), "body", "high_entropy_secret", "", tc.wantHidden)
+		})
 	}
 
 	// Quoted values with '(' or '.' and high entropy must still be rejected.
@@ -730,6 +757,32 @@ func TestCheckTextUnquotedCodeExpressions(t *testing.T) {
 	// Unquoted Tier-1 secret must still be rejected.
 	tier1 := "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0"
 	assertRejected(t, CheckText("body", "apiKey: "+tier1), "body", "openai_project_key", "sk-proj-...", "A1b2C3d4E5f6G7h8I9j0")
+}
+
+func TestCheckTextLongQuotedCredentialsBeyondWindow(t *testing.T) {
+	longOpaque := strings.Repeat("Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx", 20) // 640 chars > 512-byte window
+
+	for _, input := range []string{
+		`api_key = "` + longOpaque + `"`,
+		`api_key = '` + longOpaque + `'`,
+		"api_key = `" + longOpaque + "`",
+		`api_key "` + longOpaque + `"`,
+		`{"api_key": "` + longOpaque + `"}`,
+		`api_key = "` + longOpaque + "\"\nnext = ok",
+	} {
+		assertRejected(t, CheckText("body", input), "body", "high_entropy_secret", "", longOpaque[:32])
+	}
+
+	for _, safe := range []string{
+		`api_key = "` + strings.Repeat("a", 640) + `"`,
+		`api_key = "" ` + longOpaque,
+		`api_key = "short" ` + longOpaque,
+		"api_key = \"unclosed\n" + longOpaque,
+	} {
+		if err := CheckText("body", safe); err != nil {
+			t.Errorf("unexpected rejection for safe long input: %v", err)
+		}
+	}
 }
 
 func TestCheckTextRepeatedTier2KeysLinear(t *testing.T) {
