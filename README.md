@@ -220,27 +220,29 @@ recarto config            turn features on or off (interactive; or list|enable|d
 recarto licenses          print Recarto's licence and the third-party notices
 recarto status            repo id, branch, store size, indexed worktrees, memory counts, ledger
 recarto doctor            health checks (db, WAL, integrity, git) (--quick: faster integrity check)
-recarto remember <kind>   record a memory (--title --body --files --symbols --tags --pin --global)
+recarto remember <kind>   record a memory (--title --body --files --symbols --tags --pin --global --allow-secret)
 recarto forget <id>       hard-delete a memory by id
 recarto recall [hint]     ranked, budgeted recall (--files --symbols --kind --limit --budget)
-recarto bug add|search    record or search bug memories
+recarto bug add|search    record or search bug memories (add accepts --allow-secret)
 recarto memory show       render all active memory as markdown (--branch)
+recarto memory rate       rate a memory: rate <id> <verified|noisy|outdated|incorrect> [--reason "..."] [--allow-secret]
+recarto memory disputed   list active disputed memories (--include-drifted)
 recarto index             build/refresh the code graph for this worktree
 recarto graph <sub>       query the code graph (search|grep|callers|callees|impls|annotated|outline|arch|query|snippet)
                           graph search [--symbol=Name ...] <concept words>  (candidate-guided)
                           graph impls <Type> [--super]  (implementations/subtypes; --super for supertypes)
                           graph annotated <Attribute>  (symbols decorated with [Attribute] / @decorator)
                           graph outline <file>  (a file's symbols/signatures/lines, instead of reading it)
-recarto compact           prune/decay memory + drop the graph of dead and unused worktrees (--force --dry-run --budget-tokens --vacuum)
+recarto compact           prune/decay memory + drop the graph of dead and unused worktrees (--force --dry-run --budget-tokens --vacuum --clusters [--min-sim])
 recarto warm              index this worktree and the served repos, drop dead and unused worktrees' graphs (session start runs it in the background)
 recarto repair            rebuild a corrupt store, salvaging memories (--path <store.db>)
 recarto serve             run the MCP server over stdio (used by the agents)
 ```
 
 MCP tools exposed by `recarto serve`: `record_memory`, `recall_memory`, `get_memory`,
-`list_memory`, `record_bug`, `search_bugs`, `search_graph`, `search_content`,
-`get_code_snippet`, `get_file_outline`, `trace_call_path`, `find_implementations`,
-`find_annotated`, `get_architecture`, `query_graph`.
+`list_memory`, `rate_memory`, `record_bug`, `search_bugs`, `search_graph`,
+`search_content`, `get_code_snippet`, `get_file_outline`, `trace_call_path`,
+`find_implementations`, `find_annotated`, `get_architecture`, `query_graph`.
 
 ## Turning features on or off
 
@@ -280,6 +282,12 @@ code-map = false         # Add a map of the codebase's modules
 A misspelled feature or a value other than `true`/`false` is reported with its line
 number by `recarto config` and `recarto doctor`; hooks skip the bad line.
 `RECARTO_SEMANTIC=0` and `RECARTO_AUTO_REPAIR=0` still turn those features off too.
+
+## Memory quality, secret filtering and consolidation
+
+- **Rating and disputes:** Agents rate memories with the `rate_memory` MCP tool (`verified`, `noisy`, `outdated`, or `incorrect`, with an optional inline replacement), and humans can run `recarto memory rate <id> <verdict>`. Non-pinned memories with active disputes from distinct sessions auto-archive at `RECARTO_DISPUTE_ARCHIVE_THRESHOLD` (default `2`; non-positive or invalid values fall back to `2`). Run `recarto memory disputed` to list active disputed memories, or `recarto memory disputed --include-drifted` to include memories whose anchored symbols changed in the code graph.
+- **Secret filtering:** Write-time secret scrubbing is on by default (`secret-filter` in `recarto config` / `config.toml`) and blocks credentials from entering memory or feedback writes. Pass `--allow-secret` to `recarto remember`, `recarto bug add`, or `recarto memory rate` to override a false positive for one write.
+- **Consolidation:** Run `recarto compact --clusters` (with optional `--min-sim`) for a read-only report of related memory clusters; `--clusters` never prunes or modifies the store. `record_memory` accepts `supersedes_ids` to replace multiple memories atomically.
 
 ## Read notices
 

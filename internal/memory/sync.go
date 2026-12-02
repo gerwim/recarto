@@ -138,29 +138,14 @@ func (e *Engine) SyncApplyTx(ctx context.Context, rec syncwire.Record, afterAppl
 			// A later (or equal) delete already wins; do not resurrect.
 			outcome = SyncNoop
 		default:
-			var local localRow
-			var pinnedInt, daInt int
-			serr := c.QueryRowContext(ctx,
-				`SELECT title, body, updated_at, confidence, reinforcement_count, pinned, status,
-				        supersedes_id, upvote_count, noise_count, downvote_count,
-				        last_verified_at, disputed_at, dispute_reason, active_dispute_count,
-				        dispute_archived, archived_epoch
-				   FROM memories WHERE id=?`, rec.ID).
-				Scan(&local.title, &local.body, &local.updatedAt, &local.confidence,
-					&local.reinforcementCount, &pinnedInt, &local.status,
-					&local.supersedesID, &local.derived.UpvoteCount, &local.derived.NoiseCount,
-					&local.derived.DownvoteCount, &local.derived.LastVerifiedAt,
-					&local.derived.DisputedAt, &local.derived.DisputeReason,
-					&local.derived.ActiveDisputeCount, &daInt, &local.archivedEpoch)
-			local.pinned = pinnedInt != 0
-			local.disputeArchived = daInt != 0
+			local, exists, serr := loadLocalRowTx(ctx, c, rec.ID)
 			switch {
-			case serr == nil:
-				outcome, err = e.syncApplyExisting(ctx, c, rec, local)
-			case errors.Is(serr, sql.ErrNoRows):
-				outcome, canonID, err = e.syncApplyAbsent(ctx, c, rec, now)
-			default:
+			case serr != nil:
 				err = serr
+			case exists:
+				outcome, err = e.syncApplyExisting(ctx, c, rec, local)
+			default:
+				outcome, canonID, err = e.syncApplyAbsent(ctx, c, rec, now)
 			}
 		}
 		if err != nil {
@@ -535,6 +520,9 @@ func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetI
 		changed = true
 	}
 	newConf := curConf
+	if doReinforce {
+		newConf = min(1.0, curConf+0.1)
+	}
 	if c2 := clampConfidence(rec.Confidence); c2 > newConf {
 		newConf, changed = c2, true
 	}
@@ -615,52 +603,83 @@ func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetI
 	return true, nil
 }
 
-func (e *Engine) syncApplyAliasTx(ctx context.Context, c store.Conn, rec syncwire.Record, nm NewMemory, incomingStatus string, now int64) (handled bool, outcome SyncOutcome, canonOut string, votesOverride map[string]SessionVote, err error) {
+func loadLocalRowTx(ctx context.Context, c store.Conn, id string) (localRow, bool, error) {
+	var local localRow
+	var pinnedInt, daInt int
+	err := c.QueryRowContext(ctx,
+		`SELECT title, body, updated_at, confidence, reinforcement_count, pinned, status,
+		        supersedes_id, upvote_count, noise_count, downvote_count,
+		        last_verified_at, disputed_at, dispute_reason, active_dispute_count,
+		        dispute_archived, archived_epoch
+		   FROM memories WHERE id=?`, id).
+		Scan(&local.title, &local.body, &local.updatedAt, &local.confidence,
+			&local.reinforcementCount, &pinnedInt, &local.status,
+			&local.supersedesID, &local.derived.UpvoteCount, &local.derived.NoiseCount,
+			&local.derived.DownvoteCount, &local.derived.LastVerifiedAt,
+			&local.derived.DisputedAt, &local.derived.DisputeReason,
+			&local.derived.ActiveDisputeCount, &daInt, &local.archivedEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return localRow{}, false, nil
+	}
+	if err != nil {
+		return localRow{}, false, err
+	}
+	local.pinned = pinnedInt != 0
+	local.disputeArchived = daInt != 0
+	return local, true, nil
+}
+
+func (e *Engine) syncApplyAliasTx(ctx context.Context, c store.Conn, rec syncwire.Record, nm NewMemory, incomingStatus string, now int64) (handled bool, outcome SyncOutcome, canonOut string, err error) {
 	canonID, mergedAt, ok, err := e.getSyncMerge(ctx, c, rec.ID)
 	if err != nil || !ok {
-		return false, SyncNoop, "", nil, err
+		return false, SyncNoop, "", err
 	}
-	var exists int
-	cerr := c.QueryRowContext(ctx, `SELECT 1 FROM memories WHERE id = ?`, canonID).Scan(&exists)
-	if errors.Is(cerr, sql.ErrNoRows) {
-		return false, SyncNoop, "", nil, nil
-	}
+	local, exists, cerr := loadLocalRowTx(ctx, c, canonID)
 	if cerr != nil {
-		return false, SyncNoop, "", nil, cerr
+		return false, SyncNoop, "", cerr
+	}
+	if !exists {
+		return false, SyncNoop, "", nil
 	}
 	switch {
 	case incomingStatus == "active" && rec.UpdatedAt > mergedAt:
 		if rec.SupersedesID != "" {
-			return false, SyncNoop, "", nil, nil
+			return false, SyncNoop, "", nil
 		}
 		if _, err := e.mergeIntoCanonicalTx(ctx, c, canonID, rec, nm, true, now); err != nil {
-			return false, SyncNoop, "", nil, err
+			return false, SyncNoop, "", err
 		}
 		if err := e.upsertSyncMerge(ctx, c, rec.ID, canonID, rec.UpdatedAt); err != nil {
-			return false, SyncNoop, "", nil, err
+			return false, SyncNoop, "", err
 		}
-		return true, SyncReinforced, canonID, nil, nil
+		return true, SyncReinforced, canonID, nil
 	case (incomingStatus == "active" && rec.UpdatedAt <= mergedAt) || (incomingStatus == "archived" && rec.DisputeArchived):
 		changed, err := e.mergeIntoCanonicalTx(ctx, c, canonID, rec, nm, false, now)
 		if err != nil {
-			return false, SyncNoop, "", nil, err
+			return false, SyncNoop, "", err
 		}
 		if changed && rec.UpdatedAt > mergedAt {
 			if err := e.upsertSyncMerge(ctx, c, rec.ID, canonID, rec.UpdatedAt); err != nil {
-				return false, SyncNoop, "", nil, err
+				return false, SyncNoop, "", err
 			}
 		}
 		if changed {
-			return true, SyncUpdated, canonID, nil, nil
+			return true, SyncUpdated, canonID, nil
 		}
-		return true, SyncNoop, canonID, nil, nil
+		return true, SyncNoop, canonID, nil
 	default:
-		canonVotes, err := loadVotesTx(ctx, c, canonID)
+		mapped := rec
+		mapped.ID = canonID
+		outcome, err = e.syncApplyExisting(ctx, c, mapped, local)
 		if err != nil {
-			return false, SyncNoop, "", nil, err
+			return false, SyncNoop, "", err
 		}
-		merged, _ := mergeVotes(canonVotes, votesFromWire(rec.Votes))
-		return false, SyncNoop, "", merged, nil
+		if rec.UpdatedAt > mergedAt {
+			if err := e.upsertSyncMerge(ctx, c, rec.ID, canonID, rec.UpdatedAt); err != nil {
+				return false, SyncNoop, "", err
+			}
+		}
+		return true, outcome, canonID, nil
 	}
 }
 
@@ -740,13 +759,13 @@ func (e *Engine) syncApplyAbsent(ctx context.Context, c store.Conn, rec syncwire
 	set := shingleSet(rec.Body)
 	bands := bandHashes(minHashSignature(set))
 
-	handled, outcome, canonID, votesOverride, err := e.syncApplyAliasTx(ctx, c, rec, nm, incomingStatus, now)
+	handled, outcome, canonID, err := e.syncApplyAliasTx(ctx, c, rec, nm, incomingStatus, now)
 	if err != nil || handled {
 		return outcome, canonID, err
 	}
 
 	if effectiveStatus == "active" && rec.SupersedesID == "" {
-		candID, found, _, err := e.findNearDup(ctx, c, nm.Kind, bands, set, nil)
+		candID, found, _, err := e.findNearDup(ctx, c, nm.Kind, bands, set, nil, true)
 		if err != nil {
 			return SyncNoop, "", err
 		}
@@ -761,11 +780,7 @@ func (e *Engine) syncApplyAbsent(ctx context.Context, c store.Conn, rec syncwire
 		}
 	}
 
-	votesToPersist := incomingVotes
-	if votesOverride != nil {
-		votesToPersist = votesOverride
-	}
-	return e.syncInsertAbsentTx(ctx, c, rec, nm, set, bands, incomingStatus, votesToPersist)
+	return e.syncInsertAbsentTx(ctx, c, rec, nm, set, bands, incomingStatus, incomingVotes)
 }
 
 // applyTombstoneRow deletes the local row for targetID (unless a newer local

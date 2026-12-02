@@ -486,3 +486,124 @@ func TestConsolidateInactiveAndMissingTargets(t *testing.T) {
 		t.Fatalf("inherited from inactive target unexpectedly: %+v", recNew)
 	}
 }
+
+func TestConsolidationNotHijackedByThirdNearDup(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []Kind{KindLearning, KindBug, KindTodo} {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
+			idA, _, _, err := e.Record(ctx, NewMemory{
+				Kind: kind, Title: "A", Body: "first target memory about retry policy",
+				Pinned: kind == KindLearning,
+				Refs:   []Ref{{Type: RefFile, Value: "a.go"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Rate(ctx, RateInput{ID: idA, SessionID: "s1", Verdict: VerdictVerified}); err != nil {
+				t.Fatal(err)
+			}
+			idB, _, _, err := e.Record(ctx, NewMemory{
+				Kind: kind, Title: "B", Body: "second target memory about backoff jitter",
+				Refs: []Ref{{Type: RefFile, Value: "b.go"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Third active memory C is a near-duplicate of the consolidated body.
+			consBody := "consolidated retry policy with full jitter backoff on transient errors"
+			idC, _, _, err := e.Record(ctx, NewMemory{
+				Kind: kind, Title: "C", Body: consBody + "!",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Fourth active memory D shares a ref (a.go) and partial wording; for factual kinds
+			// (KindBug, KindTodo) it must NOT appear in Conflicts.
+			idD, _, _, err := e.Record(ctx, NewMemory{
+				Kind: kind, Title: "D", Body: "completely different note about connection pooling",
+				Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := e.RecordWithResult(ctx, NewMemory{
+				Kind:          kind,
+				Title:         "Consolidated",
+				Body:          consBody,
+				SupersedesIDs: []string{idA, idB},
+				InheritRefs:   true,
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Reinforced || res.ID == idC {
+				t.Fatalf("consolidation hijacked by near-dup C: res=%+v idC=%s", res, idC)
+			}
+			if len(res.SupersededIDs) != 2 || res.SupersededIDs[0] != idA || res.SupersededIDs[1] != idB {
+				t.Fatalf("SupersededIDs = %v, want [%s %s]", res.SupersededIDs, idA, idB)
+			}
+			recA, _ := e.GetByID(ctx, idA)
+			recB, _ := e.GetByID(ctx, idB)
+			if recA.Status != "superseded" || recB.Status != "superseded" {
+				t.Fatalf("targets not superseded: A=%s B=%s", recA.Status, recB.Status)
+			}
+			recC, _ := e.GetByID(ctx, idC)
+			if recC.Status != "active" || recC.ReinforcementCount != 0 {
+				t.Fatalf("third memory C mutated: %+v", recC)
+			}
+			recNew, _ := e.GetByID(ctx, res.ID)
+			if recNew.UpvoteCount != 1 || len(recNew.Refs) != 2 {
+				t.Fatalf("expected inherited upvote & 2 refs on consolidated memory, got %+v", recNew)
+			}
+			if kind == KindLearning && !recNew.Pinned {
+				t.Fatalf("expected Pinned inherited on consolidated learning")
+			}
+
+			var hasC, hasD bool
+			for _, c := range res.Conflicts {
+				if c.ID == idC && c.Reason == "similar wording" {
+					hasC = true
+				}
+				if c.ID == idD {
+					hasD = true
+				}
+			}
+			if !hasC {
+				t.Fatalf("expected third near-dup C in Conflicts with 'similar wording', got %+v", res.Conflicts)
+			}
+			if (kind == KindBug || kind == KindTodo) && hasD {
+				t.Fatalf("factual kind %s should not include ref/middle-band conflict D, got %+v", kind, res.Conflicts)
+			}
+		})
+	}
+}
+
+func TestRecordPrefersFirstActiveTargetForSupersedesID(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
+	inactiveID, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Body: "old inactive target"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Body: "intermediate replacement", SupersedesID: inactiveID}); err != nil {
+		t.Fatal(err)
+	}
+	activeID, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Body: "active target to supersede"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, _, _, err := e.Record(ctx, NewMemory{
+		Kind:          KindLearning,
+		Body:          "final consolidated statement",
+		SupersedesIDs: []string{inactiveID, activeID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := e.GetByID(ctx, newID)
+	if rec.SupersedesID != activeID {
+		t.Fatalf("SupersedesID = %q, want first active target %q", rec.SupersedesID, activeID)
+	}
+}

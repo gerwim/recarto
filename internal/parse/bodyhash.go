@@ -32,7 +32,7 @@ func walkCode(h hash.Hash, lang string, n *sitter.Node, src []byte) {
 		if isASCIIWhitespaceOnly(b) && bytes.ContainsAny(b, "\r\n") {
 			return
 		}
-		writeLitSlice(h, normalizeCRLF(b))
+		writeLitSlice(h, b)
 		return
 	}
 	if isLiteralContainer(lang, kind) {
@@ -206,7 +206,7 @@ func writeTag(h hash.Hash, prefix, kind string) {
 
 func writeLitSlice(h hash.Hash, b []byte) {
 	_, _ = h.Write([]byte{'\x04'})
-	writeLenBytes(h, b)
+	writeLenBytes(h, normalizeCRLF(b))
 }
 
 func writeLenBytes(h hash.Hash, b []byte) {

@@ -1,6 +1,7 @@
 package secretfilter
 
 import (
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -445,19 +446,19 @@ func TestAllowlistAndAntiBypass(t *testing.T) {
 		},
 		{
 			text:       `connection_string = "postgres://admin:` + synthPass + `@api.example-business.com/app"`,
-			rule:       "high_entropy_secret",
+			rule:       "basic_auth_url",
 			prefix:     "",
 			wantHidden: synthPass,
 		},
 		{
 			text:       `connection_string = "redis://admin:` + synthPass + `@redacted-corp.internal:6379/0"`,
-			rule:       "high_entropy_secret",
+			rule:       "basic_auth_url",
 			prefix:     "",
 			wantHidden: synthPass,
 		},
 		{
 			text:       `connection_string = "postgres://admin:` + synthPass + `@db.internal/example_app"`,
-			rule:       "high_entropy_secret",
+			rule:       "basic_auth_url",
 			prefix:     "",
 			wantHidden: synthPass,
 		},
@@ -564,7 +565,7 @@ func TestCheckExtra(t *testing.T) {
 	err = CheckExtra(map[string]any{
 		"connection_string": "postgres://admin:" + synthPass + "@api.example-business.com/app",
 	})
-	assertRejected(t, err, "extra.connection_string", "high_entropy_secret", "", synthPass)
+	assertRejected(t, err, "extra.connection_string", "basic_auth_url", "", synthPass)
 
 	// Safe extra passes, including placeholder connection strings.
 	if err := CheckExtra(map[string]any{
@@ -575,5 +576,228 @@ func TestCheckExtra(t *testing.T) {
 		"connection_string": "postgres://" + "user:pass@db.internal/app",
 	}); err != nil {
 		t.Errorf("unexpected rejection for safe extra: %v", err)
+	}
+}
+
+func TestCheckTextTrailingTier2KeySegments(t *testing.T) {
+	highEnt := "Xy9#kL2$mP7@qR4!vZ8&nW3"
+	for _, key := range []string{"AWS_SECRET_ACCESS_KEY", "SECRET_KEY_BASE", "api_key_prod"} {
+		err := CheckText("body", key+"="+highEnt)
+		assertRejected(t, err, "body", "high_entropy_secret", "", highEnt)
+
+		err = CheckExtra(map[string]any{key: highEnt})
+		assertRejected(t, err, "extra."+key, "high_entropy_secret", "", highEnt)
+	}
+
+	// Unrelated words like "secretary" must not trigger Tier-2.
+	if err := CheckText("body", "secretary="+highEnt); err != nil {
+		t.Errorf("unexpected rejection for secretary=: %v", err)
+	}
+	if err := CheckExtra(map[string]any{"secretary": highEnt}); err != nil {
+		t.Errorf("unexpected rejection for extra.secretary: %v", err)
+	}
+}
+
+func TestCheckTextNonHTTPCredentialURLs(t *testing.T) {
+	synthPass := "SyntheticActual" + "Password987!"
+	for _, u := range []string{
+		"postgres://admin:" + synthPass + "@db.internal:5432/app",
+		"mysql://admin:" + synthPass + "@db.internal:3306/app",
+		"mongodb+srv://admin:" + synthPass + "@cluster0.internal/app",
+		"redis://:" + synthPass + "@cache.internal:6379/0",
+		"amqp://admin:" + synthPass + "@mq.internal:5672/",
+	} {
+		err := CheckText("body", u)
+		assertRejected(t, err, "body", "basic_auth_url", "", synthPass)
+	}
+
+	// Placeholder hosts and passwords remain allowed.
+	for _, u := range []string{
+		"postgres://admin:" + synthPass + "@example.com/app",
+		"mysql://admin:changeme@db.internal:3306/app",
+		"redis://:<password>@cache.internal:6379/0",
+		"amqp://user:pass@mq.internal:5672/",
+	} {
+		if err := CheckText("body", u); err != nil {
+			t.Errorf("unexpected rejection for placeholder URL %q: %v", u, err)
+		}
+	}
+}
+
+func TestCheckTextNewTier1RulesAndBasicAuthHeader(t *testing.T) {
+	basicReal := base64.StdEncoding.EncodeToString([]byte("svcuser:SyntheticActual" + "Pass987!"))
+	basicKeyOnly := base64.StdEncoding.EncodeToString([]byte("apiKeyTokenValue987654:"))
+	basicPlaceholder := base64.StdEncoding.EncodeToString([]byte("user:pass"))
+
+	cases := []struct {
+		name       string
+		text       string
+		rule       string
+		prefix     string
+		wantHidden string
+	}{
+		{
+			name:       "openai_svcacct",
+			text:       "sk-svcacct-" + "A1b2C3d4E5f6G7h8I9j0",
+			rule:       "openai_service_account_key",
+			prefix:     "sk-svcacct-...",
+			wantHidden: "A1b2C3d4E5f6G7h8I9j0",
+		},
+		{
+			name:       "openai_admin",
+			text:       "sk-admin-" + "A1b2C3d4E5f6G7h8I9j0",
+			rule:       "openai_admin_key",
+			prefix:     "sk-admin-...",
+			wantHidden: "A1b2C3d4E5f6G7h8I9j0",
+		},
+		{
+			name:       "google_api_key",
+			text:       "AIza" + "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q",
+			rule:       "google_api_key",
+			prefix:     "AIza...",
+			wantHidden: "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q",
+		},
+		{
+			name:       "gitlab_token",
+			text:       "glpat-" + "A1b2C3d4E5f6G7h8I9j0",
+			rule:       "gitlab_token",
+			prefix:     "glpat-...",
+			wantHidden: "A1b2C3d4E5f6G7h8I9j0",
+		},
+		{
+			name:       "npm_token",
+			text:       "npm_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+			rule:       "npm_token",
+			prefix:     "npm_...",
+			wantHidden: "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+		},
+		{
+			name:       "basic_auth_header_plain",
+			text:       "Authorization: Basic " + basicReal,
+			rule:       "basic_auth_header",
+			prefix:     "",
+			wantHidden: basicReal,
+		},
+		{
+			name:       "basic_auth_header_json",
+			text:       `"Authorization": "Basic ` + basicKeyOnly + `"`,
+			rule:       "basic_auth_header",
+			prefix:     "",
+			wantHidden: basicKeyOnly,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckText("body", tc.text)
+			assertRejected(t, err, "body", tc.rule, tc.prefix, tc.wantHidden)
+		})
+	}
+
+	for _, safe := range []string{
+		"Authorization: Basic " + basicPlaceholder,
+		"Authorization: Basic <base64>",
+		"Authorization: Basic ${BASIC_AUTH}",
+		"Authorization: Basic credentials",
+		"AIza" + "SyExample12345678901234567890123456",
+		"glpat-" + "example1234567890123",
+		"npm_" + "example12345678901234567890123456789",
+	} {
+		if err := CheckText("body", safe); err != nil {
+			t.Errorf("unexpected rejection for %q: %v", safe, err)
+		}
+	}
+}
+
+func TestCheckTextUnquotedCodeExpressions(t *testing.T) {
+	for _, safe := range []string{
+		"apiKey: process.env.OPENAI_API_KEY",
+		"api_key: cfg.Auth.ApiKey",
+		"password: hashPasswordWithArgon2id(input)",
+		"password: crypto.hashPasswordWithArgon2id(req.Body.Password, salt)",
+		`password: os.Getenv("DB_PASSWORD")`,
+		`password: config.GetSecretFromEnvironment("DB_PASSWORD")`,
+		"password: hashPasswordWithArgon2id(getInput(ctx))",
+		"password: hashPasswordWithArgon2id(input).Hex()",
+		"{password: hashPasswordWithArgon2id(input)}",
+	} {
+		if err := CheckText("body", safe); err != nil {
+			t.Errorf("unexpected rejection for unquoted code expr %q: %v", safe, err)
+		}
+	}
+
+	// Non-code unquoted values containing '(' or malformed calls must still be rejected.
+	for _, tc := range []struct {
+		input      string
+		wantHidden string
+	}{
+		{"password=Xy9(kL2$mP7@qR4!vZ8&nW3", "Xy9(kL2$mP7@qR4!vZ8&nW3"},
+		{"password=Xy9(kL2$mP7@qR4!vZ8&nW3)", "Xy9(kL2$mP7@qR4!vZ8&nW3"},
+		{"password=kL2$mP7@qR4(vZ8&nW3!xY5)", "kL2$mP7@qR4(vZ8&nW3!xY5"},
+		{"password=9Ab3Cd5Ef7Gh(input_val)", "9Ab3Cd5Ef7Gh(input_val"},
+		{"password=(Xy9kL2$mP7@qR4!vZ8&nW3)", "Xy9kL2$mP7@qR4!vZ8&nW3"},
+		{"password=hashPasswordWithArgon2id(input", "hashPasswordWithArgon2id(input"},
+		{"password=hashPasswordWithArgon2id(input)Xy9kL2$mP7", "Xy9kL2$mP7"},
+		{`password=hash("Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx")`, "Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx"},
+		{`password=config.GetSecretFromEnvironment("Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx")`, "Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx"},
+		{`password = "hashPasswordWithArgon2id(input)"`, "hashPasswordWithArgon2id(input)"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			assertRejected(t, CheckText("body", tc.input), "body", "high_entropy_secret", "", tc.wantHidden)
+		})
+	}
+
+	// Quoted values with '(' or '.' and high entropy must still be rejected.
+	qParen := "Xy9(kL2$mP7@qR4!vZ8&nW3"
+	assertRejected(t, CheckText("body", `password = "`+qParen+`"`), "body", "high_entropy_secret", "", qParen)
+
+	qDot := "aB3.cD9.eF2.gH8.iJ4.kL7"
+	assertRejected(t, CheckText("body", `secret = "`+qDot+`"`), "body", "high_entropy_secret", "", qDot)
+
+	// Unquoted Tier-1 secret must still be rejected.
+	tier1 := "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0"
+	assertRejected(t, CheckText("body", "apiKey: "+tier1), "body", "openai_project_key", "sk-proj-...", "A1b2C3d4E5f6G7h8I9j0")
+}
+
+func TestCheckTextLongQuotedCredentialsBeyondWindow(t *testing.T) {
+	longOpaque := strings.Repeat("Ab3Cd5Ef7Gh9Jk2Lm4Np6Qr8St0Uv1Wx", 20) // 640 chars > 512-byte window
+
+	for _, input := range []string{
+		`api_key = "` + longOpaque + `"`,
+		`api_key = '` + longOpaque + `'`,
+		"api_key = `" + longOpaque + "`",
+		`api_key "` + longOpaque + `"`,
+		`{"api_key": "` + longOpaque + `"}`,
+		`api_key = "` + longOpaque + "\"\nnext = ok",
+	} {
+		assertRejected(t, CheckText("body", input), "body", "high_entropy_secret", "", longOpaque[:32])
+	}
+
+	for _, safe := range []string{
+		`api_key = "` + strings.Repeat("a", 640) + `"`,
+		`api_key = "" ` + longOpaque,
+		`api_key = "short" ` + longOpaque,
+		"api_key = \"unclosed\n" + longOpaque,
+	} {
+		if err := CheckText("body", safe); err != nil {
+			t.Errorf("unexpected rejection for safe long input: %v", err)
+		}
+	}
+}
+
+func TestCheckTextRepeatedTier2KeysLinear(t *testing.T) {
+	payload := strings.Repeat("password=", 9000) // ~81 KB
+	if err := CheckText("body", payload); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func BenchmarkCheckTextRepeatedTier2Keys80KB(b *testing.B) {
+	payload := strings.Repeat("password=", 9000)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := CheckText("body", payload); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

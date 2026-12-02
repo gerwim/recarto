@@ -500,19 +500,20 @@ func TestExplicitRepoWriteDoesNotReplaceMemoryInAnotherStore(t *testing.T) {
 	folder, recarto, second := routeRepos(t)
 	a := codelessApp(t, folder, nil, recarto, second)
 	explicitID := recordRawLearning(t, a.Repos[0].Engine, "old fact for an explicit repo write")
-	out, err := recordMemory(context.Background(), a, RecordMemoryInput{Kind: "learning", Body: routeBody(507), Repo: "second", SupersedesID: explicitID})
-	if err != nil || out.Repo != "" {
-		t.Fatalf("explicit repo write = %+v, %v", out, err)
-	}
-	if rec := getRawRecord(t, a.Repos[1].Engine, out.ID); rec == nil {
-		t.Fatal("explicit repo write was not stored in second")
+	_, err := recordMemory(context.Background(), a, RecordMemoryInput{Kind: "learning", Body: routeBody(507), Repo: "second", SupersedesID: explicitID})
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("explicit repo write with target in another store = %v, want not found", err)
 	}
 	if old := getRawRecord(t, a.Repos[0].Engine, explicitID); old == nil || old.Status != "active" {
 		t.Fatalf("explicit repo write replaced a memory in another store: %+v", old)
 	}
+	var count int
+	if err := a.Repos[1].Store.DB.QueryRow(`SELECT COUNT(*) FROM memories`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("second memories count = %d, err %v; want 0", count, err)
+	}
 	var queued int
-	if err := a.Repos[1].Store.DB.QueryRow(`SELECT COUNT(*) FROM memory_sync_outbox`).Scan(&queued); err != nil || queued != 1 {
-		t.Fatalf("second outbox count = %d, err %v; want only the new memory", queued, err)
+	if err := a.Repos[1].Store.DB.QueryRow(`SELECT COUNT(*) FROM memory_sync_outbox`).Scan(&queued); err != nil || queued != 0 {
+		t.Fatalf("second outbox count = %d, err %v; want 0", queued, err)
 	}
 }
 

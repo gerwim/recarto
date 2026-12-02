@@ -40,12 +40,19 @@ func (e *Engine) memoriesForCodeByKinds(ctx context.Context, branch string, kind
 			}
 			args = append(args, branch)
 
+			extraWhere := ""
+			if refType == RefSymbol && len(files) > 0 {
+				extraWhere = ` AND NOT EXISTS (
+				    SELECT 1 FROM memory_refs rf
+				     WHERE rf.memory_id = m.id AND rf.ref_type = 'file'
+				)`
+			}
 			rows, err := e.st.DB.QueryContext(ctx,
 				`SELECT m.id FROM memory_refs r
 				   JOIN memories m ON m.id = r.memory_id
 				  WHERE r.ref_type=? AND r.ref_value IN (`+valPlaceholders+`)
 				    AND m.kind IN (`+kindPlaceholders+`) AND m.status='active'
-				    AND (m.branch IS NULL OR m.branch=?)`,
+				    AND (m.branch IS NULL OR m.branch=?)`+extraWhere,
 				args...)
 			if err != nil {
 				return err

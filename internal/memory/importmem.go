@@ -77,7 +77,7 @@ func (e *Engine) ImportMemory(ctx context.Context, im ImportMemory) (ImportOutco
 			return nil
 		}
 
-		candID, found, _, ferr := e.findNearDup(ctx, c, im.Kind, bands, set, nil)
+		candID, found, _, ferr := e.findNearDup(ctx, c, im.Kind, bands, set, nil, true)
 		if ferr != nil {
 			return ferr
 		}

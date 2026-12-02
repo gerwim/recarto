@@ -3,6 +3,7 @@
 package secretfilter
 
 import (
+	"encoding/base64"
 	"fmt"
 	"math"
 	"reflect"
@@ -49,7 +50,14 @@ type tier1Rule struct {
 
 // Match complete ${...} placeholders as a single atom so closing '}' delimiters
 // outside placeholders still terminate extraction without truncating templates.
-const unquotedTokenPattern = `(?:\$\{[A-Za-z0-9_.:-]+\}|[^\s"'\x60,;)}\]])+`
+const (
+	unquotedTokenPattern = `(?:\$\{[A-Za-z0-9_.:-]+\}|[^\s"'\x60,;)}\]])+`
+
+	codeIdentPattern = `[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*`
+	codeAtomArg      = `(?:[&*]?` + codeIdentPattern + `|-?[0-9]+(?:\.[0-9]+)?|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')`
+	codeArgList      = `[ \t]*(?:` + codeAtomArg + `(?:[ \t]*,[ \t]*` + codeAtomArg + `)*)?[ \t]*`
+	codeCallArg      = `(?:` + codeIdentPattern + `\(` + codeArgList + `\)|` + codeAtomArg + `)`
+)
 
 var (
 	rePEM              = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
@@ -62,17 +70,28 @@ var (
 	reSlack            = regexp.MustCompile(`(xox[baprs]-)[A-Za-z0-9-]{10,}`)
 	reAnthropic        = regexp.MustCompile(`(sk-ant-)[A-Za-z0-9_-]{16,}`)
 	reOpenAIProj       = regexp.MustCompile(`(sk-proj-)[A-Za-z0-9_-]{16,}`)
+	reOpenAISvcAcct    = regexp.MustCompile(`(sk-svcacct-)[A-Za-z0-9_-]{16,}`)
+	reOpenAIAdmin      = regexp.MustCompile(`(sk-admin-)[A-Za-z0-9_-]{16,}`)
 	reLLMKey           = regexp.MustCompile(`(sk-)[A-Za-z0-9]{20,}`)
+	reGoogleAPIKey     = regexp.MustCompile(`(AIza)[0-9A-Za-z_-]{35}`)
+	reGitLabPAT        = regexp.MustCompile(`(glpat-)[A-Za-z0-9_-]{20,}`)
+	reNpmToken         = regexp.MustCompile(`(npm_)[A-Za-z0-9]{36}`)
 	reJWT              = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}`)
-	reBasicAuth        = regexp.MustCompile(`(?i)https?://([^\s/@:"'\x60]+):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)`)
 	reAnySchemeAuthURL = regexp.MustCompile(`(?i)\b[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)?://([^\s/@:"'\x60]*):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)`)
 	reFullAuthURL      = regexp.MustCompile(`^(?i)[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)?://([^\s/@:"'\x60]*):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)(?:[:/?#][^\s"'\x60]*)?$`)
 	reBearer           = regexp.MustCompile(`(?i)\bAuthorization["']?\s*:\s*["']?Bearer\s+(` + unquotedTokenPattern + `)`)
+	reBasicHeader      = regexp.MustCompile(`(?i)\bAuthorization["']?\s*:\s*["']?Basic\s+(` + unquotedTokenPattern + `)`)
+	reBase64Token      = regexp.MustCompile(`^[A-Za-z0-9+/]+={0,2}$`)
+	reDottedIdent      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
+	reFuncCall         = regexp.MustCompile(`^` + codeIdentPattern + `\([ \t]*(?:` + codeCallArg + `(?:[ \t]*,[ \t]*` + codeCallArg + `)*)?[ \t]*\)(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\(\))?)*(?:$|[ \t,;)}\]])`)
+	reQuotedStringArg  = regexp.MustCompile(`"((?:[^"\\\r\n]|\\.)*)"|'((?:[^'\\\r\n]|\\.)*)'`)
 
-	reTier2Key      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)["'\x60]?`)
-	reTier2FullKey  = regexp.MustCompile(`(?i)^[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)$`)
-	reTier2Assigned = regexp.MustCompile(`^[ \t]*(?::=|=|:)[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|(` + unquotedTokenPattern + `))`)
-	reTier2Quoted   = regexp.MustCompile(`^[ \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60)`)
+	reTier2Key           = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)(?:[_-][A-Za-z0-9_-]*)?["'\x60]?`)
+	reTier2FullKey       = regexp.MustCompile(`(?i)^[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)(?:[_-][A-Za-z0-9_-]*)?$`)
+	reTier2Assigned      = regexp.MustCompile(`^[ \t]*(?::=|=|:)[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|(` + unquotedTokenPattern + `))`)
+	reTier2Quoted        = regexp.MustCompile(`^[ \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60)`)
+	reTier2AssignedTrunc = regexp.MustCompile(`^[ \t]*(?::=|=|:)[ \t]*(?:"([^"\r\n]+)|'([^'\r\n]+)|\x60([^\x60\r\n]+))$`)
+	reTier2QuotedTrunc   = regexp.MustCompile(`^[ \t]+(?:"([^"\r\n]+)|'([^'\r\n]+)|\x60([^\x60\r\n]+))$`)
 
 	reAnglePlaceholder      = regexp.MustCompile(`<[A-Za-z0-9_.-]{2,}>`)
 	reTmplPlaceholder       = regexp.MustCompile(`\$\{[A-Za-z0-9_.:-]+\}`)
@@ -182,11 +201,46 @@ var tier1Rules = []tier1Rule{
 		boundary:        dashTokenBoundary,
 	},
 	{
+		name:            "openai_service_account_key",
+		re:              reOpenAISvcAcct,
+		staticPrefix:    func([]string) string { return "sk-svcacct-..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
+		name:            "openai_admin_key",
+		re:              reOpenAIAdmin,
+		staticPrefix:    func([]string) string { return "sk-admin-..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
 		name:            "llm_api_key",
 		re:              reLLMKey,
 		staticPrefix:    func([]string) string { return "sk-..." },
 		skipAllowlisted: true,
 		boundary:        llmKeyBoundary,
+	},
+	{
+		name:            "google_api_key",
+		re:              reGoogleAPIKey,
+		staticPrefix:    func([]string) string { return "AIza..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
+		name:            "gitlab_token",
+		re:              reGitLabPAT,
+		staticPrefix:    func([]string) string { return "glpat-..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
+	},
+	{
+		name:            "npm_token",
+		re:              reNpmToken,
+		staticPrefix:    func([]string) string { return "npm_..." },
+		skipAllowlisted: true,
+		boundary:        dashTokenBoundary,
 	},
 	{
 		name:            "jwt",
@@ -235,7 +289,7 @@ func CheckText(field, text string) error {
 	}
 
 	// Basic-auth URLs (rule 12).
-	for _, m := range reBasicAuth.FindAllStringSubmatch(text, -1) {
+	for _, m := range reAnySchemeAuthURL.FindAllStringSubmatch(text, -1) {
 		pass, host := m[2], m[3]
 		if isPlaceholderHost(host) || isPlaceholderPassword(pass) {
 			continue
@@ -262,14 +316,56 @@ func CheckText(field, text string) error {
 		}
 	}
 
-	// Tier-2 contextual high-entropy secrets.
+	// Authorization: Basic <base64>.
+	for _, m := range reBasicHeader.FindAllStringSubmatch(text, -1) {
+		if isBasicAuthHeaderSecret(m[1]) {
+			return &RejectedError{
+				Finding: Finding{
+					Field: field,
+					Rule:  "basic_auth_header",
+				},
+			}
+		}
+	}
+
+	return checkTier2(field, text)
+}
+
+func checkTier2(field, text string) error {
+	const tier2ValueWindow = 512
 	for _, keyLoc := range reTier2Key.FindAllStringIndex(text, -1) {
 		rest := text[keyLoc[1]:]
-		val := extractTier2Value(rest)
+		truncated := false
+		if len(rest) > tier2ValueWindow {
+			rest = rest[:tier2ValueWindow]
+			truncated = true
+		}
+		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+			rest = rest[:nl]
+			truncated = false
+		}
+		rawVal, quoted, unquotedTail := extractTier2Value(rest, truncated)
+		val := strings.TrimSpace(rawVal)
 		if val == "" {
 			continue
 		}
-		if isHighEntropySecret(strings.TrimSpace(val)) {
+		if !quoted {
+			if reDottedIdent.MatchString(val) {
+				continue
+			}
+			switch classifyUnquotedFuncCall(val, unquotedTail) {
+			case unquotedCallSafe:
+				continue
+			case unquotedCallSecret:
+				return &RejectedError{
+					Finding: Finding{
+						Field: field,
+						Rule:  "high_entropy_secret",
+					},
+				}
+			}
+		}
+		if isHighEntropySecret(val) {
 			return &RejectedError{
 				Finding: Finding{
 					Field: field,
@@ -282,17 +378,90 @@ func CheckText(field, text string) error {
 	return nil
 }
 
-func extractTier2Value(rest string) string {
-	for _, re := range []*regexp.Regexp{reTier2Assigned, reTier2Quoted} {
-		if m := re.FindStringSubmatch(rest); m != nil {
-			for _, g := range m[1:] {
-				if g != "" {
-					return g
+func isBasicAuthHeaderSecret(token string) bool {
+	if isAllowlistedCandidate(token) || len(token) < 8 || !reBase64Token.MatchString(token) {
+		return false
+	}
+	var decoded []byte
+	var err error
+	if strings.Contains(token, "=") || len(token)%4 == 0 {
+		decoded, err = base64.StdEncoding.DecodeString(token)
+	} else {
+		decoded, err = base64.RawStdEncoding.DecodeString(token)
+	}
+	if err != nil {
+		return false
+	}
+	if user, pass, ok := strings.Cut(string(decoded), ":"); ok {
+		if pass != "" {
+			return !isPlaceholderPassword(pass)
+		}
+		return len(user) >= 16 && !isPlaceholderPassword(user)
+	}
+	return len(token) >= 20 && hasMixedClasses(token)
+}
+
+type unquotedCallClass int
+
+const (
+	unquotedCallNone unquotedCallClass = iota
+	unquotedCallSafe
+	unquotedCallSecret
+)
+
+func classifyUnquotedFuncCall(val, unquotedTail string) unquotedCallClass {
+	if strings.IndexByte(val, '(') < 0 {
+		return unquotedCallNone
+	}
+	loc := reFuncCall.FindStringIndex(unquotedTail)
+	if loc == nil {
+		return unquotedCallNone
+	}
+	callExpr := unquotedTail[:loc[1]]
+	if strings.ContainsAny(callExpr, "\"'") {
+		for _, m := range reQuotedStringArg.FindAllStringSubmatch(callExpr, -1) {
+			q := m[1]
+			if q == "" {
+				q = m[2]
+			}
+			if isHighEntropySecret(strings.TrimSpace(q)) {
+				return unquotedCallSecret
+			}
+		}
+	}
+	return unquotedCallSafe
+}
+
+func extractTier2Value(rest string, truncated bool) (val string, quoted bool, unquotedTail string) {
+	if m := reTier2Assigned.FindStringSubmatchIndex(rest); m != nil {
+		for i := 1; i <= 3; i++ {
+			if m[2*i] >= 0 && m[2*i+1] > m[2*i] {
+				return rest[m[2*i]:m[2*i+1]], true, ""
+			}
+		}
+		if m[8] >= 0 && m[9] > m[8] {
+			return rest[m[8]:m[9]], false, rest[m[8]:]
+		}
+	}
+	if m := reTier2Quoted.FindStringSubmatch(rest); m != nil {
+		for _, g := range m[1:] {
+			if g != "" {
+				return g, true, ""
+			}
+		}
+	}
+	if truncated {
+		for _, re := range []*regexp.Regexp{reTier2AssignedTrunc, reTier2QuotedTrunc} {
+			if m := re.FindStringSubmatch(rest); m != nil {
+				for _, g := range m[1:] {
+					if g != "" {
+						return g, true, ""
+					}
 				}
 			}
 		}
 	}
-	return ""
+	return "", false, ""
 }
 
 // CheckExtra recursively walks extra (with sorted map keys for determinism),

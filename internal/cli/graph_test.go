@@ -357,10 +357,12 @@ func TestGraphAnnotated(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "Ext.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "Ext.cs"),
 		[]byte("namespace N;\n"+
 			"[ExtendObjectType(\"Query\")]\npublic class QueryExtensions { }\n"+
-			"public class Plain { }\n"), 0o644)
+			"public class Plain { }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -417,14 +419,18 @@ func TestGraphOutline(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "Svc.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "Svc.cs"),
 		[]byte("namespace N;\n"+
 			"public class Svc {\n"+
 			"  public void Alpha() {}\n"+
 			"  public int Beta(string s) => 0;\n"+
-			"}\n"), 0o644)
-	os.WriteFile(filepath.Join(wt, "Other.cs"),
-		[]byte("namespace N;\npublic class Other { public void Gamma() {} }\n"), 0o644)
+			"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "Other.cs"),
+		[]byte("namespace N;\npublic class Other { public void Gamma() {} }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}

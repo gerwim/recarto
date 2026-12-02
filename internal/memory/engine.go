@@ -407,7 +407,7 @@ func persistCarriedVotesTx(ctx context.Context, c store.Conn, newID string, targ
 }
 
 func (e *Engine) collectConflictCandidates(ctx context.Context, c store.Conn, kind Kind, newID string, refs []Ref, mid []ConflictCandidate) []ConflictCandidate {
-	if !conflictKinds[kind] {
+	if !conflictKinds[kind] && len(mid) == 0 {
 		return nil
 	}
 	var conflicts []ConflictCandidate
@@ -418,11 +418,13 @@ func (e *Engine) collectConflictCandidates(ctx context.Context, c store.Conn, ki
 			conflicts = append(conflicts, m)
 		}
 	}
-	if refCands, err := e.refConflicts(ctx, c, kind, newID, refs); err == nil {
-		for _, m := range refCands {
-			if !seen[m.ID] {
-				seen[m.ID] = true
-				conflicts = append(conflicts, m)
+	if conflictKinds[kind] {
+		if refCands, err := e.refConflicts(ctx, c, kind, newID, refs); err == nil {
+			for _, m := range refCands {
+				if !seen[m.ID] {
+					seen[m.ID] = true
+					conflicts = append(conflicts, m)
+				}
 			}
 		}
 	}
@@ -470,7 +472,8 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 		for _, tid := range targetIDs {
 			excludeIDs[tid] = true
 		}
-		candID, found, mid, ferr := e.findNearDup(ctx, c, nm.Kind, bands, set, excludeIDs)
+		allowReinforce := len(activeTargets) == 0
+		candID, found, mid, ferr := e.findNearDup(ctx, c, nm.Kind, bands, set, excludeIDs, allowReinforce)
 		if ferr != nil {
 			return ferr
 		}
@@ -500,7 +503,11 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 
 		newID := ids.New()
 		insertNM := nm
-		insertNM.SupersedesID = primarySupersedes
+		if len(activeTargetIDs) > 0 {
+			insertNM.SupersedesID = activeTargetIDs[0]
+		} else {
+			insertNM.SupersedesID = primarySupersedes
+		}
 		if err := e.insert(ctx, c, newID, insertNM, searchText, sim, bands, now, activeTargetIDs); err != nil {
 			return err
 		}
@@ -551,7 +558,7 @@ type midCandidate struct {
 // suspects Record surfaces. Middle-band candidates are returned sorted by
 // Jaccard descending so the highest-similarity suspects survive the cap in Record.
 func (e *Engine) findNearDup(ctx context.Context, c store.Conn, kind Kind,
-	bands [lshBands]uint64, set map[string]struct{}, excludeIDs map[string]bool) (string, bool, []ConflictCandidate, error) {
+	bands [lshBands]uint64, set map[string]struct{}, excludeIDs map[string]bool, allowReinforce bool) (string, bool, []ConflictCandidate, error) {
 	seen := map[string]bool{}
 	var candidates []string
 	for b := 0; b < lshBands; b++ {
@@ -596,9 +603,16 @@ func (e *Engine) findNearDup(ctx context.Context, c store.Conn, kind Kind,
 		}
 		j := jaccard(set, shingleSet(body))
 		if j >= dedupThreshold {
-			return id, true, nil, nil
+			if allowReinforce {
+				return id, true, nil, nil
+			}
+			mid = append(mid, midCandidate{
+				cc: ConflictCandidate{ID: id, Title: title, Snippet: bodySnippet(body), Reason: "similar wording"},
+				j:  j,
+			})
+			continue
 		}
-		if j >= conflictJaccardFloor {
+		if conflictKinds[kind] && j >= conflictJaccardFloor {
 			mid = append(mid, midCandidate{
 				cc: ConflictCandidate{ID: id, Title: title, Snippet: bodySnippet(body), Reason: "similar wording"},
 				j:  j,

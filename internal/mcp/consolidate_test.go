@@ -239,3 +239,36 @@ func TestRouteMultiSupersedesCodeless(t *testing.T) {
 		t.Fatalf("expected 2 inherited refs in routed mode, got %+v", recCons.Refs)
 	}
 }
+
+func TestRecordMemoryNonRoutedRejectsUnresolvedSupersedes(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := context.Background()
+
+	validID, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind: memory.KindLearning, Title: "valid", Body: "valid memory body", Branch: a.Git.Branch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := recordMemory(ctx, a, RecordMemoryInput{
+		Kind: "learning", Body: "replacement one", SupersedesID: "[deadbeef]",
+	}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected not-found error for unresolved supersedes_id, got %v", err)
+	}
+
+	if _, err := recordMemory(ctx, a, RecordMemoryInput{
+		Kind: "learning", Body: "replacement two", SupersedesIDs: []string{validID, "[deadbeef]"},
+	}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected not-found error for unresolved supersedes_ids entry, got %v", err)
+	}
+
+	got, _ := a.Engine.GetByID(ctx, validID)
+	if got == nil || got.Status != "active" {
+		t.Fatalf("valid target mutated on rejected write: %+v", got)
+	}
+	var count int
+	if err := a.Store.DB.QueryRow(`SELECT COUNT(*) FROM memories`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("memories count = %d, err=%v; want 1", count, err)
+	}
+}

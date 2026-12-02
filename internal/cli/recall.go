@@ -46,8 +46,8 @@ func Recall(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	}
 	results := set.Results
 	if len(results) == 0 {
-		fmt.Fprintln(w, "(no memories recalled)")
-		return nil
+		_, err := fmt.Fprintln(w, "(no memories recalled)")
+		return err
 	}
 	for _, r := range results {
 		title := r.Record.Title
