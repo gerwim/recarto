@@ -348,6 +348,90 @@ func collectCarriedVotesTx(ctx context.Context, c store.Conn, targetIDs []string
 	return carried, nil
 }
 
+type activeTarget struct {
+	id        string
+	updatedAt int64
+}
+
+func inspectSupersedeTargetsTx(ctx context.Context, c store.Conn, targetIDs []string, mustHold bool) ([]activeTarget, bool, error) {
+	var activeTargets []activeTarget
+	anyPinned := false
+	for _, tid := range targetIDs {
+		var status string
+		var pinned int
+		var updatedAt int64
+		err := c.QueryRowContext(ctx,
+			`SELECT status, pinned, updated_at FROM memories WHERE id=?`, tid).Scan(&status, &pinned, &updatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			if mustHold {
+				// Checked in the write transaction, so a memory forgotten meanwhile cannot let the write land beside nothing.
+				return nil, false, ErrNotHeld
+			}
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if status == "active" {
+			activeTargets = append(activeTargets, activeTarget{id: tid, updatedAt: updatedAt})
+			if pinned != 0 {
+				anyPinned = true
+			}
+		}
+	}
+	return activeTargets, anyPinned, nil
+}
+
+func persistCarriedVotesTx(ctx context.Context, c store.Conn, newID string, targetIDs []string) error {
+	if len(targetIDs) == 0 {
+		return nil
+	}
+	carriedVotes, err := collectCarriedVotesTx(ctx, c, targetIDs)
+	if err != nil || len(carriedVotes) == 0 {
+		return err
+	}
+	if err := writeVotesTx(ctx, c, newID, carriedVotes); err != nil {
+		return err
+	}
+	derived := deriveFeedback(carriedVotes)
+	_, err = c.ExecContext(ctx,
+		`UPDATE memories
+		    SET upvote_count = ?, noise_count = ?, downvote_count = ?,
+		        last_verified_at = ?, disputed_at = ?, dispute_reason = ?,
+		        active_dispute_count = ?
+		  WHERE id = ?`,
+		derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
+		derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
+		derived.ActiveDisputeCount, newID)
+	return err
+}
+
+func (e *Engine) collectConflictCandidates(ctx context.Context, c store.Conn, kind Kind, newID string, refs []Ref, mid []ConflictCandidate) []ConflictCandidate {
+	if !conflictKinds[kind] {
+		return nil
+	}
+	var conflicts []ConflictCandidate
+	seen := map[string]bool{}
+	for _, m := range mid {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			conflicts = append(conflicts, m)
+		}
+	}
+	if refCands, err := e.refConflicts(ctx, c, kind, newID, refs); err == nil {
+		for _, m := range refCands {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				conflicts = append(conflicts, m)
+			}
+		}
+	}
+	if len(conflicts) > maxConflictCandidates {
+		conflicts = conflicts[:maxConflictCandidates]
+	}
+	return conflicts
+}
+
 func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (RecordResult, error) {
 	if !nm.Kind.Valid() {
 		return RecordResult{}, errInvalidKind
@@ -377,34 +461,9 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 
 	var res RecordResult
 	if txErr := e.st.WriteTx(ctx, func(c store.Conn) error {
-		type activeTarget struct {
-			id        string
-			updatedAt int64
-		}
-		var activeTargets []activeTarget
-		anyPinned := false
-		for _, tid := range targetIDs {
-			var status string
-			var pinned int
-			var updatedAt int64
-			err := c.QueryRowContext(ctx,
-				`SELECT status, pinned, updated_at FROM memories WHERE id=?`, tid).Scan(&status, &pinned, &updatedAt)
-			if errors.Is(err, sql.ErrNoRows) {
-				if mustHold {
-					// Checked in the write transaction, so a memory forgotten meanwhile cannot let the write land beside nothing.
-					return ErrNotHeld
-				}
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if status == "active" {
-				activeTargets = append(activeTargets, activeTarget{id: tid, updatedAt: updatedAt})
-				if pinned != 0 {
-					anyPinned = true
-				}
-			}
+		activeTargets, anyPinned, err := inspectSupersedeTargetsTx(ctx, c, targetIDs, mustHold)
+		if err != nil {
+			return err
 		}
 
 		excludeIDs := make(map[string]bool, len(targetIDs))
@@ -439,37 +498,14 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 		}
 		searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
 
-		var carriedVotes map[string]SessionVote
-		if len(activeTargetIDs) > 0 {
-			var err error
-			carriedVotes, err = collectCarriedVotesTx(ctx, c, activeTargetIDs)
-			if err != nil {
-				return err
-			}
-		}
-
 		newID := ids.New()
 		insertNM := nm
 		insertNM.SupersedesID = primarySupersedes
 		if err := e.insert(ctx, c, newID, insertNM, searchText, sim, bands, now, activeTargetIDs); err != nil {
 			return err
 		}
-		if len(carriedVotes) > 0 {
-			if err := writeVotesTx(ctx, c, newID, carriedVotes); err != nil {
-				return err
-			}
-			derived := deriveFeedback(carriedVotes)
-			if _, err := c.ExecContext(ctx,
-				`UPDATE memories
-				    SET upvote_count = ?, noise_count = ?, downvote_count = ?,
-				        last_verified_at = ?, disputed_at = ?, dispute_reason = ?,
-				        active_dispute_count = ?
-				  WHERE id = ?`,
-				derived.UpvoteCount, derived.NoiseCount, derived.DownvoteCount,
-				derived.LastVerifiedAt, derived.DisputedAt, derived.DisputeReason,
-				derived.ActiveDisputeCount, newID); err != nil {
-				return err
-			}
+		if err := persistCarriedVotesTx(ctx, c, newID, activeTargetIDs); err != nil {
+			return err
 		}
 		if err := e.markDirty(ctx, c, newID, now); err != nil {
 			return err
@@ -482,34 +518,11 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 				return err
 			}
 		}
-		// Advisory contradiction suspects, judged by the recording agent. Same
-		// transaction, so the read is consistent with the insert; never blocks it.
-		var conflicts []ConflictCandidate
-		if conflictKinds[nm.Kind] {
-			seen := map[string]bool{}
-			for _, m := range mid {
-				if !seen[m.ID] {
-					seen[m.ID] = true
-					conflicts = append(conflicts, m)
-				}
-			}
-			if refCands, rerr := e.refConflicts(ctx, c, nm.Kind, newID, nm.Refs); rerr == nil {
-				for _, m := range refCands {
-					if !seen[m.ID] {
-						seen[m.ID] = true
-						conflicts = append(conflicts, m)
-					}
-				}
-			}
-			if len(conflicts) > maxConflictCandidates {
-				conflicts = conflicts[:maxConflictCandidates]
-			}
-		}
 		res = RecordResult{
 			ID:            newID,
 			Reinforced:    false,
 			SupersededIDs: activeTargetIDs,
-			Conflicts:     conflicts,
+			Conflicts:     e.collectConflictCandidates(ctx, c, nm.Kind, newID, nm.Refs, mid),
 		}
 		return nil
 	}); txErr != nil {

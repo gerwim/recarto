@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gerwim/recarto/internal/clock"
+	"github.com/gerwim/recarto/internal/syncwire"
 )
 
 type fakeAnchorResolver struct {
@@ -252,6 +253,21 @@ func TestConsolidateMetadataPreservation(t *testing.T) {
 	if gotRefs["file:a.go"] != "newhashA" || gotRefs["file:b.go"] != "newhashB" || gotRefs["symbol:Foo"] != "newsymFoo" {
 		t.Fatalf("expected fresh anchor hashes, got %+v", gotRefs)
 	}
+}
+
+func TestConsolidateExplicitRefsAndRateReplacement(t *testing.T) {
+	clk := clock.NewFake(time.UnixMilli(2_500_000))
+	e := newTestEngine(t, clk)
+	ctx := context.Background()
+
+	idA, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindDecision, Title: "A", Body: "Decision A with inherited ref",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}}, Branch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
 
 	// Explicit refs disable inheritance.
 	resExplicit, err := e.RecordWithResult(ctx, NewMemory{
@@ -260,8 +276,7 @@ func TestConsolidateMetadataPreservation(t *testing.T) {
 		Body:          "Replacing consolidated decision with explicit ref only",
 		Refs:          []Ref{{Type: RefFile, Value: "only.go"}},
 		Branch:        "main",
-		Worktree:      "/wt",
-		SupersedesIDs: []string{res.ID},
+		SupersedesIDs: []string{idA},
 		InheritRefs:   false,
 	}, false)
 	if err != nil {
@@ -307,6 +322,31 @@ func TestConsolidateMetadataPreservation(t *testing.T) {
 	}
 }
 
+func applySyncRecords(t *testing.T, ctx context.Context, peer *Engine, recs ...syncwire.Record) {
+	t.Helper()
+	for _, rec := range recs {
+		if _, _, err := peer.SyncApply(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertPeerConverged(t *testing.T, ctx context.Context, name string, peer *Engine, idD, idA, idB string) {
+	t.Helper()
+	d, _ := peer.GetByID(ctx, idD)
+	a, _ := peer.GetByID(ctx, idA)
+	b, _ := peer.GetByID(ctx, idB)
+	if d == nil || d.Status != "active" || !d.Pinned || d.UpvoteCount != 3 || len(d.Refs) != 2 {
+		t.Fatalf("%s D = %+v, want active pinned upvote=3 refs=2", name, d)
+	}
+	if a == nil || a.Status != "superseded" || a.SupersededBy != idD {
+		t.Fatalf("%s A = %+v, want superseded by %s", name, a, idD)
+	}
+	if b == nil || b.Status != "superseded" || b.SupersededBy != idD {
+		t.Fatalf("%s B = %+v, want superseded by %s", name, b, idD)
+	}
+}
+
 func TestConsolidateSyncConvergence(t *testing.T) {
 	clk := clock.NewFake(time.UnixMilli(3_000_000))
 	origin := newTestEngine(t, clk)
@@ -345,11 +385,8 @@ func TestConsolidateSyncConvergence(t *testing.T) {
 	var initVers []IDVersion
 	for _, item := range initial {
 		initVers = append(initVers, IDVersion{ID: item.Record.ID, Version: item.Version})
-		for _, peer := range []*Engine{peer1, peer2} {
-			if _, _, err := peer.SyncApply(ctx, item.Record); err != nil {
-				t.Fatal(err)
-			}
-		}
+		applySyncRecords(t, ctx, peer1, item.Record)
+		applySyncRecords(t, ctx, peer2, item.Record)
 	}
 	if err := origin.ClearPushed(ctx, initVers); err != nil {
 		t.Fatal(err)
@@ -371,53 +408,17 @@ func TestConsolidateSyncConvergence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recD, recA, recB := batch[0].Record, batch[0].Record, batch[0].Record
+	byID := make(map[string]syncwire.Record, len(batch))
 	for _, item := range batch {
-		switch item.Record.ID {
-		case res.ID:
-			recD = item.Record
-		case idA:
-			recA = item.Record
-		case idB:
-			recB = item.Record
-		}
+		byID[item.Record.ID] = item.Record
 	}
 
-	// Peer 1 applies D first, then A and B.
-	if _, _, err := peer1.SyncApply(ctx, recD); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := peer1.SyncApply(ctx, recA); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := peer1.SyncApply(ctx, recB); err != nil {
-		t.Fatal(err)
-	}
-	// Peer 2 applies A and B first, then D.
-	if _, _, err := peer2.SyncApply(ctx, recA); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := peer2.SyncApply(ctx, recB); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := peer2.SyncApply(ctx, recD); err != nil {
-		t.Fatal(err)
-	}
+	// Peer 1 applies D first, then A and B; Peer 2 applies A and B first, then D.
+	applySyncRecords(t, ctx, peer1, byID[res.ID], byID[idA], byID[idB])
+	applySyncRecords(t, ctx, peer2, byID[idA], byID[idB], byID[res.ID])
 
-	for name, peer := range map[string]*Engine{"peer1": peer1, "peer2": peer2} {
-		d, _ := peer.GetByID(ctx, res.ID)
-		a, _ := peer.GetByID(ctx, idA)
-		b, _ := peer.GetByID(ctx, idB)
-		if d == nil || d.Status != "active" || !d.Pinned || d.UpvoteCount != 3 || len(d.Refs) != 2 {
-			t.Fatalf("%s D = %+v, want active pinned upvote=3 refs=2", name, d)
-		}
-		if a == nil || a.Status != "superseded" || a.SupersededBy != res.ID {
-			t.Fatalf("%s A = %+v, want superseded by %s", name, a, res.ID)
-		}
-		if b == nil || b.Status != "superseded" || b.SupersededBy != res.ID {
-			t.Fatalf("%s B = %+v, want superseded by %s", name, b, res.ID)
-		}
-	}
+	assertPeerConverged(t, ctx, "peer1", peer1, res.ID, idA, idB)
+	assertPeerConverged(t, ctx, "peer2", peer2, res.ID, idA, idB)
 }
 
 func TestConsolidateInactiveAndMissingTargets(t *testing.T) {

@@ -53,6 +53,11 @@ type ClusterReport struct {
 	SemanticEnabled bool
 }
 
+type clusterPartKey struct {
+	kind   Kind
+	branch string
+}
+
 // DiscoverClusters finds merge-candidate clusters among active memories in e
 // without mutating the store.
 func (e *Engine) DiscoverClusters(ctx context.Context, opts ClusterOptions) (ClusterReport, error) {
@@ -79,108 +84,125 @@ func (e *Engine) DiscoverClusters(ctx context.Context, opts ClusterOptions) (Clu
 		return ClusterReport{}, err
 	}
 
-	var vecs map[string][]float32
-	var norms map[string]float64
-	if semEnabled {
-		vecs, err = e.loadMemoryVectors(ctx, "", false)
-		if err != nil {
-			return ClusterReport{}, err
-		}
-		norms = make(map[string]float64, len(vecs))
-		for id, v := range vecs {
-			if n := vectorNorm(v); n > 0 {
-				norms[id] = n
-			}
-		}
+	vecs, norms, err := e.loadClusterVectors(ctx, semEnabled)
+	if err != nil {
+		return ClusterReport{}, err
 	}
 
-	type partKey struct {
-		kind   Kind
-		branch string
-	}
-	parts := make(map[partKey][]*Record)
-	var partOrder []partKey
-	for _, r := range recs {
-		k := partKey{kind: r.Kind, branch: r.Branch}
-		if _, ok := parts[k]; !ok {
-			partOrder = append(partOrder, k)
-		}
-		parts[k] = append(parts[k], r)
-	}
-
+	parts, partOrder := partitionClusterRecords(recs)
 	var clusters []MemoryCluster
 	for _, pk := range partOrder {
 		group := parts[pk]
 		if len(group) < 2 {
 			continue
 		}
-		uf := newUnionFind(len(group))
-
-		// Signal 1: shared file or symbol ref.
-		type refKey struct {
-			typ RefType
-			val string
-		}
-		byRef := make(map[refKey][]int)
-		for i, r := range group {
-			seenRef := make(map[refKey]bool, len(r.Refs))
-			for _, ref := range r.Refs {
-				if ref.Type != RefFile && ref.Type != RefSymbol {
-					continue
-				}
-				rk := refKey{typ: ref.Type, val: ref.Value}
-				if seenRef[rk] {
-					continue
-				}
-				seenRef[rk] = true
-				byRef[rk] = append(byRef[rk], i)
-			}
-		}
-		for _, idxs := range byRef {
-			for k := 1; k < len(idxs); k++ {
-				uf.union(idxs[0], idxs[k])
-			}
-		}
-
-		// Signal 2: pairwise cosine similarity >= MinSim.
-		if semEnabled {
-			for i := 0; i < len(group); i++ {
-				vi, ni := vecs[group[i].ID], norms[group[i].ID]
-				if ni == 0 {
-					continue
-				}
-				for j := i + 1; j < len(group); j++ {
-					vj, nj := vecs[group[j].ID], norms[group[j].ID]
-					if nj == 0 || len(vi) != len(vj) {
-						continue
-					}
-					if cosineSimilarity(vi, ni, vj, nj) >= opts.MinSim {
-						uf.union(i, j)
-					}
-				}
-			}
-		}
-
-		comps := make(map[int][]*Record)
-		var compRoots []int
-		for i, r := range group {
-			root := uf.find(i)
-			if _, ok := comps[root]; !ok {
-				compRoots = append(compRoots, root)
-			}
-			comps[root] = append(comps[root], r)
-		}
-		for _, root := range compRoots {
-			comp := comps[root]
-			if len(comp) < 2 {
-				continue
-			}
-			clusters = append(clusters, buildCluster(pk.kind, pk.branch, comp, vecs, norms, semEnabled))
-		}
+		clusters = append(clusters, clusterPartition(pk, group, vecs, norms, opts.MinSim, semEnabled)...)
 	}
 
 	SortClusters(clusters)
 	return ClusterReport{Clusters: clusters, SemanticEnabled: semEnabled}, nil
+}
+
+func (e *Engine) loadClusterVectors(ctx context.Context, semEnabled bool) (map[string][]float32, map[string]float64, error) {
+	if !semEnabled {
+		return nil, nil, nil
+	}
+	vecs, err := e.loadMemoryVectors(ctx, "", false)
+	if err != nil {
+		return nil, nil, err
+	}
+	norms := make(map[string]float64, len(vecs))
+	for id, v := range vecs {
+		if n := vectorNorm(v); n > 0 {
+			norms[id] = n
+		}
+	}
+	return vecs, norms, nil
+}
+
+func partitionClusterRecords(recs []*Record) (map[clusterPartKey][]*Record, []clusterPartKey) {
+	parts := make(map[clusterPartKey][]*Record)
+	var partOrder []clusterPartKey
+	for _, r := range recs {
+		k := clusterPartKey{kind: r.Kind, branch: r.Branch}
+		if _, ok := parts[k]; !ok {
+			partOrder = append(partOrder, k)
+		}
+		parts[k] = append(parts[k], r)
+	}
+	return parts, partOrder
+}
+
+func clusterPartition(pk clusterPartKey, group []*Record, vecs map[string][]float32, norms map[string]float64, minSim float64, semEnabled bool) []MemoryCluster {
+	uf := newUnionFind(len(group))
+	unionSharedRefs(uf, group)
+	if semEnabled {
+		unionSemanticPairs(uf, group, vecs, norms, minSim)
+	}
+
+	comps := make(map[int][]*Record)
+	var compRoots []int
+	for i, r := range group {
+		root := uf.find(i)
+		if _, ok := comps[root]; !ok {
+			compRoots = append(compRoots, root)
+		}
+		comps[root] = append(comps[root], r)
+	}
+	var out []MemoryCluster
+	for _, root := range compRoots {
+		comp := comps[root]
+		if len(comp) < 2 {
+			continue
+		}
+		out = append(out, buildCluster(pk.kind, pk.branch, comp, vecs, norms, semEnabled))
+	}
+	return out
+}
+
+func unionSharedRefs(uf *unionFind, group []*Record) {
+	type refKey struct {
+		typ RefType
+		val string
+	}
+	byRef := make(map[refKey][]int)
+	for i, r := range group {
+		seenRef := make(map[refKey]bool, len(r.Refs))
+		for _, ref := range r.Refs {
+			if ref.Type != RefFile && ref.Type != RefSymbol {
+				continue
+			}
+			rk := refKey{typ: ref.Type, val: ref.Value}
+			if seenRef[rk] {
+				continue
+			}
+			seenRef[rk] = true
+			byRef[rk] = append(byRef[rk], i)
+		}
+	}
+	for _, idxs := range byRef {
+		for k := 1; k < len(idxs); k++ {
+			uf.union(idxs[0], idxs[k])
+		}
+	}
+}
+
+func unionSemanticPairs(uf *unionFind, group []*Record, vecs map[string][]float32, norms map[string]float64, minSim float64) {
+	for i := 0; i < len(group); i++ {
+		vi, ni := vecs[group[i].ID], norms[group[i].ID]
+		if ni == 0 {
+			continue
+		}
+		for j := i + 1; j < len(group); j++ {
+			vj, nj := vecs[group[j].ID], norms[group[j].ID]
+			if nj == 0 || len(vi) != len(vj) {
+				continue
+			}
+			if cosineSimilarity(vi, ni, vj, nj) >= minSim {
+				uf.union(i, j)
+			}
+		}
+	}
 }
 
 func buildCluster(kind Kind, branch string, comp []*Record, vecs map[string][]float32, norms map[string]float64, semEnabled bool) MemoryCluster {
