@@ -36,6 +36,10 @@ const (
 	// danglingDemotion multiplies the score of a non-pinned, non-bug memory whose
 	// every code ref is absent from the current worktree (spec §5.3).
 	danglingDemotion = 0.25
+
+	// driftDemotion multiplies the score of a memory whose anchored code changed
+	// since it was last verified.
+	driftDemotion = 0.85
 )
 
 // RecallQuery is the input to Engine.Recall.
@@ -59,6 +63,7 @@ type RecallResult struct {
 	Score        float64
 	Signals      map[string]float64
 	DanglingRefs []Ref // code refs absent from the current worktree (nil if none)
+	DriftedRefs  []Ref // code refs whose normalized hash changed since last verified (nil if none)
 }
 
 // MatchedOn names the signals that drove this result's score, ordered by weighted
@@ -266,7 +271,11 @@ func (e *Engine) scored(ctx context.Context, q RecallQuery) ([]RecallResult, int
 		if q.Kind != "" && r.Kind != q.Kind {
 			continue
 		}
-		scored = append(scored, e.scoreRecord(ctx, q, r, now, lexRank[r.ID], semRank[r.ID], refScore[r.ID], sem != nil))
+		sr, err := e.scoreRecord(ctx, q, r, now, lexRank[r.ID], semRank[r.ID], refScore[r.ID], sem != nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		scored = append(scored, sr)
 	}
 
 	if q.MinScore > 0 {
@@ -283,9 +292,10 @@ func (e *Engine) scored(ctx context.Context, q RecallQuery) ([]RecallResult, int
 }
 
 // scoreRecord scores one candidate from its arms' ranks and structural score,
-// demoting it when every code ref it holds is missing from q's worktree.
+// demoting it when every code ref it holds is missing from q's worktree or when
+// any anchored code ref has drifted.
 func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now int64,
-	lexical, semantic, structural float64, hasSem bool) RecallResult {
+	lexical, semantic, structural float64, hasSem bool) (RecallResult, error) {
 	arms := 1.0
 	if hasSem {
 		arms = 2
@@ -307,15 +317,20 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 		wRecency*sig["recency"] + wReinforcement*sig["reinforcement"] +
 		wBranch*sig["branch"]) * r.Confidence * trustFactor(r)
 
-	var dangling []Ref
-	if d, derr := e.Dangling(ctx, q.Worktree, r); derr == nil && len(d) > 0 {
-		dangling = d
+	dangling, drifted, err := e.EvaluateRefs(ctx, q.Worktree, r)
+	if err != nil {
+		return RecallResult{}, err
+	}
+	if len(dangling) > 0 {
 		privileged := r.Pinned || r.Kind == KindBug
-		if len(d) == len(codeRefsOf(r.Refs)) && !privileged {
+		if len(dangling) == len(codeRefsOf(r.Refs)) && !privileged {
 			score *= danglingDemotion
 		}
 	}
-	return RecallResult{Record: r, Score: score, Signals: sig, DanglingRefs: dangling}
+	if len(drifted) > 0 {
+		score *= driftDemotion
+	}
+	return RecallResult{Record: r, Score: score, Signals: sig, DanglingRefs: dangling, DriftedRefs: drifted}, nil
 }
 
 func trustFactor(r *Record) float64 {

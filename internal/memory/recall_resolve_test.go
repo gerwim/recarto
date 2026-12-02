@@ -19,8 +19,8 @@ func recordWithRef(t *testing.T, e *Engine, kind Kind, title string, ref Ref, pi
 
 func TestRecallDemotesAllDanglingNonPinned(t *testing.T) {
 	e := newTestEngine(t, clock.Real{})
-	recordWithRef(t, e, KindLearning, "learn-present", Ref{RefFile, "present.go"}, false)
-	recordWithRef(t, e, KindLearning, "learn-absent", Ref{RefFile, "absent.go"}, false)
+	recordWithRef(t, e, KindLearning, "learn-present", Ref{Type: RefFile, Value: "present.go"}, false)
+	recordWithRef(t, e, KindLearning, "learn-absent", Ref{Type: RefFile, Value: "absent.go"}, false)
 	e.SetRefResolver(fakeResolver{dangling: map[string]bool{"absent.go": true}})
 
 	set, err := e.Recall(context.Background(), RecallQuery{
@@ -55,8 +55,8 @@ func TestRecallDemotesAllDanglingNonPinned(t *testing.T) {
 
 func TestRecallCaveatsButDoesNotDemotePinnedOrBug(t *testing.T) {
 	e := newTestEngine(t, clock.Real{})
-	recordWithRef(t, e, KindDoNotRepeat, "dnr-absent", Ref{RefFile, "absent.go"}, true)
-	recordWithRef(t, e, KindBug, "bug-absent", Ref{RefFile, "absent.go"}, false)
+	recordWithRef(t, e, KindDoNotRepeat, "dnr-absent", Ref{Type: RefFile, Value: "absent.go"}, true)
+	recordWithRef(t, e, KindBug, "bug-absent", Ref{Type: RefFile, Value: "absent.go"}, false)
 	e.SetRefResolver(fakeResolver{dangling: map[string]bool{"absent.go": true}})
 
 	set, err := e.Recall(context.Background(), RecallQuery{
@@ -84,8 +84,8 @@ func TestRecallCaveatsButDoesNotDemotePinnedOrBug(t *testing.T) {
 func TestRecallPrivilegedNotNumericallyDemoted(t *testing.T) {
 	e := newTestEngine(t, clock.Real{})
 	// Same body/ref so base scores match; only kind differs.
-	recordWithRef(t, e, KindLearning, "plain", Ref{RefFile, "absent.go"}, false)
-	recordWithRef(t, e, KindBug, "privileged", Ref{RefFile, "absent.go"}, false)
+	recordWithRef(t, e, KindLearning, "plain", Ref{Type: RefFile, Value: "absent.go"}, false)
+	recordWithRef(t, e, KindBug, "privileged", Ref{Type: RefFile, Value: "absent.go"}, false)
 	e.SetRefResolver(fakeResolver{dangling: map[string]bool{"absent.go": true}})
 
 	set, err := e.Recall(context.Background(), RecallQuery{
@@ -127,8 +127,8 @@ func TestRecallPartialDanglingNotDemoted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	mk("partial", Ref{RefFile, "present.go"}, Ref{RefFile, "absent.go"})
-	mk("full", Ref{RefFile, "absent.go"}, Ref{RefFile, "gone.go"})
+	mk("partial", Ref{Type: RefFile, Value: "present.go"}, Ref{Type: RefFile, Value: "absent.go"})
+	mk("full", Ref{Type: RefFile, Value: "absent.go"}, Ref{Type: RefFile, Value: "gone.go"})
 	e.SetRefResolver(fakeResolver{dangling: map[string]bool{"absent.go": true, "gone.go": true}})
 
 	set, err := e.Recall(context.Background(), RecallQuery{
@@ -164,7 +164,7 @@ func TestRecallPartialDanglingNotDemoted(t *testing.T) {
 
 func TestRecallNoResolverIsInert(t *testing.T) {
 	e := newTestEngine(t, clock.Real{})
-	recordWithRef(t, e, KindLearning, "learn-absent", Ref{RefFile, "absent.go"}, false)
+	recordWithRef(t, e, KindLearning, "learn-absent", Ref{Type: RefFile, Value: "absent.go"}, false)
 	set, err := e.Recall(context.Background(), RecallQuery{
 		TaskHint: "body about absent", Worktree: "/wt", TokenBudget: 100000,
 	})

@@ -36,6 +36,7 @@ type parsedFile struct {
 	lang        string
 	graph       fileGraph
 	hash        string
+	anchorHash  string
 	mtime, size int64
 	readFrom    int64 // when Read of the version began, Unix ns
 	readTo      int64 // when it returned, Unix ns
@@ -464,7 +465,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		// binds and inserts (graph construction is otherwise the writer's CPU floor).
 		return outcome{pf: parsedFile{
 			path: fe.Path, lang: lang, graph: buildFileGraph(content, res),
-			hash: hash, mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
+			hash: hash, anchorHash: NormalizedFileHash(content), mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
 			listed: listed,
 		}}
 	}
@@ -528,7 +529,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			defer st.Close()
 			for i, pf := range batch {
 				if err := e.writeFileGraph(ctx, c, st, worktree, pf.path, pf.lang,
-					pf.graph, pf.hash, pf.mtime, pf.size, stamp{at: ats[i], seen: msOf(pf.readFrom), now: now}); err != nil {
+					pf.graph, pf.hash, pf.anchorHash, pf.mtime, pf.size, stamp{at: ats[i], seen: msOf(pf.readFrom), now: now}); err != nil {
 					return err
 				}
 			}

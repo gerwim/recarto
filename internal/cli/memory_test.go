@@ -130,3 +130,82 @@ func TestMemoryRateAndDisputed(t *testing.T) {
 		t.Fatalf("disputed output missing expected entries:\n%s", out)
 	}
 }
+
+func TestCLIMemoryDisputedIncludeDriftedAndRateVerify(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := context.Background()
+	wt := a.Git.Worktree
+
+	origHostname := osHostname
+	t.Cleanup(func() { osHostname = origHostname })
+	osHostname = func() (string, error) { return "test-host", nil }
+
+	src1 := []byte("package p\nfunc DriftTarget() int { return 1 }\n")
+	if err := a.Graph.IndexFile(ctx, wt, "d.go", src1, 1, int64(len(src1))); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := Remember(ctx, a, &buf, []string{
+		"learning",
+		"--title", "DriftTarget behavior",
+		"--files", "d.go",
+		"--symbols", "DriftTarget",
+		"--body", "DriftTarget returns 1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(buf.String())
+	driftedID := fields[len(fields)-1]
+
+	disputedID, _, _, err := a.Engine.Record(ctx, memory.NewMemory{
+		Kind: memory.KindDecision, Title: "Disputed only", Body: "unique disputed only body", Branch: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Engine.Rate(ctx, memory.RateInput{
+		ID: disputedID, SessionID: "s1", Verdict: memory.VerdictOutdated, Reason: "old",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit DriftTarget so driftedID drifts.
+	src2 := []byte("package p\nfunc DriftTarget() int { return 2 }\n")
+	if err := a.Graph.ReindexFileIncremental(ctx, wt, "d.go", src2, 2, int64(len(src2))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without --include-drifted: only disputedID appears.
+	buf.Reset()
+	if err := Memory(ctx, a, &buf, []string{"disputed"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), driftedID) || !strings.Contains(buf.String(), disputedID) {
+		t.Fatalf("disputed without --include-drifted = %q", buf.String())
+	}
+
+	// With --include-drifted: both appear with IDs, drifted refs, and vote/dispute counts.
+	buf.Reset()
+	if err := Memory(ctx, a, &buf, []string{"disputed", "--include-drifted"}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, disputedID) || !strings.Contains(out, driftedID) ||
+		!strings.Contains(out, "drifted: DriftTarget") || !strings.Contains(out, "votes +") {
+		t.Fatalf("disputed --include-drifted = %q", out)
+	}
+
+	// `recarto memory rate <id> verified` refreshes hash and removes from --include-drifted.
+	buf.Reset()
+	if err := Memory(ctx, a, &buf, []string{"rate", driftedID, "verified"}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := Memory(ctx, a, &buf, []string{"disputed", "--include-drifted"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), driftedID) {
+		t.Fatalf("verified memory still listed as drifted:\n%s", buf.String())
+	}
+}

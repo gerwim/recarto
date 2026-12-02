@@ -7,8 +7,9 @@ package syncwire
 
 // Ref is a structural reference attached to a memory (mirrors memory.Ref).
 type Ref struct {
-	Type  string `json:"type"`
-	Value string `json:"value"`
+	Type       string `json:"type"`
+	Value      string `json:"value"`
+	AnchorHash string `json:"anchor_hash,omitempty"`
 }
 
 // Vote is one session's latest feedback entry for a memory on the wire.

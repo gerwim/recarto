@@ -172,6 +172,7 @@ func rateOneItem(ctx context.Context, targets []rateStoreTarget, sessionID strin
 			SessionID:   sessionID,
 			Verdict:     memory.Verdict(item.Verdict),
 			Reason:      item.Reason,
+			Worktree:    st.worktree,
 			Replacement: buildRateReplacement(st, item.Replacement),
 		})
 		if err != nil {

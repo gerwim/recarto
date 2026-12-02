@@ -511,3 +511,97 @@ func TestMicroVMDisputeConvergenceAndBootstrap(t *testing.T) {
 		t.Fatalf("vm3 ftsCount = %d, want 0 (archived must be excluded from FTS)", ftsCount)
 	}
 }
+
+func TestAnchorHashSyncAcrossFreshMicroVMAndReverify(t *testing.T) {
+	httpClient := newInProcessServer(t)
+	repoKey := "repo-anchor-sync"
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+
+	resA := &testAnchorResolver{hashes: map[string]string{"Svc.Run": "ffff1111ffff1111"}}
+	resB := &testAnchorResolver{hashes: map[string]string{"Svc.Run": "1111222211112222"}}
+
+	mA := newFakeMachine(t, clk)
+	mA.eng.SetRefResolver(resA)
+	syncA := mA.syncer(t, httpClient, repoKey)
+
+	id, _, _, err := mA.eng.Record(ctx, memory.NewMemory{
+		Kind:     memory.KindLearning,
+		Title:    "Svc.Run contract",
+		Body:     "Svc.Run validates input before calling store",
+		Worktree: "/wtA",
+		Refs:     []memory.Ref{{Type: memory.RefSymbol, Value: "Svc.Run"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncA.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncA.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh microVM (Machine B) pulls from server and has modified code.
+	mB := newFakeMachine(t, clk)
+	mB.eng.SetRefResolver(resB)
+	syncB := mB.syncer(t, httpClient, repoKey)
+	if err := syncB.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recB, err := mB.eng.GetByID(ctx, id)
+	if err != nil || recB == nil {
+		t.Fatalf("Machine B GetByID: %+v, err=%v", recB, err)
+	}
+	if len(recB.Refs) != 1 || recB.Refs[0].AnchorHash != "ffff1111ffff1111" {
+		t.Fatalf("Machine B did not retain synced anchor_hash: %+v", recB.Refs)
+	}
+	if _, drifted, err := mB.eng.EvaluateRefs(ctx, "/wtB", recB); err != nil || len(drifted) != 1 || drifted[0].Value != "Svc.Run" {
+		t.Fatalf("Machine B did not detect drift immediately: drifted=%v err=%v", drifted, err)
+	}
+
+	// Machine B re-verifies at a newer timestamp and pushes refreshed anchor_hash back through server.
+	clk.Advance(time.Minute)
+	if _, err := mB.eng.Rate(ctx, memory.RateInput{
+		ID: id, SessionID: "vmB-sess", Verdict: memory.VerdictVerified, Worktree: "/wtB",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncB.Push(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Machine A pulls and receives the refreshed anchor_hash.
+	if err := syncA.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recA, err := mA.eng.GetByID(ctx, id)
+	if err != nil || recA == nil {
+		t.Fatalf("Machine A GetByID: %+v, err=%v", recA, err)
+	}
+	if len(recA.Refs) != 1 || recA.Refs[0].AnchorHash != "1111222211112222" {
+		t.Fatalf("Machine A did not receive refreshed anchor_hash: %+v", recA.Refs)
+	}
+	if recA.LastVerifiedAt != clk.Now().UnixMilli() {
+		t.Fatalf("Machine A LastVerifiedAt = %d, want %d", recA.LastVerifiedAt, clk.Now().UnixMilli())
+	}
+}
+
+type testAnchorResolver struct {
+	hashes map[string]string
+}
+
+func (r *testAnchorResolver) Dangling(_ context.Context, _ string, _ []memory.Ref) ([]memory.Ref, error) {
+	return nil, nil
+}
+
+func (r *testAnchorResolver) ResolveRefs(_ context.Context, _ string, refs []memory.Ref) ([]memory.ResolvedRef, bool, error) {
+	out := make([]memory.ResolvedRef, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Type != memory.RefFile && ref.Type != memory.RefSymbol {
+			continue
+		}
+		out = append(out, memory.ResolvedRef{Ref: ref, Present: true, Hash: r.hashes[ref.Value]})
+	}
+	return out, true, nil
+}

@@ -50,8 +50,9 @@ const (
 
 // Ref is a structural reference attached to a memory.
 type Ref struct {
-	Type  RefType
-	Value string
+	Type       RefType
+	Value      string
+	AnchorHash string // 16-hex-char normalized hash for file/symbol refs; "" for tags or unhashed/legacy refs
 }
 
 // NewMemory is the input to Engine.Record.
