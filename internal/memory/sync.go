@@ -208,20 +208,66 @@ func votesFromWire(wv []syncwire.Vote) []SessionVote {
 	return out
 }
 
-func unionRefsTx(ctx context.Context, c store.Conn, id string, refs []syncwire.Ref) (bool, error) {
-	refsChanged := false
+type anchorClock struct {
+	lastVerifiedAt int64
+	updatedAt      int64
+}
+
+func (a anchorClock) primary() int64 {
+	if a.lastVerifiedAt > 0 {
+		return a.lastVerifiedAt
+	}
+	return a.updatedAt
+}
+
+// incomingAnchorWins reports whether incomingHash should replace localHash
+// during peer sync when both are non-empty and unequal.
+func incomingAnchorWins(localClk, incomingClk anchorClock, localHash, incomingHash string) bool {
+	if incomingHash == "" || incomingHash == localHash {
+		return false
+	}
+	if localHash == "" {
+		return true
+	}
+	lp, ip := localClk.primary(), incomingClk.primary()
+	if ip != lp {
+		return ip > lp
+	}
+	if incomingClk.updatedAt != localClk.updatedAt {
+		return incomingClk.updatedAt > localClk.updatedAt
+	}
+	// Commutative, associative tie-breaker for identical timestamps so all peers converge.
+	return incomingHash > localHash
+}
+
+func mergeRefsTx(ctx context.Context, c store.Conn, id string, refs []syncwire.Ref, localClk, incomingClk anchorClock) (refsAdded, hashesChanged bool, err error) {
 	for _, r := range refs {
-		res, err := c.ExecContext(ctx,
-			`INSERT OR IGNORE INTO memory_refs(memory_id, ref_type, ref_value) VALUES (?,?,?)`,
-			id, r.Type, r.Value)
-		if err != nil {
-			return false, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			refsChanged = true
+		var localHash string
+		err := c.QueryRowContext(ctx,
+			`SELECT anchor_hash FROM memory_refs WHERE memory_id=? AND ref_type=? AND ref_value=?`,
+			id, r.Type, r.Value).Scan(&localHash)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if _, err := c.ExecContext(ctx,
+				`INSERT INTO memory_refs(memory_id, ref_type, ref_value, anchor_hash) VALUES (?,?,?,?)`,
+				id, r.Type, r.Value, r.AnchorHash); err != nil {
+				return false, false, err
+			}
+			refsAdded = true
+		case err != nil:
+			return false, false, err
+		default:
+			if incomingAnchorWins(localClk, incomingClk, localHash, r.AnchorHash) {
+				if _, err := c.ExecContext(ctx,
+					`UPDATE memory_refs SET anchor_hash=? WHERE memory_id=? AND ref_type=? AND ref_value=?`,
+					r.AnchorHash, id, r.Type, r.Value); err != nil {
+					return false, false, err
+				}
+				hashesChanged = true
+			}
 		}
 	}
-	return refsChanged, nil
+	return refsAdded, hashesChanged, nil
 }
 
 func updateFTSForStatus(ctx context.Context, e *Engine, c store.Conn, id, oldStatus, newStatus, searchText string, forceReindex bool) error {
@@ -273,12 +319,18 @@ func (e *Engine) computeExistingMergeState(ctx context.Context, c store.Conn, re
 		st.supersedesID, st.changed = rec.SupersedesID, true
 	}
 
+	incomingVotes, _ := mergeVotes(nil, votesFromWire(rec.Votes))
+	incomingDerived := deriveFeedback(incomingVotes)
+	localClk := anchorClock{lastVerifiedAt: local.derived.LastVerifiedAt, updatedAt: local.updatedAt}
+	incomingClk := anchorClock{lastVerifiedAt: incomingDerived.LastVerifiedAt, updatedAt: rec.UpdatedAt}
+
+	var hashesChanged bool
 	var err error
-	st.refsChanged, err = unionRefsTx(ctx, c, rec.ID, rec.Refs)
+	st.refsChanged, hashesChanged, err = mergeRefsTx(ctx, c, rec.ID, rec.Refs, localClk, incomingClk)
 	if err != nil {
 		return st, err
 	}
-	if st.refsChanged {
+	if st.refsChanged || hashesChanged {
 		st.changed = true
 	}
 
@@ -437,14 +489,14 @@ func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetI
 	var title, body, curStatus string
 	var curPinnedInt, curDAInt int
 	var curConf float64
-	var curArchivedEpoch int64
+	var curUpdatedAt, curArchivedEpoch int64
 	var curDerived feedbackDerived
 	if err := c.QueryRowContext(ctx,
-		`SELECT title, body, status, pinned, confidence, dispute_archived, archived_epoch,
+		`SELECT title, body, status, pinned, confidence, updated_at, dispute_archived, archived_epoch,
 		        upvote_count, noise_count, downvote_count, last_verified_at,
 		        disputed_at, dispute_reason, active_dispute_count
 		   FROM memories WHERE id = ?`, targetID).Scan(
-		&title, &body, &curStatus, &curPinnedInt, &curConf, &curDAInt, &curArchivedEpoch,
+		&title, &body, &curStatus, &curPinnedInt, &curConf, &curUpdatedAt, &curDAInt, &curArchivedEpoch,
 		&curDerived.UpvoteCount, &curDerived.NoiseCount, &curDerived.DownvoteCount,
 		&curDerived.LastVerifiedAt, &curDerived.DisputedAt, &curDerived.DisputeReason,
 		&curDerived.ActiveDisputeCount); err != nil {
@@ -453,12 +505,17 @@ func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetI
 	curPinned := curPinnedInt != 0
 	curDA := curDAInt != 0
 
+	incomingVotes, _ := mergeVotes(nil, votesFromWire(rec.Votes))
+	incomingDerived := deriveFeedback(incomingVotes)
+	localClk := anchorClock{lastVerifiedAt: curDerived.LastVerifiedAt, updatedAt: curUpdatedAt}
+	incomingClk := anchorClock{lastVerifiedAt: incomingDerived.LastVerifiedAt, updatedAt: rec.UpdatedAt}
+
 	changed := false
-	refsChanged, err := unionRefsTx(ctx, c, targetID, rec.Refs)
+	refsChanged, hashesChanged, err := mergeRefsTx(ctx, c, targetID, rec.Refs, localClk, incomingClk)
 	if err != nil {
 		return false, err
 	}
-	if refsChanged {
+	if refsChanged || hashesChanged {
 		changed = true
 	}
 	if doReinforce {
@@ -857,18 +914,18 @@ func (e *Engine) rewriteMinhash(ctx context.Context, c store.Conn, id string, ba
 // just unioned incoming refs into memory_refs via INSERT OR IGNORE), so a
 // search_text rebuild sees local ∪ incoming refs rather than only one side.
 func (e *Engine) loadRefsTx(ctx context.Context, c store.Conn, id string) ([]Ref, error) {
-	rows, err := c.QueryContext(ctx, `SELECT ref_type, ref_value FROM memory_refs WHERE memory_id = ?`, id)
+	rows, err := c.QueryContext(ctx, `SELECT ref_type, ref_value, anchor_hash FROM memory_refs WHERE memory_id = ?`, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var refs []Ref
 	for rows.Next() {
-		var t, v string
-		if err := rows.Scan(&t, &v); err != nil {
+		var t, v, ah string
+		if err := rows.Scan(&t, &v, &ah); err != nil {
 			return nil, err
 		}
-		refs = append(refs, Ref{Type: RefType(t), Value: v})
+		refs = append(refs, Ref{Type: RefType(t), Value: v, AnchorHash: ah})
 	}
 	return refs, rows.Err()
 }
@@ -877,7 +934,7 @@ func (e *Engine) loadRefsTx(ctx context.Context, c store.Conn, id string) ([]Ref
 func refsFromWire(refs []syncwire.Ref) []Ref {
 	out := make([]Ref, 0, len(refs))
 	for _, r := range refs {
-		out = append(out, Ref{Type: RefType(r.Type), Value: r.Value})
+		out = append(out, Ref{Type: RefType(r.Type), Value: r.Value, AnchorHash: r.AnchorHash})
 	}
 	return out
 }
@@ -887,7 +944,7 @@ func refsFromWire(refs []syncwire.Ref) []Ref {
 func ToWireRecord(r *Record) syncwire.Record {
 	refs := make([]syncwire.Ref, 0, len(r.Refs))
 	for _, ref := range r.Refs {
-		refs = append(refs, syncwire.Ref{Type: string(ref.Type), Value: ref.Value})
+		refs = append(refs, syncwire.Ref{Type: string(ref.Type), Value: ref.Value, AnchorHash: ref.AnchorHash})
 	}
 	var votes []syncwire.Vote
 	if len(r.Votes) > 0 {

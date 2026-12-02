@@ -82,6 +82,7 @@ type RateInput struct {
 	SessionID   string
 	Verdict     Verdict
 	Reason      string
+	Worktree    string // target repo's worktree; "" for workspace
 	Replacement *RateReplacement
 	AllowSecret bool // CLI-only override; never persisted or exposed on MCP tools
 }
@@ -414,6 +415,13 @@ func (e *Engine) rateWithReplacementTx(ctx context.Context, c store.Conn, in Rat
 		if err != nil {
 			return RateResult{}, err
 		}
+		for i := range refs {
+			refs[i].AnchorHash = ""
+		}
+	}
+	refs, err := e.snapshotRefs(ctx, in.Replacement.Worktree, refs)
+	if err != nil {
+		return RateResult{}, err
 	}
 	repBranch := in.Replacement.Branch
 	if in.Replacement.Global || target.branch == "" {
@@ -579,9 +587,31 @@ func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 		if err != nil {
 			return err
 		}
-		if idem, ok := rateIdempotentResult(in, target, localVotes, reason, threshold); ok {
-			res = idem
-			return nil
+
+		var updatedRefs []Ref
+		hashesChanged := false
+		if in.Verdict == VerdictVerified && in.Replacement == nil {
+			curRefs, err := e.loadRefsTx(ctx, c, in.ID)
+			if err != nil {
+				return err
+			}
+			snapRefs, err := e.snapshotRefs(ctx, in.Worktree, curRefs)
+			if err != nil {
+				return err
+			}
+			for i := range snapRefs {
+				if snapRefs[i].AnchorHash != "" && snapRefs[i].AnchorHash != curRefs[i].AnchorHash {
+					updatedRefs = append(updatedRefs, snapRefs[i])
+					hashesChanged = true
+				}
+			}
+		}
+
+		if !hashesChanged {
+			if idem, ok := rateIdempotentResult(in, target, localVotes, reason, threshold); ok {
+				res = idem
+				return nil
+			}
 		}
 
 		at := now
@@ -591,6 +621,14 @@ func (e *Engine) Rate(ctx context.Context, in RateInput) (RateResult, error) {
 		if in.Replacement != nil {
 			res, err = e.rateWithReplacementTx(ctx, c, in, target, localVotes, reason, at, now)
 			return err
+		}
+		for _, r := range updatedRefs {
+			if _, err := c.ExecContext(ctx,
+				`UPDATE memory_refs SET anchor_hash = ?
+				  WHERE memory_id = ? AND ref_type = ? AND ref_value = ?`,
+				r.AnchorHash, in.ID, string(r.Type), r.Value); err != nil {
+				return err
+			}
 		}
 		res, err = e.rateVoteOnlyTx(ctx, c, in, target, localVotes, reason, at, now, threshold)
 		return err

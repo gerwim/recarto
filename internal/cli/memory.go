@@ -117,22 +117,27 @@ func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) err
 		return err
 	}
 
-	var engines []*memory.Engine
+	type rateTarget struct {
+		eng      *memory.Engine
+		worktree string
+	}
+	var targets []rateTarget
 	for _, rc := range a.AllRepos() {
-		engines = append(engines, rc.Engine)
+		targets = append(targets, rateTarget{eng: rc.Engine, worktree: rc.Git.Worktree})
 	}
 	if a.Workspace != nil {
-		engines = append(engines, a.Workspace.Engine)
+		targets = append(targets, rateTarget{eng: a.Workspace.Engine})
 	}
 
 	var res memory.RateResult
 	found := false
-	for _, eng := range engines {
-		r, err := eng.Rate(ctx, memory.RateInput{
+	for _, t := range targets {
+		r, err := t.eng.Rate(ctx, memory.RateInput{
 			ID:          id,
 			SessionID:   sessionID,
 			Verdict:     v,
 			Reason:      reason,
+			Worktree:    t.worktree,
 			AllowSecret: allowSecret,
 		})
 		if err != nil {
@@ -163,51 +168,106 @@ func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) err
 func memoryDisputed(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	fs := flag.NewFlagSet("memory disputed", flag.ContinueOnError)
 	fs.SetOutput(w)
+	includeDrifted := fs.Bool("include-drifted", false, "include active memories whose anchored code has drifted")
 	if helped, err := parseFlags(fs, args); err != nil || helped {
 		return err
 	}
 
 	threshold := memory.DisputeArchiveThreshold()
-	var recs []*memory.Record
-	seen := make(map[string]bool)
+	type triageEntry struct {
+		rec     *memory.Record
+		drifted []memory.Ref
+	}
+	var entries []triageEntry
+	byID := make(map[string]int)
+
+	addDisputed := func(list []*memory.Record) {
+		for _, r := range list {
+			if _, ok := byID[r.ID]; !ok {
+				byID[r.ID] = len(entries)
+				entries = append(entries, triageEntry{rec: r})
+			}
+		}
+	}
+
 	for _, rc := range a.AllRepos() {
 		list, err := rc.Engine.ListDisputed(ctx, "")
 		if err != nil {
 			return err
 		}
-		for _, r := range list {
-			if !seen[r.ID] {
-				seen[r.ID] = true
-				recs = append(recs, r)
-			}
-		}
+		addDisputed(list)
 	}
 	if a.Workspace != nil {
 		list, err := a.Workspace.Engine.ListDisputed(ctx, "")
 		if err != nil {
 			return err
 		}
-		for _, r := range list {
-			if !seen[r.ID] {
-				seen[r.ID] = true
-				recs = append(recs, r)
+		addDisputed(list)
+	}
+
+	if *includeDrifted {
+		for _, rc := range a.AllRepos() {
+			dlist, err := rc.Engine.ListDrifted(ctx, rc.Git.Worktree, "")
+			if err != nil {
+				return err
+			}
+			for _, d := range dlist {
+				if idx, ok := byID[d.Record.ID]; ok {
+					entries[idx].drifted = d.DriftedRefs
+				} else {
+					byID[d.Record.ID] = len(entries)
+					entries = append(entries, triageEntry{rec: d.Record, drifted: d.DriftedRefs})
+				}
 			}
 		}
 	}
 
-	if len(recs) == 0 {
+	if len(entries) == 0 {
+		if *includeDrifted {
+			_, err := fmt.Fprintln(w, "No active disputed or drifted memories.")
+			return err
+		}
 		_, err := fmt.Fprintln(w, "No active disputed memories.")
 		return err
 	}
-	for _, r := range recs {
+	for _, e := range entries {
+		r := e.rec
 		pin := ""
-		count := fmt.Sprintf("%d/%d", r.ActiveDisputeCount, threshold)
 		if r.Pinned {
 			pin = " [pinned]"
-			count = fmt.Sprintf("%d sessions", r.ActiveDisputeCount)
 		}
-		if _, err := fmt.Fprintf(w, "%s [%s%s] (%s) %s — %s\n",
-			r.ID, r.Kind, pin, count, r.Title, r.DisputeReason); err != nil {
+		if !*includeDrifted {
+			count := fmt.Sprintf("%d/%d", r.ActiveDisputeCount, threshold)
+			if r.Pinned {
+				count = fmt.Sprintf("%d sessions", r.ActiveDisputeCount)
+			}
+			if _, err := fmt.Fprintf(w, "%s [%s%s] (%s) %s — %s\n",
+				r.ID, r.Kind, pin, count, r.Title, r.DisputeReason); err != nil {
+				return err
+			}
+			continue
+		}
+		var details []string
+		if r.ActiveDisputeCount > 0 {
+			if r.Pinned {
+				details = append(details, fmt.Sprintf("disputed %d sessions", r.ActiveDisputeCount))
+			} else {
+				details = append(details, fmt.Sprintf("disputed %d/%d", r.ActiveDisputeCount, threshold))
+			}
+		}
+		if len(e.drifted) > 0 {
+			refs := make([]string, 0, len(e.drifted))
+			for _, d := range e.drifted {
+				refs = append(refs, d.Value)
+			}
+			details = append(details, "drifted: "+strings.Join(refs, ", "))
+		}
+		details = append(details, fmt.Sprintf("votes +%d/-%d/~%d", r.UpvoteCount, r.DownvoteCount, r.NoiseCount))
+		line := fmt.Sprintf("%s [%s%s] (%s) %s", r.ID, r.Kind, pin, strings.Join(details, "; "), r.Title)
+		if r.ActiveDisputeCount > 0 && r.DisputeReason != "" {
+			line += " — " + r.DisputeReason
+		}
+		if _, err := fmt.Fprintln(w, line); err != nil {
 			return err
 		}
 	}

@@ -367,6 +367,19 @@ func viewOf(r *memory.Record) MemoryView {
 	}
 }
 
+func viewOfWithWorktree(ctx context.Context, eng *memory.Engine, worktree string, r *memory.Record) (MemoryView, error) {
+	v := viewOf(r)
+	if eng == nil || worktree == "" {
+		return v, nil
+	}
+	dangling, drifted, err := eng.EvaluateRefs(ctx, worktree, r)
+	if err != nil {
+		return MemoryView{}, err
+	}
+	v.Caveat = memory.RecallResult{Record: r, DanglingRefs: dangling, DriftedRefs: drifted}.Caveat()
+	return v, nil
+}
+
 // RecordBugInput are the arguments to the record_bug convenience tool.
 type RecordBugInput struct {
 	ErrorMessage string   `json:"error_message" jsonschema:"the error text or user complaint"`
@@ -502,7 +515,10 @@ func getMemory(ctx context.Context, a *app.App, in GetMemoryInput) (GetMemoryOut
 			return GetMemoryOutput{}, err
 		}
 		if rec != nil {
-			v := viewOf(rec)
+			v, err := viewOfWithWorktree(ctx, rc.Engine, rc.Git.Worktree, rec)
+			if err != nil {
+				return GetMemoryOutput{}, err
+			}
 			if rc.Git.RepoID != a.Git.RepoID {
 				v.Repo = repoLabel(a, rc)
 			}
@@ -549,7 +565,11 @@ func listMemory(ctx context.Context, a *app.App, in ListMemoryInput) (ListMemory
 	views := make([]MemoryView, 0, len(recs))
 	at := make(map[string]int64, len(recs))
 	for _, r := range recs {
-		views = append(views, viewOf(r))
+		v, err := viewOfWithWorktree(ctx, a.Engine, a.Git.Worktree, r)
+		if err != nil {
+			return ListMemoryOutput{}, err
+		}
+		views = append(views, v)
 		at[r.ID] = r.UpdatedAt
 	}
 	merged := false
@@ -559,7 +579,10 @@ func listMemory(ctx context.Context, a *app.App, in ListMemoryInput) (ListMemory
 		if rrecs, err := rc.Engine.List(ctx, f); err == nil {
 			merged = merged || len(rrecs) > 0
 			for _, r := range rrecs {
-				v := viewOf(r)
+				v, err := viewOfWithWorktree(ctx, rc.Engine, rc.Git.Worktree, r)
+				if err != nil {
+					return ListMemoryOutput{}, err
+				}
 				v.Repo = repoLabel(a, rc)
 				views = append(views, v)
 				at[r.ID] = r.UpdatedAt

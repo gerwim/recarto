@@ -5,6 +5,7 @@
 package graph
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
@@ -45,6 +46,14 @@ func (e *Engine) Close() { e.reg.Close() }
 func sha256hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// NormalizedFileHash returns a 64-bit (16 lowercase hex char) SHA-256 prefix
+// of src with CRLF line endings normalized to LF.
+func NormalizedFileHash(src []byte) string {
+	norm := bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
+	sum := sha256.Sum256(norm)
+	return hex.EncodeToString(sum[:8])
 }
 
 // span is a node id with its byte range, used to attribute an edge to the

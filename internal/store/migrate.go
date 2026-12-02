@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 30
+const schemaVersion = 31
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -691,6 +691,30 @@ CREATE TABLE IF NOT EXISTS memory_votes (
 			}
 		}
 		return nil
+	}},
+	// v31: symbol body hashes and anchor hashes for code-drift detection; wipe
+	// the rebuildable code graph so existing worktrees repopulate body_hash and
+	// anchor_hash on next index while precious tables remain untouched.
+	{run: func(ctx context.Context, c Conn) error {
+		for _, col := range []struct{ table, name, def string }{
+			{"nodes", "body_hash", "TEXT NOT NULL DEFAULT ''"},
+			{"files", "anchor_hash", "TEXT NOT NULL DEFAULT ''"},
+			{"memory_refs", "anchor_hash", "TEXT NOT NULL DEFAULT ''"},
+		} {
+			var n int
+			if err := c.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM pragma_table_info('`+col.table+`') WHERE name = ?`, col.name).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				continue
+			}
+			if _, err := c.ExecContext(ctx,
+				`ALTER TABLE `+col.table+` ADD COLUMN `+col.name+` `+col.def); err != nil {
+				return err
+			}
+		}
+		return wipeCodeGraph(ctx, c)
 	}},
 }
 

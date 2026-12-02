@@ -231,3 +231,122 @@ func TestRateMemoryExplicitEmptyRefsAndPartialBatchSync(t *testing.T) {
 		t.Fatal("committed first vote did not trigger background sync after later batch error")
 	}
 }
+
+func TestMCPAnchorDriftDetectionPrecedenceAndVerifyClear(t *testing.T) {
+	ctx := context.Background()
+	a := newTestApp(t, "main")
+	wt := a.Git.Worktree
+
+	src1 := []byte("package p\n\nfunc Target() int { return 1 }\n\nfunc Unrelated() int { return 10 }\n")
+	if err := a.Graph.IndexFile(ctx, wt, "p.go", src1, 1, int64(len(src1))); err != nil {
+		t.Fatal(err)
+	}
+
+	// record_memory snapshots both p.go and Target.
+	recOut, err := recordMemory(ctx, a, RecordMemoryInput{
+		Kind:    "learning",
+		Title:   "Target returns 1",
+		Body:    "Target in p.go returns 1 reliably",
+		Files:   []string{"p.go"},
+		Symbols: []string{"Target"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// record_bug also snapshots hashes.
+	bugOut, err := recordBug(ctx, a, RecordBugInput{
+		ErrorMessage: "Target returned wrong value",
+		RootCause:    "off by one",
+		Fix:          "return 1",
+		File:         "p.go",
+		Symbols:      []string{"Target"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Editing Unrelated in p.go must NOT trigger drift because Target is also anchored (symbol-over-file rule).
+	src2 := []byte("package p\n\nfunc Target() int { return 1 }\n\nfunc Unrelated() int { return 20 }\n")
+	if err := a.Graph.ReindexFileIncremental(ctx, wt, "p.go", src2, 2, int64(len(src2))); err != nil {
+		t.Fatal(err)
+	}
+	gotNoDrift, err := getMemory(ctx, a, GetMemoryInput{ID: recOut.ID})
+	if err != nil || gotNoDrift.Memory.Caveat != "" {
+		t.Fatalf("unrelated edit triggered caveat: %+v, err=%v", gotNoDrift.Memory, err)
+	}
+
+	// Editing Target's logic DOES trigger drift across get_memory, list_memory, recall_memory, search_bugs.
+	src3 := []byte("package p\n\nfunc Target() int { return 2 }\n\nfunc Unrelated() int { return 20 }\n")
+	if err := a.Graph.ReindexFileIncremental(ctx, wt, "p.go", src3, 3, int64(len(src3))); err != nil {
+		t.Fatal(err)
+	}
+	wantSubstr := "⚠ anchored code changed since last verified: Target — verify and call rate_memory"
+
+	gotDrifted, err := getMemory(ctx, a, GetMemoryInput{ID: recOut.ID})
+	if err != nil || gotDrifted.Memory.Caveat != wantSubstr {
+		t.Fatalf("getMemory caveat = %q, want %q (err=%v)", gotDrifted.Memory.Caveat, wantSubstr, err)
+	}
+	listed, err := listMemory(ctx, a, ListMemoryInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range listed.Memories {
+		if m.ID == recOut.ID && m.Caveat != wantSubstr {
+			t.Fatalf("listMemory caveat = %q, want %q", m.Caveat, wantSubstr)
+		}
+	}
+	recalled, err := recallMemory(ctx, a, RecallMemoryInput{TaskHint: "Target returns 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRecall := false
+	for _, m := range recalled.Memories {
+		if m.ID == recOut.ID {
+			foundRecall = true
+			if m.Caveat != wantSubstr {
+				t.Fatalf("recallMemory caveat = %q, want %q", m.Caveat, wantSubstr)
+			}
+		}
+	}
+	if !foundRecall {
+		t.Fatalf("expected %s in recall results", recOut.ID)
+	}
+	bugs, err := searchBugs(ctx, a, SearchBugsInput{Query: "Target returned wrong value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBug := false
+	for _, m := range bugs.Bugs {
+		if m.ID == bugOut.ID {
+			foundBug = true
+			if m.Caveat != wantSubstr {
+				t.Fatalf("searchBugs caveat = %q, want %q", m.Caveat, wantSubstr)
+			}
+		}
+	}
+	if !foundBug {
+		t.Fatalf("expected %s in search_bugs results", bugOut.ID)
+	}
+
+	// Disputing takes precedence over drift.
+	if _, err := rateMemory(ctx, a, "mcp:s1", RateMemoryInput{
+		Items: []RateMemoryItemInput{{ID: recOut.ID, Verdict: "outdated", Reason: "check logic"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotDisputed, err := getMemory(ctx, a, GetMemoryInput{ID: recOut.ID})
+	if err != nil || !strings.HasPrefix(gotDisputed.Memory.Caveat, "⚠ disputed (1/") {
+		t.Fatalf("expected dispute precedence over drift, got %q", gotDisputed.Memory.Caveat)
+	}
+
+	// Rating verified snapshots updated hash and clears drift caveat.
+	if _, err := rateMemory(ctx, a, "mcp:s2", RateMemoryInput{
+		Items: []RateMemoryItemInput{{ID: recOut.ID, Verdict: "verified"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotCleared, err := getMemory(ctx, a, GetMemoryInput{ID: recOut.ID})
+	if err != nil || gotCleared.Memory.Caveat != "" {
+		t.Fatalf("expected cleared caveat after verify, got %q", gotCleared.Memory.Caveat)
+	}
+}

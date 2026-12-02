@@ -24,6 +24,7 @@ type Symbol struct {
 	// search) want the line that names it.
 	NameByte uint
 	NameLine uint // 1-based
+	BodyHash string
 }
 
 // Edge is a reference (call/import/extends/implements) anchored at a byte offset
@@ -267,6 +268,10 @@ func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
 		}
 		switch {
 		case defKind != "" && name != "":
+			var hashNodes []*sitter.Node
+			if defNode != nil {
+				hashNodes = []*sitter.Node{defNode}
+			}
 			// A Go type capture is the type_spec, whose span starts at the identifier —
 			// the `type` keyword lives on the parent type_declaration. Widen single-spec
 			// declarations to the parent so the snippet is byte-exact source; grouped
@@ -277,6 +282,7 @@ func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
 					countNamedChildrenOfKind(p, "type_spec") == 1 {
 					sb, eb = p.StartByte(), p.EndByte()
 					sl, el = p.StartPosition().Row+1, p.EndPosition().Row+1
+					hashNodes = []*sitter.Node{p}
 				}
 			}
 			// Rust attributes (#[derive(..)], #[test]) precede their item as
@@ -284,12 +290,21 @@ func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
 			// span over them so snippets show them and annotation edges land on the
 			// item; comments between attribute and item are stepped over.
 			if lang == "rust" && defNode != nil {
+				var attrs []*sitter.Node
 				for p := defNode.PrevNamedSibling(); p != nil; p = p.PrevNamedSibling() {
 					if k := p.Kind(); k == "attribute_item" {
 						sb, sl = p.StartByte(), p.StartPosition().Row+1
+						attrs = append(attrs, p)
 					} else if k != "line_comment" && k != "block_comment" {
 						break
 					}
+				}
+				if len(attrs) > 0 {
+					hashNodes = make([]*sitter.Node, 0, len(attrs)+1)
+					for i := len(attrs) - 1; i >= 0; i-- {
+						hashNodes = append(hashNodes, attrs[i])
+					}
+					hashNodes = append(hashNodes, defNode)
 				}
 			}
 			if lang == "python" && defNode != nil {
@@ -297,6 +312,7 @@ func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
 				// nesting in it; widen the span over them for the same reason as Rust's.
 				if p := defNode.Parent(); p != nil && p.Kind() == "decorated_definition" {
 					sb, sl = p.StartByte(), p.StartPosition().Row+1
+					hashNodes = []*sitter.Node{p}
 				}
 				if defKind == "function" && pyMethodClass(defNode) != nil {
 					defKind = "method"
@@ -309,6 +325,7 @@ func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
 				Kind: defKind, Name: name, QualifiedName: name, RecvType: recvType,
 				StartByte: sb, EndByte: eb, StartLine: sl, EndLine: el,
 				NameByte: nameByte, NameLine: nameLine,
+				BodyHash: hashSymbolNodes(lang, hashNodes, src),
 			})
 			if recvType != "" && recvName != "" {
 				res.Bindings = append(res.Bindings,
