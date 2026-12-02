@@ -14,8 +14,15 @@ import (
 type anchors struct {
 	files      []string
 	symbols    []string
-	supersedes string
+	supersedes []string
 	bug        bool
+}
+
+type supersedeHolding struct {
+	id          string
+	repos       []bool // parallel to a.Repos
+	inFolder    bool
+	inWorkspace bool
 }
 
 // route is the served repo a write goes to, with its file anchors as paths relative to that repo.
@@ -77,14 +84,14 @@ type choice struct {
 
 func routeWrite(ctx context.Context, a *app.App, w anchors) (route, error) {
 	repos := a.Repos
-	held, err := repoHolders(ctx, repos, w.supersedes)
+	holdings, held, err := inspectSupersedes(ctx, repos, w.supersedes)
 	if err != nil {
 		return route{}, err
 	}
 	if len(repos) == 1 {
-		return routeSingleRepo(ctx, a, w, repos[0], held)
+		return routeSingleRepo(ctx, a, w, repos[0], holdings, held)
 	}
-	if len(w.files)+len(w.symbols) == 0 && w.supersedes == "" {
+	if len(w.files)+len(w.symbols) == 0 && len(w.supersedes) == 0 {
 		return route{}, refuse(append([]string{noAnchorLine(w)}, nextSteps(a, w, nil, nil, false, false)...)...)
 	}
 
@@ -95,28 +102,43 @@ func routeWrite(ctx context.Context, a *app.App, w anchors) (route, error) {
 	fileAnchors, symbolAnchors := resolveAnchors(repos, w.files, w.symbols, states, has)
 	otherAnchors := append(append([]resolvedAnchor(nil), fileAnchors...), symbolAnchors...)
 	other := settledRepo(repos, otherAnchors, states)
-	if w.supersedes != "" && !anyHeld(held) {
+	if len(w.supersedes) == 1 && !anyHeld(held) {
 		return route{}, refuseNoHolder(ctx, a, w, held, other, nil)
 	}
-	return selectRoute(a, w, repos, held, states, fileAnchors, symbolAnchors, other)
+	if len(w.supersedes) >= 2 && !anyHeld(held) {
+		return route{}, refuseMultiSupersedes(ctx, a, w, holdings, nil)
+	}
+	return selectRoute(a, w, repos, holdings, held, states, fileAnchors, symbolAnchors, other)
 }
 
-func repoHolders(ctx context.Context, repos []*app.RepoContext, id string) ([]bool, error) {
-	held := make([]bool, len(repos))
-	if id == "" {
-		return held, nil
+func inspectSupersedes(ctx context.Context, repos []*app.RepoContext, ids []string) ([]supersedeHolding, []bool, error) {
+	if len(ids) == 0 {
+		return nil, make([]bool, len(repos)), nil
 	}
-	for i, rc := range repos {
-		rec, err := rc.Engine.GetByID(ctx, id)
-		if err != nil {
-			return nil, err
+	holdings := make([]supersedeHolding, len(ids))
+	common := make([]bool, len(repos))
+	for i := range common {
+		common[i] = true
+	}
+	for k, id := range ids {
+		h := supersedeHolding{
+			id:    id,
+			repos: make([]bool, len(repos)),
 		}
-		held[i] = rec != nil
+		for i, rc := range repos {
+			rec, err := rc.Engine.GetByID(ctx, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			h.repos[i] = rec != nil
+			common[i] = common[i] && h.repos[i]
+		}
+		holdings[k] = h
 	}
-	return held, nil
+	return holdings, common, nil
 }
 
-func routeSingleRepo(ctx context.Context, a *app.App, w anchors, rc *app.RepoContext, held []bool) (route, error) {
+func routeSingleRepo(ctx context.Context, a *app.App, w anchors, rc *app.RepoContext, holdings []supersedeHolding, held []bool) (route, error) {
 	fileAnchors, _ := resolveAnchors([]*app.RepoContext{rc}, w.files, nil, nil, nil)
 	var missing []string
 	seen := make(map[string]bool)
@@ -127,7 +149,7 @@ func routeSingleRepo(ctx context.Context, a *app.App, w anchors, rc *app.RepoCon
 		}
 	}
 	var other *app.RepoContext
-	if w.supersedes != "" && len(missing) == 0 {
+	if len(w.supersedes) > 0 && len(missing) == 0 {
 		other = rc
 	}
 	var fileLines []string
@@ -137,8 +159,11 @@ func routeSingleRepo(ctx context.Context, a *app.App, w anchors, rc *app.RepoCon
 		}
 		fileLines = append(fileLines, "Pass each file as a path relative to the repo's root or as an absolute path.")
 	}
-	if w.supersedes != "" && !held[0] {
+	if len(w.supersedes) == 1 && !held[0] {
 		return route{}, refuseNoHolder(ctx, a, w, held, other, fileLines)
+	}
+	if len(w.supersedes) >= 2 && !held[0] {
+		return route{}, refuseMultiSupersedes(ctx, a, w, holdings, fileLines)
 	}
 	if len(missing) > 0 {
 		return route{}, refuse(append(fileLines, nextSteps(a, w, heldOrNil(w, held), other, false, false)...)...)
@@ -195,10 +220,10 @@ func settledRepo(repos []*app.RepoContext, anchors []resolvedAnchor, states []re
 	return nil
 }
 
-func selectRoute(a *app.App, w anchors, repos []*app.RepoContext, held []bool, states []repoIndex, fileAnchors, symbolAnchors []resolvedAnchor, other *app.RepoContext) (route, error) {
+func selectRoute(a *app.App, w anchors, repos []*app.RepoContext, holdings []supersedeHolding, held []bool, states []repoIndex, fileAnchors, symbolAnchors []resolvedAnchor, other *app.RepoContext) (route, error) {
 	anchors := append(append([]resolvedAnchor(nil), fileAnchors...), symbolAnchors...)
-	if w.supersedes != "" {
-		anchors = append(anchors, resolvedAnchor{kind: "supersedes", value: w.supersedes, set: held})
+	for _, h := range holdings {
+		anchors = append(anchors, resolvedAnchor{kind: "supersedes", value: h.id, set: h.repos})
 	}
 	selected := assess(repos, anchors, states)
 	if len(selected.common) != 1 {
@@ -221,7 +246,7 @@ func selectRoute(a *app.App, w anchors, repos []*app.RepoContext, held []bool, s
 	}
 
 	var routedOther *app.RepoContext
-	if w.supersedes != "" {
+	if len(w.supersedes) > 0 {
 		routedOther = other
 	}
 	return route{rc: repos[r], files: storedFiles(fileAnchors, repos[r]), held: heldOrNil(w, held), other: routedOther}, nil
@@ -245,7 +270,7 @@ func storedFiles(fileAnchors []resolvedAnchor, rc *app.RepoContext) []string {
 }
 
 func heldOrNil(w anchors, held []bool) []bool {
-	if w.supersedes == "" {
+	if len(w.supersedes) == 0 {
 		return nil
 	}
 	return held
@@ -362,20 +387,21 @@ func anyHeld(values []bool) bool {
 }
 
 func refuseNoHolder(ctx context.Context, a *app.App, w anchors, held []bool, other *app.RepoContext, fileLines []string) error {
+	targetID := w.supersedes[0]
 	inFolder, inWorkspace := false, false
-	rec, err := a.Engine.GetByID(ctx, w.supersedes)
+	rec, err := a.Engine.GetByID(ctx, targetID)
 	if err != nil {
 		return err
 	}
 	inFolder = rec != nil
 	if a.Workspace != nil {
-		rec, err = a.Workspace.Engine.GetByID(ctx, w.supersedes)
+		rec, err = a.Workspace.Engine.GetByID(ctx, targetID)
 		if err != nil {
 			return err
 		}
 		inWorkspace = rec != nil
 	}
-	line := "Not stored: no served repo's store holds memory " + w.supersedes
+	line := "Not stored: no served repo's store holds memory " + targetID
 	if inFolder {
 		line += "; it is in this folder's own store"
 	}
@@ -388,10 +414,89 @@ func refuseNoHolder(ctx context.Context, a *app.App, w anchors, held []bool, oth
 	return refuse(lines...)
 }
 
+func refuseMultiSupersedes(ctx context.Context, a *app.App, w anchors, holdings []supersedeHolding, fileLines []string) error {
+	allInWorkspace := a.Workspace != nil
+	allInFolder := true
+	anyInRepo := false
+	for i := range holdings {
+		h := &holdings[i]
+		rec, err := a.Engine.GetByID(ctx, h.id)
+		if err != nil {
+			return err
+		}
+		h.inFolder = rec != nil
+		if a.Workspace != nil {
+			rec, err = a.Workspace.Engine.GetByID(ctx, h.id)
+			if err != nil {
+				return err
+			}
+			h.inWorkspace = rec != nil
+		}
+		if anyHeld(h.repos) {
+			anyInRepo = true
+		}
+		if !h.inWorkspace {
+			allInWorkspace = false
+		}
+		if !h.inFolder {
+			allInFolder = false
+		}
+	}
+
+	var lines []string
+	switch {
+	case allInWorkspace && !anyInRepo:
+		lines = append(lines, "Not stored: all supersedes_ids are in the workspace store.")
+		for _, h := range holdings {
+			lines = append(lines, fmt.Sprintf("- supersedes_id %s: workspace store", h.id))
+		}
+		lines = append(lines, fileLines...)
+		lines = append(lines, "To replace them in the workspace store, use scope: \"workspace\".")
+	case allInFolder && !anyInRepo:
+		lines = append(lines, "Not stored: all supersedes_ids are in this folder's own store.")
+		for _, h := range holdings {
+			lines = append(lines, fmt.Sprintf("- supersedes_id %s: this folder's own store", h.id))
+		}
+		lines = append(lines, fileLines...)
+		if args := repoArgs(a, []*app.RepoContext{a.AllRepos()[0]}); len(args) > 0 {
+			lines = append(lines, "To replace them in this folder's store, pass repo: "+strings.Join(args, ", ")+".")
+		}
+	default:
+		lines = append(lines, "Not stored: all supersedes_ids must belong to the same served repo's store.")
+		for _, h := range holdings {
+			var holders []string
+			for i, yes := range h.repos {
+				if yes {
+					holders = append(holders, repoLabel(a, a.Repos[i]))
+				}
+			}
+			if h.inFolder {
+				holders = append(holders, "this folder's own store")
+			}
+			if h.inWorkspace {
+				holders = append(holders, "workspace store")
+			}
+			if len(holders) == 0 {
+				holders = []string{"not found"}
+			}
+			lines = append(lines, fmt.Sprintf("- supersedes_id %s: %s", h.id, strings.Join(holders, ", ")))
+		}
+		lines = append(lines, fileLines...)
+		if args := repoArgs(a, a.Repos); len(args) > 0 {
+			lines = append(lines, "Pass repo as one of: "+strings.Join(args, ", ")+".")
+		}
+		lines = append(lines, "To store the memory without replacing anything, record again without supersedes_ids.")
+		if !w.bug && a.Workspace != nil {
+			lines = append(lines, "For knowledge that spans the repos, use scope: \"workspace\".")
+		}
+	}
+	return refuse(lines...)
+}
+
 // nextSteps returns a refusal's next-step lines from the same routing facts.
 func nextSteps(a *app.App, w anchors, held []bool, other *app.RepoContext, inFolder, inWorkspace bool) []string {
 	var lines []string
-	if w.supersedes == "" {
+	if len(w.supersedes) == 0 {
 		if args := repoArgs(a, a.Repos); len(args) > 0 {
 			lines = append(lines, "Pass repo as one of: "+strings.Join(args, ", ")+".")
 		}
@@ -413,10 +518,14 @@ func nextSteps(a *app.App, w anchors, held []bool, other *app.RepoContext, inFol
 		if inWorkspace {
 			lines = append(lines, "To replace it in the workspace store, use scope: \"workspace\".")
 		}
+		supField := "supersedes_id"
+		if len(w.supersedes) >= 2 {
+			supField = "supersedes_ids"
+		}
 		if other == nil {
-			lines = append(lines, "To store the memory without replacing anything, record again without supersedes_id.")
+			lines = append(lines, "To store the memory without replacing anything, record again without "+supField+".")
 		} else {
-			lines = append(lines, fmt.Sprintf("To store the memory in %q without replacing anything, record again without supersedes_id.", repoLabel(a, other)))
+			lines = append(lines, fmt.Sprintf("To store the memory in %q without replacing anything, record again without %s.", repoLabel(a, other), supField))
 		}
 	}
 	if !w.bug && a.Workspace != nil && !inWorkspace {
@@ -440,7 +549,12 @@ func replaceMissed(ctx context.Context, a *app.App, w anchors, from *app.RepoCon
 			holders = append(holders, repoLabel(a, a.Repos[i]))
 		}
 	}
-	line := fmt.Sprintf("Not stored: memory %s was not in %s's store when the write ran; it is now in %s.", w.supersedes, repoLabel(a, from), strings.Join(holders, ", "))
+	var line string
+	if len(w.supersedes) == 1 {
+		line = fmt.Sprintf("Not stored: memory %s was not in %s's store when the write ran; it is now in %s.", w.supersedes[0], repoLabel(a, from), strings.Join(holders, ", "))
+	} else {
+		line = fmt.Sprintf("Not stored: supersedes_ids (%s) were not in %s's store when the write ran; they are now in %s.", strings.Join(w.supersedes, ", "), repoLabel(a, from), strings.Join(holders, ", "))
+	}
 	lines := []string{line}
 	lines = append(lines, nextSteps(a, w, now.held, now.other, false, false)...)
 	return refuse(lines...)

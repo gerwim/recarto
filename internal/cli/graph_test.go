@@ -161,7 +161,9 @@ func TestGraphGrepCoversUnindexedFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\nfunc Use(){ _ = \"DepMarker\" }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(wt, "proj.csproj"), []byte("<Project>\n  <PackageReference Include=\"DepMarker\"/>\n</Project>\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(wt, "proj.csproj"), []byte("<Project>\n  <PackageReference Include=\"DepMarker\"/>\n</Project>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -185,9 +187,11 @@ func TestGraphCalleesAnnotated(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "Svc.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "Svc.cs"),
 		[]byte("namespace N;\nclass Dep { public void Run() {} }\n"+
-			"class Svc { private readonly Dep _dep; void M() { _dep.Run(); } }"), 0o644)
+			"class Svc { private readonly Dep _dep; void M() { _dep.Run(); } }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -212,11 +216,13 @@ func TestGraphCalleesDedupsIdenticalChains(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "x.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "x.cs"),
 		[]byte("namespace N;\n"+
 			"class A { public void Foo() {} }\n"+
 			"class B { public void Foo() {} }\n"+
-			"class Svc { void M(object x) { ((dynamic)x).Foo(); } }\n"), 0o644)
+			"class Svc { void M(object x) { ((dynamic)x).Foo(); } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -250,13 +256,15 @@ func TestGraphCallersReadInCallsDirection(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "App.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "App.cs"),
 		[]byte("namespace N;\n"+
 			"class App {\n"+
 			"  void Outer() { Middle(); }\n"+
 			"  void Middle() { Target(); }\n"+
 			"  void Target() {}\n"+
-			"}\n"), 0o644)
+			"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -288,13 +296,15 @@ func TestGraphCalleesReadInCallsDirection(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "App.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "App.cs"),
 		[]byte("namespace N;\n"+
 			"class App {\n"+
 			"  void Outer() { Middle(); }\n"+
 			"  void Middle() { Target(); }\n"+
 			"  void Target() {}\n"+
-			"}\n"), 0o644)
+			"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -313,10 +323,12 @@ func TestGraphImplementations(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "Greet.cs"),
+	if err := os.WriteFile(filepath.Join(wt, "Greet.cs"),
 		[]byte("namespace N;\ninterface IGreeter { string Greet(); }\n"+
 			"class EnglishGreeter : IGreeter { public string Greet() => \"hi\"; }\n"+
-			"class FrenchGreeter : IGreeter { public string Greet() => \"salut\"; }\n"), 0o644)
+			"class FrenchGreeter : IGreeter { public string Greet() => \"salut\"; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}

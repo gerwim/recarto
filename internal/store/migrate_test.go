@@ -189,12 +189,7 @@ func TestFTSRowIDMigrationBackfillsExistingRows(t *testing.T) {
 	mustExec(t, st, `INSERT INTO nodes_fts_tri(node_id,content) VALUES('n1','Foo')`)
 	mustExec(t, st, `DROP TABLE node_fts_rows`)
 	mustExec(t, st, `PRAGMA user_version = 24`)
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err = Open(p)
-	if err != nil {
+	if err := migrateOnce(context.Background(), st.DB, migrations[:25]); err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
@@ -238,12 +233,7 @@ func TestConstructorLinkMigration(t *testing.T) {
 		VALUES('m1','learning','keep me','memory body',1,1)`)
 	mustExec(t, st, `DROP TABLE node_fts_rows`)
 	mustExec(t, st, `PRAGMA user_version = 24`)
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err = Open(p)
-	if err != nil {
+	if err := migrateOnce(context.Background(), st.DB, migrations[:27]); err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
@@ -283,8 +273,8 @@ func TestConstructorLinkMigration(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != schemaVersion {
-		t.Errorf("user_version = %d, want %d", v, schemaVersion)
+	if v != 27 {
+		t.Errorf("user_version = %d, want 27", v)
 	}
 }
 
@@ -447,12 +437,12 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs29(t *testing.T) {
-	if schemaVersion != 29 {
-		t.Fatalf("schemaVersion = %d, want 29", schemaVersion)
+func TestSchemaVersionIs31(t *testing.T) {
+	if schemaVersion != 31 {
+		t.Fatalf("schemaVersion = %d, want 31", schemaVersion)
 	}
-	if len(migrations) != 29 {
-		t.Fatalf("len(migrations) = %d, want 29", len(migrations))
+	if len(migrations) != 31 {
+		t.Fatalf("len(migrations) = %d, want 31", len(migrations))
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -463,8 +453,60 @@ func TestSchemaVersionIs29(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 29 {
-		t.Fatalf("user_version = %d, want 29", v)
+	if v != 31 {
+		t.Fatalf("user_version = %d, want 31", v)
+	}
+}
+
+func TestMigrationV30And1100Compatibility(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "store.db")
+	st, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Roll back to v29 by dropping v30 table/columns via a fresh v29-like DB,
+	// or test replay from v29 by resetting user_version to 29 with v30 absent.
+	mustExec(t, st, `INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at)
+		VALUES('m1','learning','T','B','T B',10,20)`)
+	mustExec(t, st, `INSERT INTO memory_votes(memory_id,session_id,verdict,reason,at)
+		VALUES('m1','s1','verified','',100)`)
+	if _, err := st.DB.Exec(`INSERT INTO memory_votes(memory_id,session_id,verdict,reason,at)
+		VALUES('m1','s2','invalid','',100)`); err == nil {
+		t.Fatal("expected CHECK constraint failure for invalid verdict")
+	}
+
+	// Idempotent replay of migration 30 when user_version is set back to 29.
+	mustExec(t, st, `PRAGMA user_version = 29`)
+	st.Close()
+
+	st2, err := Open(p)
+	if err != nil {
+		t.Fatalf("reopen from v29: %v", err)
+	}
+	defer st2.Close()
+
+	var title string
+	if err := st2.DB.QueryRow(`SELECT title FROM memories WHERE id='m1'`).Scan(&title); err != nil || title != "T" {
+		t.Fatalf("title = %q, err = %v", title, err)
+	}
+
+	// 1.10.0-style explicit-column INSERT, SELECT, and DELETE (cascading memory_votes).
+	mustExec(t, st2, `INSERT INTO memories(
+		id, kind, title, body, search_text, created_at, updated_at,
+		branch, worktree, author, source, confidence, reinforcement_count,
+		pinned, status, superseded_by, simhash, extra)
+		VALUES('m1100','learning','Old','Body','Old Body',1,2,'','','','',1.0,0,0,'active','',0,'{}')`)
+	var gotBody string
+	if err := st2.DB.QueryRow(`SELECT body FROM memories WHERE id='m1100'`).Scan(&gotBody); err != nil || gotBody != "Body" {
+		t.Fatalf("1.10.0 select body = %q, err = %v", gotBody, err)
+	}
+	mustExec(t, st2, `DELETE FROM memories WHERE id='m1'`)
+	var votesLeft int
+	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM memory_votes WHERE memory_id='m1'`).Scan(&votesLeft); err != nil {
+		t.Fatal(err)
+	}
+	if votesLeft != 0 {
+		t.Fatalf("memory_votes after parent DELETE = %d, want 0 (ON DELETE CASCADE)", votesLeft)
 	}
 }
 
@@ -490,21 +532,19 @@ func checkGraphTokenReset(t *testing.T, from int) {
 		VALUES('n1','f1','function','F','F','',0,1,1,1)`)
 	mustExec(t, st, `INSERT INTO meta(key,value) VALUES('graph_token:/wt','tok'),('keep','1')`)
 	mustExec(t, st, fmt.Sprintf(`PRAGMA user_version = %d`, from))
-	st.Close()
+	defer st.Close()
 
-	st2, err := Open(p)
-	if err != nil {
+	if err := migrateOnce(context.Background(), st.DB, migrations[:from+1]); err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
 	var tokens, nodes, kept int
-	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM meta WHERE key LIKE 'graph_token:%'`).Scan(&tokens); err != nil {
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM meta WHERE key LIKE 'graph_token:%'`).Scan(&tokens); err != nil {
 		t.Fatal(err)
 	}
-	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&nodes); err != nil {
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&nodes); err != nil {
 		t.Fatal(err)
 	}
-	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM meta WHERE key='keep'`).Scan(&kept); err != nil {
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM meta WHERE key='keep'`).Scan(&kept); err != nil {
 		t.Fatal(err)
 	}
 	if tokens != 0 || nodes != 1 || kept != 1 {
@@ -585,5 +625,119 @@ func TestV19CreatesGraphDeltas(t *testing.T) {
 		`INSERT INTO graph_deltas(id, worktree, path, qualified_name, kind, change, at)
 		 VALUES ('d2', '/wt', 'a.go', 'Target', 'function', 'renamed', 1)`); err == nil {
 		t.Fatal("CHECK constraint must reject unknown change values")
+	}
+}
+
+func TestMigrationV31WipesGraphPreservesPreciousAnd1100Compat(t *testing.T) {
+	for _, from := range []int{29, 30} {
+		t.Run(fmt.Sprintf("from_v%d", from), func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "store.db")
+			db, err := sql.Open("sqlite", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := migrateOnce(ctx, db, migrations[:from]); err != nil {
+				t.Fatal(err)
+			}
+			// Seed derived graph + graph meta keys + all precious tables.
+			for _, q := range []string{
+				`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at) VALUES('f1','/wt','a.go','go','h',1,1,1)`,
+				`INSERT INTO nodes(id,file_id,kind,name,qualified_name,signature,start_byte,end_byte,start_line,end_line) VALUES('n1','f1','function','Foo','Foo','',0,1,1,1)`,
+				`INSERT INTO nodes_fts(node_id,name,qualified_name) VALUES('n1','Foo','Foo')`,
+				`INSERT INTO node_fts_rows(fts_rowid,node_id) VALUES(1,'n1')`,
+				`INSERT INTO meta(key,value) VALUES('graph_token:/wt','tok'),('arch_cache:/wt','{}'),('graph_built:/wt','1'),('keep_meta','yes')`,
+				`INSERT INTO memories(id,kind,title,body,created_at,updated_at) VALUES('m1','learning','keep','body',10,10)`,
+				`INSERT INTO memory_refs(memory_id,ref_type,ref_value) VALUES('m1','file','a.go')`,
+				`INSERT INTO sessions(id,agent,started_at) VALUES('s1','agent',10)`,
+				`INSERT INTO counters(scope,metric,value) VALUES('repo','hits',5)`,
+				`INSERT INTO graph_deltas(id,worktree,path,qualified_name,kind,change,at) VALUES('d1','/wt','a.go','Foo','function','added',10)`,
+			} {
+				if _, err := db.ExecContext(ctx, q); err != nil {
+					t.Fatalf("seed %q: %v", q, err)
+				}
+			}
+			if from >= 30 {
+				if _, err := db.ExecContext(ctx,
+					`INSERT INTO memory_votes(memory_id,session_id,verdict,reason,at) VALUES('m1','s1','verified','',10)`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Upgrade to v31 via store.Open.
+			st, err := Open(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			// Derived graph and graph meta keys must be wiped.
+			for _, tbl := range []string{"files", "nodes", "nodes_fts", "node_fts_rows"} {
+				var n int
+				if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ` + tbl).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n != 0 {
+					t.Errorf("%s has %d rows after v31 upgrade, want 0", tbl, n)
+				}
+			}
+			var graphMeta int
+			if err := st.DB.QueryRow(`SELECT COUNT(*) FROM meta WHERE key GLOB 'graph_token:*' OR key GLOB 'arch_cache:*' OR key GLOB 'graph_built:*'`).Scan(&graphMeta); err != nil {
+				t.Fatal(err)
+			}
+			if graphMeta != 0 {
+				t.Errorf("graph meta keys = %d, want 0", graphMeta)
+			}
+
+			// Precious tables must survive intact.
+			for _, tc := range []struct{ tbl string; want int }{
+				{"memories", 1}, {"memory_refs", 1}, {"sessions", 1}, {"counters", 1}, {"graph_deltas", 1},
+			} {
+				var n int
+				if err := st.DB.QueryRow(`SELECT COUNT(*) FROM ` + tc.tbl).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n != tc.want {
+					t.Errorf("precious table %s rows = %d, want %d", tc.tbl, n, tc.want)
+				}
+			}
+			if from >= 30 {
+				var n int
+				if err := st.DB.QueryRow(`SELECT COUNT(*) FROM memory_votes`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n != 1 {
+					t.Errorf("memory_votes rows = %d, want 1", n)
+				}
+			}
+			var keepMeta string
+			if err := st.DB.QueryRow(`SELECT value FROM meta WHERE key='keep_meta'`).Scan(&keepMeta); err != nil || keepMeta != "yes" {
+				t.Errorf("keep_meta = %q, err=%v", keepMeta, err)
+			}
+
+			// New columns exist with default ''.
+			var ah string
+			if err := st.DB.QueryRow(`SELECT anchor_hash FROM memory_refs WHERE memory_id='m1'`).Scan(&ah); err != nil || ah != "" {
+				t.Errorf("memory_refs.anchor_hash = %q, err=%v", ah, err)
+			}
+
+			// 1.10.0 rollback compatibility: explicit-column INSERT/SELECT without new columns succeeds.
+			if _, err := st.DB.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at) VALUES('f2','/wt','b.go','go','h2',2,2,2)`); err != nil {
+				t.Fatalf("1.10.0-style files insert failed: %v", err)
+			}
+			if _, err := st.DB.Exec(`INSERT INTO nodes(id,file_id,kind,name,qualified_name,signature,start_byte,end_byte,start_line,end_line) VALUES('n2','f2','function','Bar','Bar','',0,1,1,1)`); err != nil {
+				t.Fatalf("1.10.0-style nodes insert failed: %v", err)
+			}
+			if _, err := st.DB.Exec(`INSERT INTO memory_refs(memory_id,ref_type,ref_value) VALUES('m1','symbol','Bar')`); err != nil {
+				t.Fatalf("1.10.0-style memory_refs insert failed: %v", err)
+			}
+			var gotID string
+			if err := st.DB.QueryRow(`SELECT id FROM memories WHERE id='m1'`).Scan(&gotID); err != nil || gotID != "m1" {
+				t.Fatalf("1.10.0-style memories select failed: %v", err)
+			}
+		})
 	}
 }

@@ -24,6 +24,9 @@ func (e *Engine) AllRecords(ctx context.Context) ([]*Record, error) {
 	if err := e.loadRefs(ctx, recs); err != nil {
 		return nil, err
 	}
+	if err := e.loadVotes(ctx, recs); err != nil {
+		return nil, err
+	}
 	return recs, nil
 }
 

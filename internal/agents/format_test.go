@@ -16,7 +16,7 @@ func TestFormatSessionContextIncludesCaveat(t *testing.T) {
 		Score:        0.5,
 		DanglingRefs: []memory.Ref{{Type: memory.RefFile, Value: "absent.go"}},
 	}}
-	out, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 1500, nil)
+	out, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 1500, 0, nil)
 	if !strings.Contains(out, "not present in this worktree") {
 		t.Fatalf("expected caveat in session context, got:\n%s", out)
 	}
@@ -25,7 +25,7 @@ func TestFormatSessionContextIncludesCaveat(t *testing.T) {
 func TestFormatTodoReminders(t *testing.T) {
 	out := formatTodoReminders("internal/agents/handle.go", []*memory.Record{
 		{Title: "refactor the dispatch"},
-	})
+	}, nil)
 	if !strings.Contains(out, "internal/agents/handle.go") || !strings.Contains(out, "refactor the dispatch") {
 		t.Fatalf("unexpected reminder text: %q", out)
 	}
@@ -36,7 +36,7 @@ func TestFormatGuidanceMarksKindsDistinctly(t *testing.T) {
 	out := formatGuidance(loc, []*memory.Record{
 		{Kind: memory.KindDoNotRepeat, Title: "do not hand-roll the lexer"},
 		{Kind: memory.KindDecision, Title: "we chose modernc sqlite"},
-	})
+	}, nil)
 	if !strings.Contains(out, loc) {
 		t.Fatalf("guidance must name the location: %q", out)
 	}
@@ -84,7 +84,7 @@ func TestFormatSessionContextMapSelectsProductOverTestModules(t *testing.T) {
 	// One product module, alphabetically last and smaller — must still win a slot.
 	mods = append(mods, graph.Module{Name: "Zproduct", Files: 20, Symbols: 80})
 
-	out, _ := formatSessionContext(memoryHeader, "", nil, "", nil, graph.Architecture{Modules: mods}, "", nil, nil, 0, 0, 1500, nil)
+	out, _ := formatSessionContext(memoryHeader, "", nil, "", nil, graph.Architecture{Modules: mods}, "", nil, nil, 0, 0, 1500, 0, nil)
 	if !strings.Contains(out, "Zproduct") {
 		t.Fatalf("product module must be selected over test modules in the orientation map:\n%s", out)
 	}
@@ -101,7 +101,7 @@ func TestFormatSessionContextPinnedDNRIncludesCaveat(t *testing.T) {
 		Score:        1.0,
 		DanglingRefs: []memory.Ref{{Type: memory.RefFile, Value: "absent.go"}},
 	}}
-	out, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 1500, nil)
+	out, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 1500, 0, nil)
 	if !strings.Contains(out, "not present in this worktree") {
 		t.Fatalf("expected caveat in pinned do_not_repeat output, got:\n%s", out)
 	}
@@ -180,14 +180,14 @@ func TestFormatDeltaTier(t *testing.T) {
 func TestFormatBugWarningsCutsFix(t *testing.T) {
 	fix := strings.Repeat("a", 200) + strings.Repeat("b", 700)
 	bug := &memory.Record{ID: "m1", Kind: memory.KindBug, Title: "boom", Extra: map[string]any{"fix": fix}}
-	out := formatBugWarnings("h.go", []*memory.Record{bug}, true)
+	out := formatBugWarnings("h.go", []*memory.Record{bug}, nil, true)
 	if !strings.Contains(out, "fix: "+fix[:200]+"…") || strings.Contains(out, fix[:201]) {
 		t.Errorf("fix not cut to 200 runes:\n%s", out)
 	}
 	if !strings.HasSuffix(out, "(full text: recarto MCP tool `get_memory`, id=m1)") {
 		t.Errorf("missing get_memory pointer:\n%s", out)
 	}
-	if out := formatBugWarnings("h.go", []*memory.Record{bug}, false); strings.Contains(out, "get_memory") {
+	if out := formatBugWarnings("h.go", []*memory.Record{bug}, nil, false); strings.Contains(out, "get_memory") {
 		t.Errorf("pointer shown with memory tools off:\n%s", out)
 	}
 }
@@ -200,13 +200,13 @@ func TestOneLineNotesCutLongTitles(t *testing.T) {
 	mem, _ := formatMemories([]memory.RecallResult{
 		{Record: &memory.Record{ID: "l", Kind: memory.KindLearning, Title: title, Body: strings.Repeat("long body ", 400)}},
 		{Record: &memory.Record{ID: "d", Kind: memory.KindDoNotRepeat, Pinned: true, Title: title, Body: pinnedBody}},
-	}, cerebrumReserve+60)
-	recent, _ := formatSessionContext(memoryHeader, "", nil, "", nil, graph.Architecture{}, "", []*memory.Record{rec(memory.KindBug)}, nil, 0, 0, 1500, nil)
+	}, nil, cerebrumReserve+140, false)
+	recent, _ := formatSessionContext(memoryHeader, "", nil, "", nil, graph.Architecture{}, "", []*memory.Record{rec(memory.KindBug)}, nil, 0, 0, 1500, 0, nil)
 	for name, out := range map[string]string{
-		"bug warning": formatBugWarnings("h.go", []*memory.Record{rec(memory.KindBug)}, false),
+		"bug warning": formatBugWarnings("h.go", []*memory.Record{rec(memory.KindBug)}, nil, false),
 		"guidance": formatGuidance("h.go", []*memory.Record{
-			rec(memory.KindDoNotRepeat), rec(memory.KindDecision), rec(memory.KindLearning)}),
-		"todo":        formatTodoReminders("h.go", []*memory.Record{rec(memory.KindTodo)}),
+			rec(memory.KindDoNotRepeat), rec(memory.KindDecision), rec(memory.KindLearning)}, nil),
+		"todo":        formatTodoReminders("h.go", []*memory.Record{rec(memory.KindTodo)}, nil),
 		"recent bugs": recent,
 		"memories":    mem,
 	} {
@@ -214,7 +214,7 @@ func TestOneLineNotesCutLongTitles(t *testing.T) {
 			t.Errorf("%s: title not cut to 160 runes:\n%s", name, out)
 		}
 	}
-	if !strings.Contains(mem, "- [learning] "+cut+"\n- [") || strings.Contains(mem, "long body") {
+	if !strings.Contains(mem, "- [learning] [l] "+cut+"\n") || strings.Contains(mem, "long body") {
 		t.Errorf("budget fallback is not the one-line title entry:\n%s", mem)
 	}
 	if !strings.Contains(mem, pinnedBody) {
@@ -246,13 +246,13 @@ func TestNoteTitleFallsBackToBodyStart(t *testing.T) {
 
 func TestRecentBugsListShowsUntitledBodyStart(t *testing.T) {
 	bug := &memory.Record{ID: "b1", Kind: memory.KindBug, Body: "Reindex drops the last edge."}
-	out, _ := formatSessionContext(memoryHeader, "", nil, "", nil, graph.Architecture{}, "", []*memory.Record{bug}, nil, 0, 0, 1500, nil)
-	if !strings.Contains(out, "\n- Reindex drops the last edge.\n") {
+	out, _ := formatSessionContext(memoryHeader, "", nil, "", nil, graph.Architecture{}, "", []*memory.Record{bug}, nil, 0, 0, 1500, 0, nil)
+	if !strings.Contains(out, "\n- [b1] Reindex drops the last edge.\n") {
 		t.Errorf("recent bugs list does not show the untitled bug's body:\n%s", out)
 	}
 	var src shareSource
-	bugSteps(&src, []*memory.Record{bug}, false)
-	if items := src.steps[2].items; len(items) != 1 || items[0].text != "- Reindex drops the last edge.\n" {
+	bugSteps(&src, []*memory.Record{bug})
+	if items := src.steps[2].items; len(items) != 1 || items[0].text != "- [bug, ] [b1] Reindex drops the last edge.\n" {
 		t.Errorf("shared recent bugs = %+v, want the untitled bug's body", items)
 	}
 }
@@ -264,18 +264,18 @@ func TestSessionStartMemoryEntriesKeepUntitledHeading(t *testing.T) {
 		learning,
 	}
 	ws := []memory.RecallResult{{Record: &memory.Record{ID: "c", Kind: memory.KindDecision, Body: "Keep one writer per store."}}}
-	out, _ := formatSessionContext(memoryHeader, "", results, "w", ws, graph.Architecture{}, "", nil, nil, 0, 0, 1500, nil)
+	out, _ := formatSessionContext(memoryHeader, "", results, "w", ws, graph.Architecture{}, "", nil, nil, 0, 0, 1500, 500, nil)
 	for _, want := range []string{
-		"- [learning] (untitled)\n  WAL readers never block the writer.\n",
-		"- [do_not_repeat] (untitled)\n  Do not run VACUUM while another process writes.\n",
-		"- [decision] (untitled)\n  Keep one writer per store.\n",
+		"- [learning] [l] (untitled)\n  WAL readers never block the writer.\n",
+		"- [do_not_repeat] [d] (untitled)\n  Do not run VACUUM while another process writes.\n",
+		"- [decision] [c] (untitled)\n  Keep one writer per store.\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
 	}
-	_, full, _, title := memoryTexts(learning, "repo x")
-	if full != "- [learning, repo x] (untitled)\n  WAL readers never block the writer.\n" || title != "- [learning, repo x] (untitled)\n" {
+	_, full, _, title := memoryTexts(learning, "repo x", false)
+	if full != "- [learning, repo x] [l] (untitled)\n  WAL readers never block the writer.\n" || title != "- [learning, repo x] [l] (untitled)\n" {
 		t.Errorf("shared entry: full %q, title %q", full, title)
 	}
 }

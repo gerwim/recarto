@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"strings"
 
 	"github.com/gerwim/recarto/internal/app"
+	"github.com/gerwim/recarto/internal/ids"
 	"github.com/gerwim/recarto/internal/memory"
 )
 
@@ -18,8 +21,16 @@ func Compact(ctx context.Context, a *app.App, w io.Writer, args []string) (rerr 
 	dry := fs.Bool("dry-run", false, "report planned changes without writing")
 	budget := fs.Int("budget-tokens", 0, "live-set token budget (0 = default)")
 	vacuum := fs.Bool("vacuum", false, "after compaction, optimize the FTS indexes, then VACUUM the store so freed pages return to the OS (rewrites the file; needs comparable free disk)")
+	clusters := fs.Bool("clusters", false, "report merge-candidate clusters without modifying the store")
+	minSim := fs.Float64("min-sim", memory.DefaultClusterMinSim, "minimum cosine similarity for semantic clustering in (0, 1]")
 	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
+	}
+	if math.IsNaN(*minSim) || math.IsInf(*minSim, 0) || *minSim <= 0 || *minSim > 1 {
+		return fmt.Errorf("compact: --min-sim must be in (0, 1] (got %v)", *minSim)
+	}
+	if *clusters {
+		return compactClusters(ctx, a, w, *minSim)
 	}
 
 	// Graph-side GC runs regardless of the memory gate: a deleted or unused git
@@ -109,5 +120,84 @@ func reclaimSpace(ctx context.Context, a *app.App, w io.Writer) error {
 	// VACUUM is committed; if this checkpoint cannot finish now, a later one can truncate the WAL.
 	_ = a.Store.Checkpoint(ctx)
 	_, err = fmt.Fprintln(w, "vacuumed: freed pages returned to the OS")
+	return err
+}
+
+func compactClusters(ctx context.Context, a *app.App, w io.Writer, minSim float64) error {
+	rep, err := a.Engine.DiscoverClusters(ctx, memory.ClusterOptions{MinSim: minSim})
+	if err != nil {
+		return err
+	}
+	clusters := rep.Clusters
+	semEnabled := rep.SemanticEnabled
+	if a.Workspace != nil && a.Workspace.Engine != nil {
+		wsRep, err := a.Workspace.Engine.DiscoverClusters(ctx, memory.ClusterOptions{MinSim: minSim})
+		if err != nil {
+			return err
+		}
+		semEnabled = semEnabled || wsRep.SemanticEnabled
+		for i := range wsRep.Clusters {
+			wsRep.Clusters[i].Scope = "workspace"
+		}
+		clusters = append(clusters, wsRep.Clusters...)
+		memory.SortClusters(clusters)
+	}
+	return writeClusterReport(w, clusters, semEnabled)
+}
+
+func writeClusterReport(w io.Writer, clusters []memory.MemoryCluster, semEnabled bool) error {
+	if !semEnabled {
+		if _, err := fmt.Fprintln(w, "Note: semantic-recall is off; clustering by shared file/symbol refs only."); err != nil {
+			return err
+		}
+	}
+	if len(clusters) == 0 {
+		_, err := fmt.Fprintln(w, "No merge-candidate clusters found.")
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "Found %d merge-candidate cluster(s):\n", len(clusters)); err != nil {
+		return err
+	}
+	for i, c := range clusters {
+		scopeLabel := "global"
+		if c.Scope == "workspace" {
+			scopeLabel = "scope: workspace"
+		} else if c.Branch != "" {
+			scopeLabel = "branch: " + c.Branch
+		}
+		simPart := ""
+		if c.HasSimilarity {
+			simPart = fmt.Sprintf(", max_sim: %.2f", c.MaxSimilarity)
+		}
+		if _, err := fmt.Fprintf(w, "\nCluster %d [%s, %s] — %d memories, est. savings: %d tokens%s\n",
+			i+1, c.Kind, scopeLabel, len(c.Members), c.EstimatedSavings, simPart); err != nil {
+			return err
+		}
+		if len(c.SharedRefs) > 0 {
+			refs := make([]string, len(c.SharedRefs))
+			for j, r := range c.SharedRefs {
+				refs[j] = string(r.Type) + ":" + r.Value
+			}
+			if _, err := fmt.Fprintf(w, "  shared refs: %s\n", strings.Join(refs, ", ")); err != nil {
+				return err
+			}
+		}
+		for _, m := range c.Members {
+			title := m.Title
+			if title == "" {
+				title = "(untitled)"
+			}
+			pinned := ""
+			if m.Pinned {
+				pinned = " [pinned]"
+			}
+			if _, err := fmt.Fprintf(w, "  - %s [%s] %q (votes +%d/-%d/~%d, disputes %d, %d tok)%s\n",
+				m.ID, ids.Short(m.ID), title,
+				m.UpvoteCount, m.DownvoteCount, m.NoiseCount, m.ActiveDisputeCount, m.Tokens, pinned); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := fmt.Fprintln(w, "\nConsolidate a cluster with record_memory(supersedes_ids=[...]).")
 	return err
 }

@@ -51,8 +51,10 @@ type shareResult struct {
 	framing  []string    // as given, "" where left out
 	pins     []shareLine // the lines that always stay: the workspace's top pin, then each repo's
 	lines    []shareLine // workspace's further pins and memories, then each repo's, in rank order
-	sections []string    // per repo: its shown map, bugs and changes, rendered
-	bugIDs   []string    // the recent bugs the sections show
+	sections []string    // per repo: its shown map and changes, rendered
+	bugHead  string      // Recent bugs subsection header when len(bugs) > 0
+	bugs     []string    // taken recent-bug lines across repos
+	bugIDs   []string    // the recent bugs shown
 }
 
 // Where a placed memory shows, besides a source's index.
@@ -82,10 +84,10 @@ func isPin(r memory.RecallResult) bool {
 
 // memoryTexts returns r's line as a pin, in full, as the full gate measures it,
 // and as a title, labelled with label.
-func memoryTexts(r memory.RecallResult, label string) (pin, full, gate, title string) {
-	prefix := fmt.Sprintf("- [%s, %s] %s\n", r.Record.Kind, label, headingTitle(r.Record))
+func memoryTexts(r memory.RecallResult, label string, memoryTools bool) (pin, full, gate, title string) {
+	prefix := fmt.Sprintf("- [%s, %s] %s%s\n", r.Record.Kind, label, shortIDTag(r.Record.ID), headingTitle(r.Record))
 	caveat := ""
-	if c := r.Caveat(); c != "" {
+	if c := sessionCaveat(r, memoryTools); c != "" {
 		caveat = "  " + c + "\n"
 	}
 	return prefix + "  " + r.Record.Body + "\n" + caveat,
@@ -125,11 +127,11 @@ func newFillState(src *shareSource, idx, pinCap int) *fillState {
 
 // fill takes what fits room, step by step, skipping what does not fit and
 // trying the next item. It only adds: nothing taken earlier is removed or shortened.
-func (st *fillState) fill(room *int, steps bool, placed map[string]int) {
+func (st *fillState) fill(room *int, steps bool, placed map[string]int, groupPaid *[3]bool, bugHeadPaid *bool, memoryTools bool) {
 	src := st.src
 	if steps {
 		for si := range src.steps {
-			st.fillStep(si, room, placed)
+			st.fillStep(si, room, placed, groupPaid, bugHeadPaid, memoryTools)
 		}
 	}
 	for _, r := range src.ranked {
@@ -140,10 +142,15 @@ func (st *fillState) fill(room *int, steps bool, placed map[string]int) {
 		if _, ok := placed[id]; ok {
 			continue
 		}
-		pin, _, _, _ := memoryTexts(r, src.label)
-		if c := cost(pin); c <= *room && st.pinsUsed+c <= st.pinCap {
-			*room -= c
+		hc := 0
+		if !groupPaid[groupStanding] {
+			hc = cost(standingRulesHeader)
+		}
+		pin, _, _, _ := memoryTexts(r, src.label, memoryTools)
+		if c := cost(pin); c+hc <= *room && st.pinsUsed+c <= st.pinCap {
+			*room -= c + hc
 			st.pinsUsed += c
+			groupPaid[groupStanding] = true
 			st.form[id] = formFull
 			placed[id] = st.idx
 		}
@@ -153,7 +160,8 @@ func (st *fillState) fill(room *int, steps bool, placed map[string]int) {
 		if isPin(r) {
 			continue
 		}
-		_, full, gate, title := memoryTexts(r, src.label)
+		gr := memoryGroupOf(r.Record.Kind)
+		_, full, gate, title := memoryTexts(r, src.label, memoryTools)
 		g := max(cost(gate), cost(full))
 		switch st.form[id] {
 		case formFull:
@@ -166,12 +174,18 @@ func (st *fillState) fill(room *int, steps bool, placed map[string]int) {
 			if _, ok := placed[id]; ok {
 				continue
 			}
+			hc := 0
+			if !groupPaid[gr] {
+				hc = cost(groupHeader(gr, memoryTools))
+			}
 			switch {
-			case g <= *room:
-				*room -= cost(full)
+			case g+hc <= *room:
+				*room -= cost(full) + hc
+				groupPaid[gr] = true
 				st.form[id] = formFull
-			case cost(title) <= *room:
-				*room -= cost(title)
+			case cost(title)+hc <= *room:
+				*room -= cost(title) + hc
+				groupPaid[gr] = true
 				st.form[id] = formTitle
 			default:
 				continue
@@ -182,7 +196,7 @@ func (st *fillState) fill(room *int, steps bool, placed map[string]int) {
 }
 
 // fillStep takes step si's items that fit room.
-func (st *fillState) fillStep(si int, room *int, placed map[string]int) {
+func (st *fillState) fillStep(si int, room *int, placed map[string]int, groupPaid *[3]bool, bugHeadPaid *bool, memoryTools bool) {
 	src := st.src
 	step := src.steps[si]
 	g := stepGroup(si)
@@ -209,7 +223,14 @@ func (st *fillState) fillStep(si int, room *int, placed map[string]int) {
 				ends = append(ends, e)
 			}
 		}
-		if !st.paid[g] {
+		if si == 2 {
+			if !*bugHeadPaid {
+				c += cost(recentBugsHeader(memoryTools))
+			}
+			if !groupPaid[groupPrior] {
+				c += cost(priorObsHeader(memoryTools))
+			}
+		} else if !st.paid[g] {
 			c += cost(src.heads[g][0]) + cost(src.heads[g][1])
 		}
 		if c > *room {
@@ -218,7 +239,12 @@ func (st *fillState) fillStep(si int, room *int, placed map[string]int) {
 		*room -= c
 		st.taken[si][ii] = true
 		st.counted[si]++
-		st.paid[g] = true
+		if si == 2 {
+			*bugHeadPaid = true
+			groupPaid[groupPrior] = true
+		} else {
+			st.paid[g] = true
+		}
 		if si == 0 {
 			st.shown[ii] = true
 		}
@@ -231,12 +257,12 @@ func (st *fillState) fillStep(si int, room *int, placed map[string]int) {
 	}
 }
 
-// section renders what the fill took of the source's map, bugs and changes.
-func (st *fillState) section() (string, []string) {
+// section renders what the fill took of the source's map and changes (recent
+// bugs are collected globally under Prior observations).
+func (st *fillState) section() string {
 	src := st.src
 	var b strings.Builder
-	var bugIDs []string
-	for g := range 3 {
+	for _, g := range []int{0, 2} {
 		var items []shareItem
 		if g == 0 {
 			for ii, it := range src.steps[0].items {
@@ -266,20 +292,30 @@ func (st *fillState) section() (string, []string) {
 		b.WriteString(src.heads[g][0])
 		for _, it := range items {
 			b.WriteString(it.text)
-			if it.id != "" {
-				bugIDs = append(bugIDs, it.id)
-			}
 		}
 		b.WriteString(src.heads[g][1])
 	}
-	return b.String(), bugIDs
+	return b.String()
+}
+
+// takenBugs returns the recent-bug lines and IDs taken from this source.
+func (st *fillState) takenBugs() (lines, ids []string) {
+	for ii, it := range st.src.steps[2].items {
+		if st.taken[2][ii] {
+			lines = append(lines, it.text)
+			if it.id != "" {
+				ids = append(ids, it.id)
+			}
+		}
+	}
+	return lines, ids
 }
 
 // lines returns the further pins and memories the fill took, in rank order.
-func (st *fillState) lines() []shareLine {
+func (st *fillState) lines(memoryTools bool) []shareLine {
 	var out []shareLine
 	for _, r := range st.src.ranked {
-		pin, full, _, title := memoryTexts(r, st.src.label)
+		pin, full, _, title := memoryTexts(r, st.src.label, memoryTools)
 		switch {
 		case st.form[r.Record.ID] == formNone:
 		case isPin(r):
@@ -293,15 +329,32 @@ func (st *fillState) lines() []shareLine {
 	return out
 }
 
+func renderShareMemories(lines []shareLine, bugHead string, bugs []string, memoryTools bool) string {
+	var groups [3]strings.Builder
+	for _, l := range lines {
+		groups[memoryGroupOf(l.r.Record.Kind)].WriteString(l.text)
+	}
+	if len(bugs) > 0 {
+		groups[groupPrior].WriteString(bugHead)
+		for _, bug := range bugs {
+			groups[groupPrior].WriteString(bug)
+		}
+	}
+	return assembleGroupedMemories(groups, memoryTools)
+}
+
 // share divides budget between the workspace and the repos: the top pins of
 // each always stay, free; the workspace takes at most a third; the rest is cut
 // into equal slices, one per repo, each filled in order; what the repos leave
 // is offered once to each repo in turn; framing takes what is left after that.
 // A resume charges a fixed reserve in place of each repo's map, bugs and
 // changes, and keeps its framing as given.
-func share(budget int, ws *shareSource, repos []*shareSource, framing []string, resume bool) shareResult {
+func share(budget int, ws *shareSource, repos []*shareSource, framing []string, resume, memoryTools bool) shareResult {
 	var res shareResult
 	placed := map[string]int{}
+	var groupPaid [3]bool
+	var bugHeadPaid bool
+
 	sources := slices.Clone(repos)
 	idx := make([]int, len(repos))
 	for i := range repos {
@@ -318,7 +371,7 @@ func share(budget int, ws *shareSource, repos []*shareSource, framing []string, 
 			}
 			// A source whose top pin another shows adds no second copy and no other pin.
 			if _, ok := placed[r.Record.ID]; !ok {
-				pin, _, _, _ := memoryTexts(r, src.label)
+				pin, _, _, _ := memoryTexts(r, src.label, memoryTools)
 				res.pins = append(res.pins, shareLine{idx[i], r, pin})
 				placed[r.Record.ID] = placedAlways
 			}
@@ -331,9 +384,9 @@ func share(budget int, ws *shareSource, repos []*shareSource, framing []string, 
 		third := budget / 3
 		room := third
 		st := newFillState(ws, srcWorkspace, third/2)
-		st.fill(&room, false, placed)
+		st.fill(&room, false, placed, &groupPaid, &bugHeadPaid, memoryTools)
 		wsUsed = third - room
-		res.lines = append(res.lines, st.lines()...)
+		res.lines = append(res.lines, st.lines(memoryTools)...)
 	}
 
 	n := len(repos)
@@ -351,18 +404,22 @@ func share(budget int, ws *shareSource, repos []*shareSource, framing []string, 
 				room -= min(cerebrumReserve, slice)
 			}
 			states[i] = newFillState(src, i, slice/2)
-			states[i].fill(&room, !resume, placed)
+			states[i].fill(&room, !resume, placed, &groupPaid, &bugHeadPaid, memoryTools)
 			pool += room
 		}
 		for _, st := range states {
-			st.fill(&pool, !resume, placed)
+			st.fill(&pool, !resume, placed, &groupPaid, &bugHeadPaid, memoryTools)
 		}
 	}
 	for _, st := range states {
-		res.lines = append(res.lines, st.lines()...)
-		sec, ids := st.section()
-		res.sections = append(res.sections, sec)
-		res.bugIDs = append(res.bugIDs, ids...)
+		res.lines = append(res.lines, st.lines(memoryTools)...)
+		res.sections = append(res.sections, st.section())
+		bugLines, bugIDs := st.takenBugs()
+		res.bugs = append(res.bugs, bugLines...)
+		res.bugIDs = append(res.bugIDs, bugIDs...)
+	}
+	if len(res.bugs) > 0 {
+		res.bugHead = recentBugsHeader(memoryTools)
 	}
 
 	res.framing = slices.Clone(framing)
@@ -413,20 +470,29 @@ func sharedBlock(ctx, skip context.Context, a *app.App, now int64, scope string,
 	if err != nil {
 		return Result{}, err
 	}
-	framing := sharedFraming(a, f, covered, empty, codeMap)
-	res := share(sessionBudget(), ws, srcs, framing, resumed)
+	anyServed := false
+	hasBugs := false
+	for i, c := range covered {
+		if c.sel != "" {
+			anyServed = true
+		}
+		if len(srcs[i].steps[2].items) > 0 {
+			hasBugs = true
+		}
+	}
+	tools := f.On(features.MemoryTools) && anyServed
+	framing := sharedFraming(a, f, covered, empty && !hasBugs, codeMap)
+	res := share(sessionBudget(), ws, srcs, framing, resumed, tools)
 	chosen := append(slices.Clone(res.pins), res.lines...)
 	if resumed {
-		return sharedResume(ctx, skip, a, scope, framing[fHeader], chosen, covered)
+		return sharedResume(ctx, skip, a, scope, framing[fHeader], chosen, covered, tools)
 	}
 
 	render := func() string {
 		var b strings.Builder
 		b.WriteString(res.framing[fHeader])
 		b.WriteString(res.framing[fEmpty])
-		for _, l := range chosen {
-			b.WriteString(l.text)
-		}
+		b.WriteString(renderShareMemories(chosen, res.bugHead, res.bugs, tools))
 		for i, c := range covered {
 			b.WriteString(oneLine(c, tiers[i], codeMap))
 			b.WriteString(res.sections[i])
@@ -505,7 +571,7 @@ func shareSources(ctx, skip context.Context, a *app.App, now int64, resumed bool
 			}
 			if a.Features.On(features.RecentBugs) {
 				bugs, _ := c.Engine.RecentBugs(ctx, c.Git.Branch, -1)
-				bugSteps(src, bugs, fr.On(features.MemoryTools))
+				bugSteps(src, bugs)
 			}
 			changeSteps(src, buildDeltaTier(r.Deltas, r.Total, r.Since, fr.On(features.GraphTools)))
 		}
@@ -546,7 +612,7 @@ func sharedFraming(a *app.App, f features.Set, covered []coveredRepo, empty, cod
 
 // sharedResume shows the chosen memories scope's conversation has not been
 // shown yet, under header, and marks them shown.
-func sharedResume(ctx, skip context.Context, a *app.App, scope, header string, chosen []shareLine, covered []coveredRepo) (Result, error) {
+func sharedResume(ctx, skip context.Context, a *app.App, scope, header string, chosen []shareLine, covered []coveredRepo, memoryTools bool) (Result, error) {
 	var shown []shareLine
 	for _, l := range chosen {
 		n, err := a.Ledger.Get(ctx, scope, shownMetric+l.r.Record.ID)
@@ -562,9 +628,9 @@ func sharedResume(ctx, skip context.Context, a *app.App, scope, header string, c
 	}
 	var b strings.Builder
 	b.WriteString(header)
+	b.WriteString(renderShareMemories(shown, "", nil, memoryTools))
 	ids := make([]string, 0, len(shown))
 	for _, l := range shown {
-		b.WriteString(l.text)
 		ids = append(ids, l.r.Record.ID)
 	}
 	markSurfaced(ctx, a, scope, ids)
@@ -668,16 +734,14 @@ func mapSteps(src *shareSource, arch graph.Architecture) {
 }
 
 // bugSteps fills src's recent-bugs step: every bug, newest first.
-func bugSteps(src *shareSource, bugs []*memory.Record, pointer bool) {
+func bugSteps(src *shareSource, bugs []*memory.Record) {
 	for _, b := range bugs {
-		src.steps[2].items = append(src.steps[2].items, shareItem{text: fmt.Sprintf("- %s\n", noteTitle(b)), id: b.ID})
+		src.steps[2].items = append(src.steps[2].items, shareItem{
+			text: fmt.Sprintf("- [bug, %s] %s%s\n", src.label, shortIDTag(b.ID), noteTitle(b)),
+			id:   b.ID,
+		})
 	}
 	src.steps[2].cap = recentBugLimit
-	head := "\nRecent bugs:\n"
-	if pointer {
-		head = "\nRecent bugs (recarto MCP tool `search_bugs` for detail):\n"
-	}
-	src.heads[1] = [2]string{head, ""}
 }
 
 // changeSteps fills src's recent-changes step from the changes tier: its module

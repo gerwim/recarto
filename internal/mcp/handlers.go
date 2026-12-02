@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
@@ -48,17 +49,18 @@ const (
 // RecordMemoryInput are the arguments to the record_memory tool. Fields without
 // `omitempty` (kind, body) are required in the generated JSON schema.
 type RecordMemoryInput struct {
-	Kind         string   `json:"kind" jsonschema:"preference, learning, decision, do_not_repeat, bug or todo (open work that resurfaces until done)"`
-	Title        string   `json:"title,omitempty" jsonschema:"short one-line summary"`
-	Body         string   `json:"body" jsonschema:"full memory content"`
-	Files        []string `json:"files,omitempty" jsonschema:"related file paths"`
-	Symbols      []string `json:"symbols,omitempty" jsonschema:"related symbol names"`
-	Tags         []string `json:"tags,omitempty" jsonschema:"freeform tags"`
-	Pinned       bool     `json:"pinned,omitempty" jsonschema:"pin so it is never evicted"`
-	Global       bool     `json:"global,omitempty" jsonschema:"store repo-global instead of branch-scoped"`
-	Scope        string   `json:"scope,omitempty" jsonschema:"where to store it: repo (default) or workspace"`
-	Repo         string   `json:"repo,omitempty" jsonschema:"store into this served repo (name or path) instead of the current one; not with scope=workspace"`
-	SupersedesID string   `json:"supersedes_id,omitempty" jsonschema:"id of a prior memory this replaces"`
+	Kind          string   `json:"kind" jsonschema:"preference, learning, decision, do_not_repeat, bug or todo (open work that resurfaces until done)"`
+	Title         string   `json:"title,omitempty" jsonschema:"short one-line summary"`
+	Body          string   `json:"body" jsonschema:"full memory content"`
+	Files         []string `json:"files,omitempty" jsonschema:"related file paths"`
+	Symbols       []string `json:"symbols,omitempty" jsonschema:"related symbol names"`
+	Tags          []string `json:"tags,omitempty" jsonschema:"freeform tags"`
+	Pinned        bool     `json:"pinned,omitempty" jsonschema:"pin so it is never evicted"`
+	Global        bool     `json:"global,omitempty" jsonschema:"store repo-global instead of branch-scoped"`
+	Scope         string   `json:"scope,omitempty" jsonschema:"where to store it: repo (default) or workspace"`
+	Repo          string   `json:"repo,omitempty" jsonschema:"store into this served repo (name or path) instead of the current one; not with scope=workspace"`
+	SupersedesID  string   `json:"supersedes_id,omitempty" jsonschema:"id of a prior memory this replaces"`
+	SupersedesIDs []string `json:"supersedes_ids,omitempty" jsonschema:"ids of prior memories this replaces"`
 }
 
 // ConflictCandidateOut is one existing memory the new one may contradict.
@@ -71,10 +73,11 @@ type ConflictCandidateOut struct {
 
 // RecordMemoryOutput is the result of the record_memory tool.
 type RecordMemoryOutput struct {
-	ID         string `json:"id" jsonschema:"id of the recorded or reinforced memory"`
-	Reinforced bool   `json:"reinforced" jsonschema:"true if an existing near-duplicate was reinforced"`
-	Repo       string `json:"repo,omitempty" jsonschema:"the served repo it was stored in"`
-	Superseded string `json:"superseded_id,omitempty" jsonschema:"id of the memory it replaced"`
+	ID            string   `json:"id" jsonschema:"id of the recorded or reinforced memory"`
+	Reinforced    bool     `json:"reinforced" jsonschema:"true if an existing near-duplicate was reinforced"`
+	Repo          string   `json:"repo,omitempty" jsonschema:"the served repo it was stored in"`
+	Superseded    string   `json:"superseded_id,omitempty" jsonschema:"id of the memory it replaced"`
+	SupersededIDs []string `json:"superseded_ids,omitempty" jsonschema:"ids of active memories it replaced"`
 	// ConflictCandidates are existing memories the new one may contradict or
 	// supersede — similar topic, different claim. Advisory: the write already
 	// happened; review and resolve via Note's instructions.
@@ -88,42 +91,122 @@ const feedbackKindErr = "kind %q goes to the recarto MCP tool `report_recarto_is
 // conflictNote asks the agent to settle a new memory against similar ones.
 const conflictNote = "Review these existing memories — if your new memory supersedes or contradicts one, call the recarto MCP tool forget_memory(old_id) (or re-record with supersedes_id). If they genuinely coexist, no action needed."
 
-func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+func resolveSupersedesIDs(ctx context.Context, a *app.App, in RecordMemoryInput, targetRepo *app.RepoContext, routed bool) ([]string, error) {
+	seenRaw := make(map[string]bool, 1+len(in.SupersedesIDs))
+	rawIDs := make([]string, 0, 1+len(in.SupersedesIDs))
+	addRaw := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || seenRaw[s] {
+			return
+		}
+		seenRaw[s] = true
+		rawIDs = append(rawIDs, s)
+	}
+	addRaw(in.SupersedesID)
+	for _, raw := range in.SupersedesIDs {
+		addRaw(raw)
+	}
+	if len(rawIDs) == 0 {
+		return nil, nil
+	}
+
+	var supTargets []app.MemoryTarget
+	switch {
+	case in.Scope == scopeWorkspace:
+		supTargets = []app.MemoryTarget{{Engine: a.Workspace.Engine, Workspace: true}}
+	case targetRepo != nil:
+		supTargets = []app.MemoryTarget{{Engine: targetRepo.Engine, Repo: targetRepo}}
+	case routed:
+		supTargets = a.MemoryTargets()
+	default:
+		supTargets = []app.MemoryTarget{{Engine: a.Engine, Repo: a.AllRepos()[0]}}
+	}
+
+	seenResolved := make(map[string]bool, len(rawIDs))
+	out := make([]string, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		res, found, err := app.ResolveMemoryID(ctx, supTargets, raw)
+		if err != nil {
+			return nil, err
+		}
+		resolved := raw
+		if found {
+			resolved = res.ID
+		}
+		if seenResolved[resolved] {
+			continue
+		}
+		seenResolved[resolved] = true
+		out = append(out, resolved)
+	}
+	return out, nil
+}
+
+func validateRecordInput(a *app.App, in RecordMemoryInput) (memory.Kind, error) {
 	kind := memory.Kind(in.Kind)
 	if !kind.Valid() {
-		return RecordMemoryOutput{}, fmt.Errorf("invalid kind %q", in.Kind)
+		return "", fmt.Errorf("invalid kind %q", in.Kind)
 	}
 	if kind == memory.KindFeedback {
-		return RecordMemoryOutput{}, fmt.Errorf(feedbackKindErr, in.Kind)
+		return "", fmt.Errorf(feedbackKindErr, in.Kind)
 	}
 	if kind == memory.KindTodo && !a.Features.On(features.Todos) {
-		return RecordMemoryOutput{}, fmt.Errorf("todos are off in the Recarto config (recarto config)")
+		return "", fmt.Errorf("todos are off in the Recarto config (recarto config)")
 	}
 	if in.Body == "" {
-		return RecordMemoryOutput{}, fmt.Errorf("body is required")
+		return "", fmt.Errorf("body is required")
 	}
+	for i, raw := range in.SupersedesIDs {
+		if strings.TrimSpace(raw) == "" {
+			return "", fmt.Errorf("supersedes_ids[%d]: memory id must not be empty", i)
+		}
+	}
+	if in.Repo != "" && in.Scope == scopeWorkspace {
+		return "", fmt.Errorf("repo and scope=workspace are mutually exclusive")
+	}
+	switch in.Scope {
+	case "", scopeRepo:
+	case scopeWorkspace:
+		if a.Workspace == nil {
+			return "", fmt.Errorf("scope %q requires a configured workspace (set %s)", in.Scope, "RECARTO_WORKSPACE")
+		}
+	default:
+		return "", fmt.Errorf("invalid scope %q (repo or workspace)", in.Scope)
+	}
+	return kind, nil
+}
+
+func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+	kind, err := validateRecordInput(a, in)
+	if err != nil {
+		return RecordMemoryOutput{}, err
+	}
+	inheritRefs := in.Files == nil && in.Symbols == nil && in.Tags == nil
 	eng := a.Engine
 	branch := a.Git.Branch
 	worktree := a.Git.Worktree
 	refWorktree := a.Git.Worktree
 	files := in.Files
 	routed := in.Repo == "" && (in.Scope == "" || in.Scope == scopeRepo) && a.CodelessWithRepos()
-	var w anchors
-	var rt route
+	var targetRepo *app.RepoContext
 	if in.Repo != "" {
-		if in.Scope == scopeWorkspace {
-			return RecordMemoryOutput{}, fmt.Errorf("repo and scope=workspace are mutually exclusive")
-		}
 		// Route the write to a served repo's store (RECARTO_REPOS) — e.g. a
 		// repo-less verifier recording a decision about one of the task's repos.
 		t, err := repoTarget(a, in.Repo)
 		if err != nil {
 			return RecordMemoryOutput{}, err
 		}
+		targetRepo = t
 		eng, branch, worktree, refWorktree = t.Engine, t.Git.Branch, t.Git.Worktree, t.Git.Worktree
 	}
+	supersedesIDs, err := resolveSupersedesIDs(ctx, a, in, targetRepo, routed)
+	if err != nil {
+		return RecordMemoryOutput{}, err
+	}
+	var w anchors
+	var rt route
 	if routed {
-		w = anchors{files: in.Files, symbols: in.Symbols, supersedes: in.SupersedesID}
+		w = anchors{files: in.Files, symbols: in.Symbols, supersedes: supersedesIDs}
 		var err error
 		rt, err = routeWrite(ctx, a, w)
 		if err != nil {
@@ -131,61 +214,52 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 		}
 		eng, branch, worktree, refWorktree, files = rt.rc.Engine, rt.rc.Git.Branch, rt.rc.Git.Worktree, rt.rc.Git.Worktree, rt.files
 	}
-	switch in.Scope {
-	case "", scopeRepo:
-	case scopeWorkspace:
-		if a.Workspace == nil {
-			return RecordMemoryOutput{}, fmt.Errorf("scope %q requires a configured workspace (set %s)", in.Scope, "RECARTO_WORKSPACE")
-		}
+	if in.Scope == scopeWorkspace {
 		// Workspace memories are branch-less and worktree-less by construction:
 		// branches and worktrees are repo concepts. File refs still normalize
 		// against the current worktree so they read repo-relative.
 		eng, branch, worktree = a.Workspace.Engine, "", ""
-	default:
-		return RecordMemoryOutput{}, fmt.Errorf("invalid scope %q (repo or workspace)", in.Scope)
 	}
 	if in.Global {
 		branch = ""
 	}
 	nm := memory.NewMemory{
-		Kind:         kind,
-		Title:        in.Title,
-		Body:         in.Body,
-		Refs:         refsFrom(refWorktree, files, in.Symbols, in.Tags),
-		Branch:       branch,
-		Worktree:     worktree,
-		Author:       "mcp",
-		Source:       "mcp",
-		Pinned:       in.Pinned,
-		SupersedesID: in.SupersedesID,
+		Kind:          kind,
+		Title:         in.Title,
+		Body:          in.Body,
+		Refs:          refsFrom(refWorktree, files, in.Symbols, in.Tags),
+		Branch:        branch,
+		Worktree:      worktree,
+		Author:        "mcp",
+		Source:        "mcp",
+		Pinned:        in.Pinned,
+		SupersedesIDs: supersedesIDs,
+		InheritRefs:   inheritRefs,
 	}
 	if routed && beforeRoutedWrite != nil {
 		beforeRoutedWrite()
 	}
-	var id string
-	var reinforced, replaced bool
-	var conflicts []memory.ConflictCandidate
-	var err error
-	if routed && in.SupersedesID != "" {
-		id, reinforced, replaced, conflicts, err = eng.RecordReplacing(ctx, nm)
-		if errors.Is(err, memory.ErrNotHeld) {
+	mustHold := routed && len(supersedesIDs) > 0
+	res, err := eng.RecordWithResult(ctx, nm, mustHold)
+	if err != nil {
+		if mustHold && errors.Is(err, memory.ErrNotHeld) {
 			return RecordMemoryOutput{}, replaceMissed(ctx, a, w, rt.rc)
 		}
-	} else {
-		id, reinforced, conflicts, err = eng.Record(ctx, nm)
-	}
-	if err != nil {
 		return RecordMemoryOutput{}, err
 	}
 	a.SignalSync()
-	out := RecordMemoryOutput{ID: id, Reinforced: reinforced}
+	out := RecordMemoryOutput{
+		ID:            res.ID,
+		Reinforced:    res.Reinforced,
+		SupersededIDs: res.SupersededIDs,
+	}
+	if len(res.SupersededIDs) == 1 {
+		out.Superseded = res.SupersededIDs[0]
+	}
 	if routed {
 		out.Repo = repoLabel(a, rt.rc)
-		if replaced {
-			out.Superseded = in.SupersedesID
-		}
 	}
-	for _, c := range conflicts {
+	for _, c := range res.Conflicts {
 		out.ConflictCandidates = append(out.ConflictCandidates, ConflictCandidateOut{
 			ID: c.ID, Title: c.Title, Snippet: c.Snippet, Reason: c.Reason,
 		})
@@ -330,22 +404,16 @@ type CompleteTodoOutput struct {
 }
 
 func completeTodo(ctx context.Context, a *app.App, in CompleteTodoInput) (CompleteTodoOutput, error) {
-	var ok bool
-	for _, rc := range a.AllRepos() {
-		done, err := rc.Engine.CompleteTodo(ctx, in.ID)
-		if err != nil {
-			return CompleteTodoOutput{}, err
-		}
-		if done {
-			ok = true
-			break
-		}
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), in.ID)
+	if err != nil {
+		return CompleteTodoOutput{}, err
 	}
-	if !ok && a.Workspace != nil {
-		var err error
-		if ok, err = a.Workspace.Engine.CompleteTodo(ctx, in.ID); err != nil {
-			return CompleteTodoOutput{}, err
-		}
+	if !found {
+		return CompleteTodoOutput{Completed: false}, nil
+	}
+	ok, err := res.Target.Engine.CompleteTodo(ctx, res.ID)
+	if err != nil {
+		return CompleteTodoOutput{}, err
 	}
 	if ok {
 		a.SignalSync()
@@ -363,7 +431,21 @@ func viewOf(r *memory.Record) MemoryView {
 		Branch:             r.Branch,
 		Pinned:             r.Pinned,
 		ReinforcementCount: r.ReinforcementCount,
+		Caveat:             memory.DisputeCaveat(r),
 	}
+}
+
+func viewOfWithWorktree(ctx context.Context, eng *memory.Engine, worktree string, r *memory.Record) (MemoryView, error) {
+	v := viewOf(r)
+	if eng == nil || worktree == "" {
+		return v, nil
+	}
+	dangling, drifted, err := eng.EvaluateRefs(ctx, worktree, r)
+	if err != nil {
+		return MemoryView{}, err
+	}
+	v.Caveat = memory.RecallResult{Record: r, DanglingRefs: dangling, DriftedRefs: drifted}.Caveat()
+	return v, nil
 }
 
 // RecordBugInput are the arguments to the record_bug convenience tool.
@@ -492,34 +574,33 @@ type GetMemoryOutput struct {
 }
 
 func getMemory(ctx context.Context, a *app.App, in GetMemoryInput) (GetMemoryOutput, error) {
-	// Ids are unique across stores (UUIDv7), so an id the primary store does
-	// not know may live in a served repo's store or the workspace store —
-	// every id-taking tool checks them all.
-	for _, rc := range a.AllRepos() {
-		rec, err := rc.Engine.GetByID(ctx, in.ID)
-		if err != nil {
-			return GetMemoryOutput{}, err
-		}
-		if rec != nil {
-			v := viewOf(rec)
-			if rc.Git.RepoID != a.Git.RepoID {
-				v.Repo = repoLabel(a, rc)
-			}
-			return GetMemoryOutput{Found: true, Memory: &v}, nil
-		}
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), in.ID)
+	if err != nil {
+		return GetMemoryOutput{}, err
 	}
-	if a.Workspace != nil {
-		rec, err := a.Workspace.Engine.GetByID(ctx, in.ID)
-		if err != nil {
-			return GetMemoryOutput{}, err
-		}
-		if rec != nil {
-			v := viewOf(rec)
-			v.Scope = scopeWorkspace
-			return GetMemoryOutput{Found: true, Memory: &v}, nil
-		}
+	if !found {
+		return GetMemoryOutput{Found: false}, nil
 	}
-	return GetMemoryOutput{Found: false}, nil
+	rec, err := res.Target.Engine.GetByID(ctx, res.ID)
+	if err != nil {
+		return GetMemoryOutput{}, err
+	}
+	if rec == nil {
+		return GetMemoryOutput{Found: false}, nil
+	}
+	if res.Target.Workspace {
+		v := viewOf(rec)
+		v.Scope = scopeWorkspace
+		return GetMemoryOutput{Found: true, Memory: &v}, nil
+	}
+	v, err := viewOfWithWorktree(ctx, res.Target.Engine, res.Target.Repo.Git.Worktree, rec)
+	if err != nil {
+		return GetMemoryOutput{}, err
+	}
+	if res.Target.Repo.Git.RepoID != a.Git.RepoID {
+		v.Repo = repoLabel(a, res.Target.Repo)
+	}
+	return GetMemoryOutput{Found: true, Memory: &v}, nil
 }
 
 // ListMemoryInput are the arguments to the list_memory tool (all optional).
@@ -548,7 +629,11 @@ func listMemory(ctx context.Context, a *app.App, in ListMemoryInput) (ListMemory
 	views := make([]MemoryView, 0, len(recs))
 	at := make(map[string]int64, len(recs))
 	for _, r := range recs {
-		views = append(views, viewOf(r))
+		v, err := viewOfWithWorktree(ctx, a.Engine, a.Git.Worktree, r)
+		if err != nil {
+			return ListMemoryOutput{}, err
+		}
+		views = append(views, v)
 		at[r.ID] = r.UpdatedAt
 	}
 	merged := false
@@ -558,7 +643,10 @@ func listMemory(ctx context.Context, a *app.App, in ListMemoryInput) (ListMemory
 		if rrecs, err := rc.Engine.List(ctx, f); err == nil {
 			merged = merged || len(rrecs) > 0
 			for _, r := range rrecs {
-				v := viewOf(r)
+				v, err := viewOfWithWorktree(ctx, rc.Engine, rc.Git.Worktree, r)
+				if err != nil {
+					return ListMemoryOutput{}, err
+				}
 				v.Repo = repoLabel(a, rc)
 				views = append(views, v)
 				at[r.ID] = r.UpdatedAt
@@ -600,22 +688,16 @@ type ForgetMemoryOutput struct {
 }
 
 func forgetMemory(ctx context.Context, a *app.App, in ForgetMemoryInput) (ForgetMemoryOutput, error) {
-	var ok bool
-	for _, rc := range a.AllRepos() {
-		gone, err := rc.Engine.Forget(ctx, in.ID, in.Reason)
-		if err != nil {
-			return ForgetMemoryOutput{}, err
-		}
-		if gone {
-			ok = true
-			break
-		}
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), in.ID)
+	if err != nil {
+		return ForgetMemoryOutput{}, err
 	}
-	if !ok && a.Workspace != nil {
-		var err error
-		if ok, err = a.Workspace.Engine.Forget(ctx, in.ID, in.Reason); err != nil {
-			return ForgetMemoryOutput{}, err
-		}
+	if !found {
+		return ForgetMemoryOutput{Forgotten: false}, nil
+	}
+	ok, err := res.Target.Engine.Forget(ctx, res.ID, in.Reason)
+	if err != nil {
+		return ForgetMemoryOutput{}, err
 	}
 	if ok {
 		a.SignalSync()

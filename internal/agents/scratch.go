@@ -572,10 +572,12 @@ func goneBlock(ctx, skip context.Context, a *app.App, scope string, resumed bool
 	budget := sessionBudget()
 	var wsResults []memory.RecallResult
 	wsName := ""
+	wsBudget := budget / 3
+	memoryTools := toolFeatures(a).On(features.MemoryTools)
 	if a.Workspace != nil {
 		wsName = a.Workspace.Name
 		if a.Features.On(features.SessionMemories) {
-			if set, err := a.Workspace.Engine.Recall(skip, memory.RecallQuery{Baseline: true, TokenBudget: budget / 3}); err == nil {
+			if set, err := a.Workspace.Engine.Recall(skip, memory.RecallQuery{Baseline: true, TokenBudget: wsBudget}); err == nil {
 				wsResults = set.Results
 			}
 		}
@@ -584,10 +586,10 @@ func goneBlock(ctx, skip context.Context, a *app.App, scope string, resumed bool
 		wsResults = slices.DeleteFunc(wsResults, func(r memory.RecallResult) bool { return r.Record.Kind == memory.KindTodo })
 	}
 	if resumed {
-		return resumeContext(ctx, a, scope, nil, memoryHeader, wsName, wsResults, budget-budget/3)
+		return resumeContext(ctx, a, scope, nil, memoryHeader, wsName, wsResults, budget-wsBudget, wsBudget, memoryTools)
 	}
 	var b strings.Builder
-	ws, emitted := formatWorkspaceMemories(wsName, wsResults)
+	ws, emitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
 	b.WriteString(ws)
 	for _, wt := range gone {
 		fmt.Fprintf(&b, "\n%s: unavailable; its checkout cannot be opened.\n", wt)

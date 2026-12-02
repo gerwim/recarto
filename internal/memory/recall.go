@@ -36,6 +36,10 @@ const (
 	// danglingDemotion multiplies the score of a non-pinned, non-bug memory whose
 	// every code ref is absent from the current worktree (spec §5.3).
 	danglingDemotion = 0.25
+
+	// driftDemotion multiplies the score of a memory whose anchored code changed
+	// since it was last verified.
+	driftDemotion = 0.85
 )
 
 // RecallQuery is the input to Engine.Recall.
@@ -59,6 +63,7 @@ type RecallResult struct {
 	Score        float64
 	Signals      map[string]float64
 	DanglingRefs []Ref // code refs absent from the current worktree (nil if none)
+	DriftedRefs  []Ref // code refs whose normalized hash changed since last verified (nil if none)
 }
 
 // MatchedOn names the signals that drove this result's score, ordered by weighted
@@ -135,7 +140,7 @@ func (e *Engine) Recall(ctx context.Context, q RecallQuery) (RecallResultSet, er
 		_ = e.led.Incr(ctx, "lifetime", "recall_misses", 1)
 		return RecallResultSet{}, nil
 	}
-	e.NoteRecalled(ctx, out)
+	e.noteRecalled(ctx, out, !q.Baseline)
 	return RecallResultSet{Results: out, TokensUsed: used, Truncated: truncated}, nil
 }
 
@@ -152,9 +157,13 @@ func (e *Engine) Ranked(ctx context.Context, q RecallQuery) ([]RecallResult, err
 	return out, nil
 }
 
-// NoteRecalled counts rs as recalled and stamps them as used, as Recall does
-// for the set it returns.
+// NoteRecalled counts rs as recalled and stamps recall_count without refreshing
+// last_used_epoch (used by passive SessionStart / baseline callers).
 func (e *Engine) NoteRecalled(ctx context.Context, rs []RecallResult) {
+	e.noteRecalled(ctx, rs, false)
+}
+
+func (e *Engine) noteRecalled(ctx context.Context, rs []RecallResult, refreshEpoch bool) {
 	used := 0
 	for _, r := range rs {
 		used += ledger.EstimateTokens(r.Record.Title + " " + r.Record.Body)
@@ -163,7 +172,7 @@ func (e *Engine) NoteRecalled(ctx context.Context, rs []RecallResult) {
 	_ = e.led.Incr(ctx, "lifetime", "recall_tokens_injected", int64(used))
 	// Stamp recall usage so decay can measure "epochs since last used"
 	// (Phase 3 compaction). Best-effort — must not fail the recall.
-	_ = e.stampRecalled(ctx, rs)
+	_ = e.stampRecalled(ctx, rs, refreshEpoch)
 }
 
 // scored returns q's scored candidates, unsorted, and the cap on returned
@@ -262,7 +271,11 @@ func (e *Engine) scored(ctx context.Context, q RecallQuery) ([]RecallResult, int
 		if q.Kind != "" && r.Kind != q.Kind {
 			continue
 		}
-		scored = append(scored, e.scoreRecord(ctx, q, r, now, lexRank[r.ID], semRank[r.ID], refScore[r.ID], sem != nil))
+		sr, err := e.scoreRecord(ctx, q, r, now, lexRank[r.ID], semRank[r.ID], refScore[r.ID], sem != nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		scored = append(scored, sr)
 	}
 
 	if q.MinScore > 0 {
@@ -279,9 +292,10 @@ func (e *Engine) scored(ctx context.Context, q RecallQuery) ([]RecallResult, int
 }
 
 // scoreRecord scores one candidate from its arms' ranks and structural score,
-// demoting it when every code ref it holds is missing from q's worktree.
+// demoting it when every code ref it holds is missing from q's worktree or when
+// any anchored code ref has drifted.
 func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now int64,
-	lexical, semantic, structural float64, hasSem bool) RecallResult {
+	lexical, semantic, structural float64, hasSem bool) (RecallResult, error) {
 	arms := 1.0
 	if hasSem {
 		arms = 2
@@ -301,17 +315,44 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 	}
 	score := (wStructural*sig["structural"] + wRelevance*(lexical+semantic)/arms +
 		wRecency*sig["recency"] + wReinforcement*sig["reinforcement"] +
-		wBranch*sig["branch"]) * r.Confidence
+		wBranch*sig["branch"]) * r.Confidence * trustFactor(r)
 
-	var dangling []Ref
-	if d, derr := e.Dangling(ctx, q.Worktree, r); derr == nil && len(d) > 0 {
-		dangling = d
+	dangling, drifted, err := e.EvaluateRefs(ctx, q.Worktree, r)
+	if err != nil {
+		return RecallResult{}, err
+	}
+	if len(dangling) > 0 {
 		privileged := r.Pinned || r.Kind == KindBug
-		if len(d) == len(codeRefsOf(r.Refs)) && !privileged {
+		if len(dangling) == len(codeRefsOf(r.Refs)) && !privileged {
 			score *= danglingDemotion
 		}
 	}
-	return RecallResult{Record: r, Score: score, Signals: sig, DanglingRefs: dangling}
+	if len(drifted) > 0 {
+		score *= driftDemotion
+	}
+	return RecallResult{Record: r, Score: score, Signals: sig, DanglingRefs: dangling, DriftedRefs: drifted}, nil
+}
+
+func trustFactor(r *Record) float64 {
+	if r == nil {
+		return 1.0
+	}
+	f := 1.0
+	if r.UpvoteCount > 0 {
+		f *= 1.0 + 0.20*math.Min(1.0, math.Log1p(float64(r.UpvoteCount))/math.Log(11))
+	}
+	if r.NoiseCount > 0 {
+		denom := max(3, max(r.RecallCount, r.NoiseCount+r.UpvoteCount))
+		f *= 1.0 - 0.15*math.Min(1.0, float64(r.NoiseCount)/float64(denom))
+	}
+	if !r.Pinned && r.UpvoteCount == 0 && r.RecallCount >= 15 &&
+		(r.Kind == KindLearning || r.Kind == KindDecision) {
+		f *= 0.92
+	}
+	if r.ActiveDisputeCount > 0 {
+		f *= 0.35
+	}
+	return f
 }
 
 // selectWithinBudget assembles the returned set: pinned do_not_repeat first under
@@ -461,12 +502,23 @@ func (e *Engine) pinnedIDs(ctx context.Context, branch string) ([]string, error)
 // durable knowledge and open work surface without a task hint. Bugs are
 // excluded: they surface just-in-time on code contact.
 func (e *Engine) baselineIDs(ctx context.Context, branch string, limit int) ([]string, error) {
+	// Defer non-pinned file/symbol-anchored learnings so they surface just-in-time
+	// via post-read/post-edit or recall_memory instead of crowding SessionStart.
 	rows, err := e.st.DB.QueryContext(ctx,
 		`SELECT id FROM memories
 		  WHERE status='active'
 		    AND kind IN ('preference','learning','decision','do_not_repeat','todo')
 		    AND (branch IS NULL OR branch=?)
-		  ORDER BY updated_at DESC
+		    AND NOT (
+		      kind = 'learning'
+		      AND pinned = 0
+		      AND EXISTS (
+		        SELECT 1 FROM memory_refs r
+		         WHERE r.memory_id = memories.id
+		           AND r.ref_type IN ('file','symbol')
+		      )
+		    )
+		  ORDER BY pinned DESC, updated_at DESC
 		  LIMIT ?`, branch, limit)
 	if err != nil {
 		return nil, err

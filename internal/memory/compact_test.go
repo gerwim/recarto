@@ -112,7 +112,7 @@ func insertActive(t *testing.T, e *Engine, kind Kind, body string, lastUsedEpoch
 	st := BuildSearchText(nm.Title, nm.Body, nm.Refs)
 	set := shingleSet(nm.Body)
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
-		if err := e.insert(ctx, c, id, nm, st, simHash64(set), bandHashes(minHashSignature(set)), 1); err != nil {
+		if err := e.insert(ctx, c, id, nm, st, simHash64(set), bandHashes(minHashSignature(set)), 1, nil); err != nil {
 			return err
 		}
 		_, err := c.ExecContext(ctx, `UPDATE memories SET last_used_epoch=? WHERE id=?`, lastUsedEpoch, id)
@@ -444,5 +444,117 @@ func TestCompactSingleFlightIsConsistent(t *testing.T) {
 	e.st.DB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity)
 	if integrity != "ok" {
 		t.Errorf("integrity_check = %q", integrity)
+	}
+}
+
+func TestStampRecalledPassiveAndNoisyHygiene(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.UnixMilli(10_000_000))
+	e := newTestEngine(t, clk)
+
+	// Advance epoch to 5.
+	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		return setMetaInt(ctx, c, metaActivityEpoch, 5)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	noisyID, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "noisy item", Body: "unique_noisy_stamp_token", Author: "t", Source: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanID, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "clean item", Body: "unique_clean_stamp_token", Author: "t", Source: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Rate(ctx, RateInput{ID: noisyID, SessionID: "s1", Verdict: VerdictNoisy}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Rate(ctx, RateInput{ID: noisyID, SessionID: "s2", Verdict: VerdictNoisy}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline recall (SessionStart) does not refresh last_used_epoch for either.
+	if err := e.stampRecalled(ctx, []RecallResult{
+		{Record: &Record{ID: noisyID}},
+		{Record: &Record{ID: cleanID}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Non-baseline recall refreshes cleanID, but NOT unverified noisyID.
+	if err := e.stampRecalled(ctx, []RecallResult{
+		{Record: &Record{ID: noisyID}},
+		{Record: &Record{ID: cleanID}},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	var noisyEpoch, cleanEpoch int64
+	var noisyCount, cleanCount int
+	if err := e.st.DB.QueryRow(`SELECT last_used_epoch, recall_count FROM memories WHERE id = ?`, noisyID).Scan(&noisyEpoch, &noisyCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.DB.QueryRow(`SELECT last_used_epoch, recall_count FROM memories WHERE id = ?`, cleanID).Scan(&cleanEpoch, &cleanCount); err != nil {
+		t.Fatal(err)
+	}
+	if noisyEpoch != 0 || noisyCount != 2 {
+		t.Fatalf("noisy: epoch=%d count=%d, want 0/2", noisyEpoch, noisyCount)
+	}
+	if cleanEpoch != 5 || cleanCount != 2 {
+		t.Fatalf("clean: epoch=%d count=%d, want 5/2", cleanEpoch, cleanCount)
+	}
+}
+
+func TestEvictToBudgetPenalizesNoisyAndHighImpression(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFake(time.UnixMilli(10_000_000))
+	e := newTestEngine(t, clk)
+
+	// Under budget -> evicts nothing.
+	verID, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "verified", Body: "sqlite wal checkpoint keeps readers unblocked across concurrent transactions", Author: "t", Source: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noisyID, _, _, err := e.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "noisy", Body: "always format markdown tables with aligned pipes in documentation", Author: "t", Source: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Rate(ctx, RateInput{ID: verID, SessionID: "s1", Verdict: VerdictVerified}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Rate(ctx, RateInput{ID: noisyID, SessionID: "s1", Verdict: VerdictNoisy}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Rate(ctx, RateInput{ID: noisyID, SessionID: "s2", Verdict: VerdictNoisy}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Under large budget: evicts nothing.
+	archived, _, _, err := e.evictToBudget(ctx, 1, 10000, false)
+	if err != nil || archived != 0 {
+		t.Fatalf("under budget archived=%d err=%v, want 0", archived, err)
+	}
+
+	// Over budget (budget = live - 1 -> room for 1 of the 2): noisy must be evicted before verified.
+	live, err := e.LiveTokens(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, _, _, err = e.evictToBudget(ctx, 1, live-1, false)
+	if err != nil || archived != 1 {
+		t.Fatalf("over budget archived=%d err=%v, want 1", archived, err)
+	}
+	verRec, _ := e.GetByID(ctx, verID)
+	noisyRec, _ := e.GetByID(ctx, noisyID)
+	if verRec.Status != "active" || noisyRec.Status != "archived" {
+		t.Fatalf("ver=%s noisy=%s, want active/archived", verRec.Status, noisyRec.Status)
 	}
 }

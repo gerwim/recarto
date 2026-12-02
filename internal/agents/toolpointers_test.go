@@ -53,7 +53,7 @@ func TestNoServerKeepsFactsDropsPointers(t *testing.T) {
 	indexWidgetBug(t, a)
 
 	hint := handle(t, a, Event{Kind: KindAugment, SessionID: "g", Pattern: "Widget"})
-	if !strings.Contains(hint, "widget.go:3") || !strings.Contains(hint, "Known bugs in this code:\n- ⚠ Widget overflow") {
+	if !strings.Contains(hint, "widget.go:3") || !strings.Contains(hint, "Known bugs in this code:\n- ⚠ [") || !strings.Contains(hint, "Widget overflow") {
 		t.Errorf("search hint lost its facts:\n%s", hint)
 	}
 	if strings.Contains(hint, "recarto MCP tool") || toolNamed.MatchString(hint) || len(hint) > hintMax {
@@ -66,7 +66,7 @@ func TestNoServerKeepsFactsDropsPointers(t *testing.T) {
 	record(t, a, memory.KindDoNotRepeat, "never inline beta", "big.go")
 	record(t, a, memory.KindTodo, "rename alpha", "big.go")
 	read := handle(t, a, Event{Kind: KindPostRead, SessionID: "r", FilePath: filepath.Join(dir, "big.go"), ReadFirst: 1, ReadLast: 20})
-	for _, want := range []string{"prior bug in big.go: alpha overflows", "do-not-repeat for big.go", "open todo for big.go"} {
+	for _, want := range []string{"prior bug in big.go: [", "alpha overflows", "do-not-repeat for big.go", "open todo for big.go"} {
 		if !strings.Contains(read, want) {
 			t.Errorf("read notes lack %q:\n%s", want, read)
 		}
@@ -187,7 +187,7 @@ func TestPointersNameTheRecartoServer(t *testing.T) {
 		"", nil,
 		graph.Architecture{Modules: []graph.Module{{Name: "internal", Files: 3, Symbols: 9}}}, "",
 		[]*memory.Record{{ID: "b1", Kind: memory.KindBug, Title: "reindex drops edges"}},
-		[]graph.Delta{{Path: "internal/x.go", QualifiedName: "X", Kind: "function", Change: "added"}}, 1, 1749340800000, 1500, nil)
+		[]graph.Delta{{Path: "internal/x.go", QualifiedName: "X", Kind: "function", Change: "added"}}, 1, 1749340800000, 1500, 0, nil)
 	assertNamesRecartoTools(t, "session start", block)
 
 	stop := func(session string, edits int64) Result {

@@ -28,6 +28,7 @@ func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byt
 	}
 	g := buildFileGraph(src, res)
 	hash := sha256hex(src)
+	anchorHash := NormalizedFileHash(src)
 	t := e.clk.Now()
 	now := t.UnixMilli()
 	edits, err := e.pendingEdits(worktree)
@@ -44,7 +45,7 @@ func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byt
 			return err
 		}
 		defer st.Close()
-		return e.writeFileGraph(ctx, c, st, worktree, path, lang, g, hash, mtime, size, stamp{at: now, seen: now, now: now})
+		return e.writeFileGraph(ctx, c, st, worktree, path, lang, g, hash, anchorHash, mtime, size, stamp{at: now, seen: now, now: now})
 	}); err != nil {
 		return err
 	}
@@ -142,9 +143,9 @@ func prepareWriteStmts(ctx context.Context, c store.Conn) (*writeStmts, error) {
 		return st
 	}
 	s.node = prep(`INSERT INTO nodes(id,file_id,kind,name,qualified_name,parent_name,signature,
-		   start_byte,end_byte,start_line,end_line)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-	s.nodeUpd = prep(`UPDATE nodes SET parent_name=?,signature=?,start_byte=?,end_byte=?,start_line=?,end_line=?
+		   start_byte,end_byte,start_line,end_line,body_hash)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+	s.nodeUpd = prep(`UPDATE nodes SET parent_name=?,signature=?,start_byte=?,end_byte=?,start_line=?,end_line=?,body_hash=?
 		 WHERE id=?`)
 	s.ftsRow = prep(`INSERT INTO node_fts_rows(node_id) VALUES (?)`)
 	// OR REPLACE: a mapping rowid may land on an orphaned FTS row (its node deleted
@@ -221,6 +222,7 @@ type fileGraph struct {
 type nodeRow struct {
 	id, kind, name, qn, parentName, signature string
 	startByte, endByte, startLine, endLine    int64
+	bodyHash                                  string
 	ftsName, ftsQN, ftsTri                    string
 }
 
@@ -308,7 +310,8 @@ func buildFileGraph(src []byte, res parse.Result) fileGraph {
 			signature: signatureOf(src, sigFrom, 200),
 			startByte: int64(s.StartByte), endByte: int64(s.EndByte),
 			startLine: int64(declLine), endLine: int64(s.EndLine),
-			ftsName: ftsName, ftsQN: ftsQN, ftsTri: s.Name + " " + qn,
+			bodyHash: s.BodyHash,
+			ftsName:  ftsName, ftsQN: ftsQN, ftsTri: s.Name + " " + qn,
 		})
 	}
 
@@ -370,7 +373,7 @@ func buildFileGraph(src []byte, res parse.Result) fileGraph {
 // ts.now is the files row's index time; its journal rows count at ts.at (see
 // insertDeltas).
 func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmts, worktree, path, lang string,
-	g fileGraph, hash string, mtime, size int64, ts stamp) error {
+	g fileGraph, hash, anchorHash string, mtime, size int64, ts stamp) error {
 	var kept map[string]bool
 	// Upsert the files row and obtain its id.
 	var fileID string
@@ -380,9 +383,9 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 	case errors.Is(err, sql.ErrNoRows):
 		fileID = ids.New()
 		if _, err := c.ExecContext(ctx,
-			`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at)
-			 VALUES (?,?,?,?,?,?,?,?)`,
-			fileID, worktree, path, lang, hash, mtime, size, ts.now); err != nil {
+			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,last_indexed_at)
+			 VALUES (?,?,?,?,?,?,?,?,?)`,
+			fileID, worktree, path, lang, hash, anchorHash, mtime, size, ts.now); err != nil {
 			return err
 		}
 		// A first index normally journals nothing (fresh-clone flood guard), but
@@ -436,8 +439,8 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 			}
 		}
 		if _, err := c.ExecContext(ctx,
-			`UPDATE files SET language=?,content_hash=?,mtime=?,size=?,last_indexed_at=? WHERE id=?`,
-			lang, hash, mtime, size, ts.now, fileID); err != nil {
+			`UPDATE files SET language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,last_indexed_at=? WHERE id=?`,
+			lang, hash, anchorHash, mtime, size, ts.now, fileID); err != nil {
 			return err
 		}
 	}
@@ -446,14 +449,14 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		n := &g.nodes[i]
 		if kept[n.id] {
 			if _, err := st.nodeUpd.ExecContext(ctx, n.parentName, n.signature,
-				n.startByte, n.endByte, n.startLine, n.endLine, n.id); err != nil {
+				n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash, n.id); err != nil {
 				return err
 			}
 			continue
 		}
 		if _, err := st.node.ExecContext(ctx,
 			n.id, fileID, n.kind, n.name, n.qn, n.parentName, n.signature,
-			n.startByte, n.endByte, n.startLine, n.endLine); err != nil {
+			n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash); err != nil {
 			return err
 		}
 		result, err := st.ftsRow.ExecContext(ctx, n.id)

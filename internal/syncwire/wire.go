@@ -7,8 +7,17 @@ package syncwire
 
 // Ref is a structural reference attached to a memory (mirrors memory.Ref).
 type Ref struct {
-	Type  string `json:"type"`
-	Value string `json:"value"`
+	Type       string `json:"type"`
+	Value      string `json:"value"`
+	AnchorHash string `json:"anchor_hash,omitempty"`
+}
+
+// Vote is one session's latest feedback entry for a memory on the wire.
+type Vote struct {
+	SessionID string `json:"session_id"`
+	Verdict   string `json:"verdict"`
+	Reason    string `json:"reason,omitempty"`
+	At        int64  `json:"at"`
 }
 
 // Record is one memory row on the wire. It is a superset of the fields
@@ -33,6 +42,9 @@ type Record struct {
 	Pinned             bool           `json:"pinned,omitempty"`
 	Status             string         `json:"status,omitempty"`
 	SupersededBy       string         `json:"superseded_by,omitempty"`
+	SupersedesID       string         `json:"supersedes_id,omitempty"`
+	Votes              []Vote         `json:"votes,omitempty"`
+	DisputeArchived    bool           `json:"dispute_archived,omitempty"`
 	Extra              map[string]any `json:"extra,omitempty"`
 	CreatedAt          int64          `json:"created_at"`
 	UpdatedAt          int64          `json:"updated_at"`

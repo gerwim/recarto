@@ -63,6 +63,9 @@ func TestInstallRepoScopeAndIdempotency(t *testing.T) {
 	if len(tools) != len(wantEager) {
 		t.Fatalf("tools len = %d, want %d: %v", len(tools), len(wantEager), tools)
 	}
+	if tools["rate_memory"] != nil {
+		t.Errorf("rate_memory should stay lazy (absent from eager tools)")
+	}
 	for _, name := range wantEager {
 		entry := tools[name].(map[string]any)
 		if entry["eager"] != true {

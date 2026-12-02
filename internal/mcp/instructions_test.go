@@ -72,11 +72,14 @@ func TestServerInstructionsNameOnlyRegisteredTools(t *testing.T) {
 				t.Errorf("names a tool before saying it is a tool of the recarto MCP server:\n%s", instr)
 			}
 			if tc.f == nil {
-				for _, n := range []string{"recall_memory", "record_memory", "search_graph", "get_code_snippet"} {
+				for _, n := range []string{"recall_memory", "record_memory", "rate_memory", "search_graph", "get_code_snippet"} {
 					if !strings.Contains(instr, n) {
 						t.Errorf("all on: %s not named:\n%s", n, instr)
 					}
 				}
+			}
+			if tc.name == "memory-tools off" && strings.Contains(instr, "rate_memory") {
+				t.Errorf("memory-tools off still names rate_memory:\n%s", instr)
 			}
 			if tc.name == "every tool off" && (len(named) > 0 || strings.Contains(instr, "MCP server")) {
 				t.Errorf("with every tool off the text still points at tools:\n%s", instr)

@@ -643,3 +643,135 @@ func TestRecentBugsNegativeLimitReturnsAll(t *testing.T) {
 		t.Fatalf("got %d bugs, %v; want 7", len(bugs), err)
 	}
 }
+
+func TestTrustFactorRanking(t *testing.T) {
+	if got := trustFactor(&Record{Kind: KindLearning}); got != 1.0 {
+		t.Fatalf("neutral trustFactor = %v, want 1.0", got)
+	}
+
+	// Verified boost <= +20%.
+	v1 := trustFactor(&Record{Kind: KindLearning, UpvoteCount: 1})
+	v100 := trustFactor(&Record{Kind: KindLearning, UpvoteCount: 100})
+	if v1 <= 1.0 || v100 > 1.200001 {
+		t.Fatalf("verified boost out of bounds: v1=%v v100=%v", v1, v100)
+	}
+
+	// Noise penalty <= -15%, works even when RecallCount == 0.
+	nFresh := trustFactor(&Record{Kind: KindLearning, NoiseCount: 3, RecallCount: 0})
+	nMax := trustFactor(&Record{Kind: KindLearning, NoiseCount: 100, RecallCount: 0})
+	if nFresh >= 1.0 || nMax < 0.849999 {
+		t.Fatalf("noise penalty out of bounds: nFresh=%v nMax=%v", nFresh, nMax)
+	}
+
+	// Ignored-impression drag (-8%) applies to non-pinned learning/decision with recall_count >= 15 and upvote_count == 0,
+	// and does NOT apply to preference, do_not_repeat, or pinned rows.
+	dragLearn := trustFactor(&Record{Kind: KindLearning, RecallCount: 15})
+	dragDec := trustFactor(&Record{Kind: KindDecision, RecallCount: 20})
+	if dragLearn != 0.92 || dragDec != 0.92 {
+		t.Fatalf("ignored drag = %v / %v, want 0.92", dragLearn, dragDec)
+	}
+	for _, exempt := range []*Record{
+		{Kind: KindPreference, RecallCount: 20},
+		{Kind: KindDoNotRepeat, RecallCount: 20},
+		{Kind: KindLearning, Pinned: true, RecallCount: 20},
+		{Kind: KindLearning, RecallCount: 20, UpvoteCount: 1},
+	} {
+		if got := trustFactor(exempt); got < 1.0 {
+			t.Fatalf("exempt record %+v got penalized: %v", exempt, got)
+		}
+	}
+
+	// Active dispute multiplies by 0.35.
+	disp := trustFactor(&Record{Kind: KindLearning, ActiveDisputeCount: 1})
+	if disp != 0.35 {
+		t.Fatalf("dispute factor = %v, want 0.35", disp)
+	}
+}
+
+func TestBaselineDefersAnchoredLearnings(t *testing.T) {
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(10_000_000)))
+	ctx := context.Background()
+
+	record := func(nm NewMemory) string {
+		t.Helper()
+		id, _, _, err := e.Record(ctx, nm)
+		if err != nil {
+			t.Fatalf("Record(%q): %v", nm.Title, err)
+		}
+		return id
+	}
+
+	// Deferred: non-pinned file-anchored and symbol-anchored learnings.
+	deferredFile := record(NewMemory{
+		Kind: KindLearning, Title: "deferred file learning", Body: "file specific detail xq1",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	deferredSym := record(NewMemory{
+		Kind: KindLearning, Title: "deferred symbol learning", Body: "symbol specific detail xq2",
+		Refs: []Ref{{Type: RefSymbol, Value: "Helper"}},
+	})
+
+	// Kept: pinned file-anchored learning, unanchored learning, tag-only learning,
+	// preference, do_not_repeat, anchored decision, and open todo.
+	keptPinned := record(NewMemory{
+		Kind: KindLearning, Title: "pinned learning", Body: "important pinned learning xq3", Pinned: true,
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptUnanchored := record(NewMemory{
+		Kind: KindLearning, Title: "unanchored learning", Body: "repo wide learning xq4",
+	})
+	keptTagOnly := record(NewMemory{
+		Kind: KindLearning, Title: "tag-only learning", Body: "tagged learning xq5",
+		Refs: []Ref{{Type: RefTag, Value: "perf"}},
+	})
+	keptPref := record(NewMemory{
+		Kind: KindPreference, Title: "pref", Body: "style preference xq6",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptDNR := record(NewMemory{
+		Kind: KindDoNotRepeat, Title: "dnr", Body: "never do this xq7",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptDec := record(NewMemory{
+		Kind: KindDecision, Title: "decision", Body: "settled architecture xq8",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptTodo := record(NewMemory{
+		Kind: KindTodo, Title: "todo", Body: "open work item xq9",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+
+	set, err := e.Recall(ctx, RecallQuery{Baseline: true, TokenBudget: 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, r := range set.Results {
+		got[r.Record.ID] = true
+	}
+	for _, id := range []string{deferredFile, deferredSym} {
+		if got[id] {
+			t.Errorf("baseline recall unexpectedly included deferred anchored learning %s", id)
+		}
+	}
+	for _, id := range []string{keptPinned, keptUnanchored, keptTagOnly, keptPref, keptDNR, keptDec, keptTodo} {
+		if !got[id] {
+			t.Errorf("baseline recall omitted %s", id)
+		}
+	}
+
+	// Non-baseline recall still surfaces the deferred anchored learnings.
+	qSet, err := e.Recall(ctx, RecallQuery{TaskHint: "file specific detail xq1", Files: []string{"a.go"}, TokenBudget: 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDeferred := false
+	for _, r := range qSet.Results {
+		if r.Record.ID == deferredFile {
+			foundDeferred = true
+		}
+	}
+	if !foundDeferred {
+		t.Errorf("non-baseline recall did not find deferred file-anchored learning")
+	}
+}

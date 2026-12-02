@@ -34,3 +34,63 @@ func TestNewIsTimeOrdered(t *testing.T) {
 		}
 	}
 }
+
+func TestShort(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"m1", "m1"},
+		{"M1-AB", "m1ab"},
+		{"019f2cd8-ebcd-7abf-90ea-b1fede977d31", "de977d31"},
+		{"019F2CD8-EBCD-7ABF-90EA-B1FEDE977D31", "de977d31"},
+	}
+	for _, tc := range cases {
+		if got := Short(tc.in); got != tc.want {
+			t.Errorf("Short(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestUnwrapAndParseShort(t *testing.T) {
+	if got := Unwrap("  [A1B2C3D4]  "); got != "A1B2C3D4" {
+		t.Fatalf("Unwrap = %q, want A1B2C3D4", got)
+	}
+	if got := Unwrap("a1b2c3"); got != "a1b2c3" {
+		t.Fatalf("Unwrap = %q, want a1b2c3", got)
+	}
+
+	valid := []struct {
+		raw, wantHex, wantCanon string
+	}{
+		{"[A1B2C3D4]", "a1b2c3d4", "a1b2c3d4"},
+		{"a1b2c3", "a1b2c3", "a1b2c3"},
+		{"019f2cd8-ebcd", "019f2cd8ebcd", "019f2cd8-ebcd"},
+		{"  [019f2cd8-ebcd-7abf-90ea-b1fede977d31] ", "019f2cd8ebcd7abf90eab1fede977d31", "019f2cd8-ebcd-7abf-90ea-b1fede977d31"},
+	}
+	for _, tc := range valid {
+		hex, canon, ok := ParseShort(tc.raw)
+		if !ok || hex != tc.wantHex || canon != tc.wantCanon {
+			t.Errorf("ParseShort(%q) = (%q, %q, %v), want (%q, %q, true)", tc.raw, hex, canon, ok, tc.wantHex, tc.wantCanon)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"[]",
+		"a1b2c",
+		"[a1b2c]",
+		"missing",
+		"%abcde%",
+		"_abcdef",
+		"-abcdef",
+		"abcdef-",
+		"abc--def",
+		"019f2cd8ebcd7abf90eab1fede977d310", // 33 hex chars
+	}
+	for _, raw := range invalid {
+		if _, _, ok := ParseShort(raw); ok {
+			t.Errorf("ParseShort(%q) = ok, want false", raw)
+		}
+	}
+}

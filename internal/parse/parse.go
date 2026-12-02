@@ -24,6 +24,7 @@ type Symbol struct {
 	// search) want the line that names it.
 	NameByte uint
 	NameLine uint // 1-based
+	BodyHash string
 }
 
 // Edge is a reference (call/import/extends/implements) anchored at a byte offset
@@ -54,6 +55,63 @@ type Result struct {
 // countNamedChildrenOfKind counts p's named children of one kind. Comments are
 // named nodes in the Go grammar, so a bare NamedChildCount over a grouped
 // `type ( … )` block would miscount; filtering by kind is exact.
+func widenDefinition(lang, defKind, name string, defNode *sitter.Node, sb, eb, sl, el uint, py *pyFile) (string, uint, uint, uint, uint, []*sitter.Node) {
+	var hashNodes []*sitter.Node
+	if defNode != nil {
+		hashNodes = []*sitter.Node{defNode}
+	}
+	// A Go type capture is the type_spec, whose span starts at the identifier —
+	// the `type` keyword lives on the parent type_declaration. Widen single-spec
+	// declarations to the parent so the snippet is byte-exact source; grouped
+	// `type ( A …; B … )` blocks keep per-spec spans so each name stays a
+	// distinct location.
+	if lang == "go" && defKind == "type" && defNode != nil {
+		if p := defNode.Parent(); p != nil && p.Kind() == "type_declaration" &&
+			countNamedChildrenOfKind(p, "type_spec") == 1 {
+			sb, eb = p.StartByte(), p.EndByte()
+			sl, el = p.StartPosition().Row+1, p.EndPosition().Row+1
+			hashNodes = []*sitter.Node{p}
+		}
+	}
+	// Rust attributes (#[derive(..)], #[test]) precede their item as
+	// siblings rather than nesting in it like a C# attribute list. Widen the
+	// span over them so snippets show them and annotation edges land on the
+	// item; comments between attribute and item are stepped over.
+	if lang == "rust" && defNode != nil {
+		var attrs []*sitter.Node
+		for p := defNode.PrevNamedSibling(); p != nil; p = p.PrevNamedSibling() {
+			if k := p.Kind(); k == "attribute_item" {
+				sb, sl = p.StartByte(), p.StartPosition().Row+1
+				attrs = append(attrs, p)
+			} else if k != "line_comment" && k != "block_comment" {
+				break
+			}
+		}
+		if len(attrs) > 0 {
+			hashNodes = make([]*sitter.Node, 0, len(attrs)+1)
+			for i := len(attrs) - 1; i >= 0; i-- {
+				hashNodes = append(hashNodes, attrs[i])
+			}
+			hashNodes = append(hashNodes, defNode)
+		}
+	}
+	if lang == "python" && defNode != nil {
+		// Decorators wrap the def/class in a decorated_definition instead of
+		// nesting in it; widen the span over them for the same reason as Rust's.
+		if p := defNode.Parent(); p != nil && p.Kind() == "decorated_definition" {
+			sb, sl = p.StartByte(), p.StartPosition().Row+1
+			hashNodes = []*sitter.Node{p}
+		}
+		if defKind == "function" && pyMethodClass(defNode) != nil {
+			defKind = "method"
+		}
+		if defKind == "class" { // a base named after it means this class, once its statement ran
+			py.names[name] = append(py.names[name], pyBinding{scope: pyBindScope(defNode), at: defNode.EndByte(), class: true})
+		}
+	}
+	return defKind, sb, eb, sl, el, hashNodes
+}
+
 func countNamedChildrenOfKind(p *sitter.Node, kind string) int {
 	n := 0
 	for i := uint(0); i < p.NamedChildCount(); i++ {
@@ -267,48 +325,13 @@ func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
 		}
 		switch {
 		case defKind != "" && name != "":
-			// A Go type capture is the type_spec, whose span starts at the identifier —
-			// the `type` keyword lives on the parent type_declaration. Widen single-spec
-			// declarations to the parent so the snippet is byte-exact source; grouped
-			// `type ( A …; B … )` blocks keep per-spec spans so each name stays a
-			// distinct location.
-			if lang == "go" && defKind == "type" && defNode != nil {
-				if p := defNode.Parent(); p != nil && p.Kind() == "type_declaration" &&
-					countNamedChildrenOfKind(p, "type_spec") == 1 {
-					sb, eb = p.StartByte(), p.EndByte()
-					sl, el = p.StartPosition().Row+1, p.EndPosition().Row+1
-				}
-			}
-			// Rust attributes (#[derive(..)], #[test]) precede their item as
-			// siblings rather than nesting in it like a C# attribute list. Widen the
-			// span over them so snippets show them and annotation edges land on the
-			// item; comments between attribute and item are stepped over.
-			if lang == "rust" && defNode != nil {
-				for p := defNode.PrevNamedSibling(); p != nil; p = p.PrevNamedSibling() {
-					if k := p.Kind(); k == "attribute_item" {
-						sb, sl = p.StartByte(), p.StartPosition().Row+1
-					} else if k != "line_comment" && k != "block_comment" {
-						break
-					}
-				}
-			}
-			if lang == "python" && defNode != nil {
-				// Decorators wrap the def/class in a decorated_definition instead of
-				// nesting in it; widen the span over them for the same reason as Rust's.
-				if p := defNode.Parent(); p != nil && p.Kind() == "decorated_definition" {
-					sb, sl = p.StartByte(), p.StartPosition().Row+1
-				}
-				if defKind == "function" && pyMethodClass(defNode) != nil {
-					defKind = "method"
-				}
-				if defKind == "class" { // a base named after it means this class, once its statement ran
-					py.names[name] = append(py.names[name], pyBinding{scope: pyBindScope(defNode), at: defNode.EndByte(), class: true})
-				}
-			}
+			var hashNodes []*sitter.Node
+			defKind, sb, eb, sl, el, hashNodes = widenDefinition(lang, defKind, name, defNode, sb, eb, sl, el, &py)
 			res.Symbols = append(res.Symbols, Symbol{
 				Kind: defKind, Name: name, QualifiedName: name, RecvType: recvType,
 				StartByte: sb, EndByte: eb, StartLine: sl, EndLine: el,
 				NameByte: nameByte, NameLine: nameLine,
+				BodyHash: hashSymbolNodes(lang, hashNodes, src),
 			})
 			if recvType != "" && recvName != "" {
 				res.Bindings = append(res.Bindings,
