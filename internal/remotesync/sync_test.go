@@ -513,15 +513,15 @@ func TestMicroVMDisputeConvergenceAndBootstrap(t *testing.T) {
 }
 
 func TestAnchorHashSyncAcrossFreshMicroVMAndReverify(t *testing.T) {
-	httpClient := newSharedServer(t)
+	httpClient := newInProcessServer(t)
 	repoKey := "repo-anchor-sync"
 	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
 
-	// Use a lightweight inline resolver implementing memory.RefResolver.
-	resA := &testAnchorResolver{hashes: map[string]string{"Svc.Run": "aaaa1111aaaa1111"}}
-	resB := &testAnchorResolver{hashes: map[string]string{"Svc.Run": "bbbb2222bbbb2222"}}
+	resA := &testAnchorResolver{hashes: map[string]string{"Svc.Run": "ffff1111ffff1111"}}
+	resB := &testAnchorResolver{hashes: map[string]string{"Svc.Run": "1111222211112222"}}
 
-	mA := newMachine(t)
+	mA := newFakeMachine(t, clk)
 	mA.eng.SetRefResolver(resA)
 	syncA := mA.syncer(t, httpClient, repoKey)
 
@@ -538,9 +538,12 @@ func TestAnchorHashSyncAcrossFreshMicroVMAndReverify(t *testing.T) {
 	if err := syncA.Push(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if err := syncA.Pull(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// Fresh microVM (Machine B) pulls from server and has modified code.
-	mB := newMachine(t)
+	mB := newFakeMachine(t, clk)
 	mB.eng.SetRefResolver(resB)
 	syncB := mB.syncer(t, httpClient, repoKey)
 	if err := syncB.Pull(ctx); err != nil {
@@ -550,14 +553,15 @@ func TestAnchorHashSyncAcrossFreshMicroVMAndReverify(t *testing.T) {
 	if err != nil || recB == nil {
 		t.Fatalf("Machine B GetByID: %+v, err=%v", recB, err)
 	}
-	if len(recB.Refs) != 1 || recB.Refs[0].AnchorHash != "aaaa1111aaaa1111" {
+	if len(recB.Refs) != 1 || recB.Refs[0].AnchorHash != "ffff1111ffff1111" {
 		t.Fatalf("Machine B did not retain synced anchor_hash: %+v", recB.Refs)
 	}
 	if _, drifted, err := mB.eng.EvaluateRefs(ctx, "/wtB", recB); err != nil || len(drifted) != 1 || drifted[0].Value != "Svc.Run" {
 		t.Fatalf("Machine B did not detect drift immediately: drifted=%v err=%v", drifted, err)
 	}
 
-	// Machine B re-verifies and pushes refreshed anchor_hash back through server.
+	// Machine B re-verifies at a newer timestamp and pushes refreshed anchor_hash back through server.
+	clk.Advance(time.Minute)
 	if _, err := mB.eng.Rate(ctx, memory.RateInput{
 		ID: id, SessionID: "vmB-sess", Verdict: memory.VerdictVerified, Worktree: "/wtB",
 	}); err != nil {
@@ -571,9 +575,15 @@ func TestAnchorHashSyncAcrossFreshMicroVMAndReverify(t *testing.T) {
 	if err := syncA.Pull(ctx); err != nil {
 		t.Fatal(err)
 	}
-	recA, _ := mA.eng.GetByID(ctx, id)
-	if recA.Refs[0].AnchorHash != "bbbb2222bbbb2222" {
+	recA, err := mA.eng.GetByID(ctx, id)
+	if err != nil || recA == nil {
+		t.Fatalf("Machine A GetByID: %+v, err=%v", recA, err)
+	}
+	if len(recA.Refs) != 1 || recA.Refs[0].AnchorHash != "1111222211112222" {
 		t.Fatalf("Machine A did not receive refreshed anchor_hash: %+v", recA.Refs)
+	}
+	if recA.LastVerifiedAt != clk.Now().UnixMilli() {
+		t.Fatalf("Machine A LastVerifiedAt = %d, want %d", recA.LastVerifiedAt, clk.Now().UnixMilli())
 	}
 }
 
