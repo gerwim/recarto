@@ -62,7 +62,9 @@ func Remember(ctx context.Context, a *app.App, w io.Writer, args []string) error
 	fmt.Fprintf(w, "%s %s %s\n", verb, kind, id)
 	for i, c := range conflicts {
 		if i == 0 {
-			fmt.Fprintln(w, "may contradict existing memories — review:")
+			if _, err := fmt.Fprintln(w, "may contradict existing memories — review:"); err != nil {
+				return err
+			}
 		}
 		title := c.Title
 		if title == "" {
@@ -71,7 +73,8 @@ func Remember(ctx context.Context, a *app.App, w io.Writer, args []string) error
 		fmt.Fprintf(w, "• %s  %q (%s): %s\n", c.ID, title, c.Reason, c.Snippet)
 	}
 	if len(conflicts) > 0 {
-		fmt.Fprintln(w, "(if superseded: recarto forget <id>)")
+		_, err := fmt.Fprintln(w, "(if superseded: recarto forget <id>)")
+		return err
 	}
 	return nil
 }
