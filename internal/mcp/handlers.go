@@ -113,31 +113,39 @@ func resolveSupersedesID(ctx context.Context, a *app.App, in RecordMemoryInput, 
 	return in.SupersedesID, nil
 }
 
-func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+func validateRecordInput(a *app.App, in RecordMemoryInput) (memory.Kind, error) {
 	kind := memory.Kind(in.Kind)
 	if !kind.Valid() {
-		return RecordMemoryOutput{}, fmt.Errorf("invalid kind %q", in.Kind)
+		return "", fmt.Errorf("invalid kind %q", in.Kind)
 	}
 	if kind == memory.KindFeedback {
-		return RecordMemoryOutput{}, fmt.Errorf(feedbackKindErr, in.Kind)
+		return "", fmt.Errorf(feedbackKindErr, in.Kind)
 	}
 	if kind == memory.KindTodo && !a.Features.On(features.Todos) {
-		return RecordMemoryOutput{}, fmt.Errorf("todos are off in the Recarto config (recarto config)")
+		return "", fmt.Errorf("todos are off in the Recarto config (recarto config)")
 	}
 	if in.Body == "" {
-		return RecordMemoryOutput{}, fmt.Errorf("body is required")
+		return "", fmt.Errorf("body is required")
 	}
 	if in.Repo != "" && in.Scope == scopeWorkspace {
-		return RecordMemoryOutput{}, fmt.Errorf("repo and scope=workspace are mutually exclusive")
+		return "", fmt.Errorf("repo and scope=workspace are mutually exclusive")
 	}
 	switch in.Scope {
 	case "", scopeRepo:
 	case scopeWorkspace:
 		if a.Workspace == nil {
-			return RecordMemoryOutput{}, fmt.Errorf("scope %q requires a configured workspace (set %s)", in.Scope, "RECARTO_WORKSPACE")
+			return "", fmt.Errorf("scope %q requires a configured workspace (set %s)", in.Scope, "RECARTO_WORKSPACE")
 		}
 	default:
-		return RecordMemoryOutput{}, fmt.Errorf("invalid scope %q (repo or workspace)", in.Scope)
+		return "", fmt.Errorf("invalid scope %q (repo or workspace)", in.Scope)
+	}
+	return kind, nil
+}
+
+func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+	kind, err := validateRecordInput(a, in)
+	if err != nil {
+		return RecordMemoryOutput{}, err
 	}
 	eng := a.Engine
 	branch := a.Git.Branch

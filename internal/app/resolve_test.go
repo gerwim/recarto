@@ -34,7 +34,7 @@ func TestResolveMemoryIDCrossStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 
 	idPrimary, _, _, err := a.Engine.Record(ctx, memory.NewMemory{Kind: memory.KindLearning, Body: "primary memory unique one"})
 	if err != nil {
