@@ -47,29 +47,37 @@ type tier1Rule struct {
 	extraCheck      func(text string, loc []int) bool
 }
 
+// Match complete ${...} placeholders as a single atom so closing '}' delimiters
+// outside placeholders still terminate extraction without truncating templates.
+const unquotedTokenPattern = `(?:\$\{[A-Za-z0-9_.:-]+\}|[^\s"'\x60,;)}\]])+`
+
 var (
-	rePEM         = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
-	reGitHub      = regexp.MustCompile(`\b(ghp_|gho_|ghu_|ghs_)[A-Za-z0-9]{16,}\b`)
-	reGitHubPAT   = regexp.MustCompile(`\b(github_pat_)[A-Za-z0-9_]{16,}\b`)
-	reAWS         = regexp.MustCompile(`\b(AKIA|ASIA)[A-Z0-9]{16}\b`)
-	reStripeLive  = regexp.MustCompile(`\b(sk_live_)[A-Za-z0-9]{16,}\b`)
-	reStripeRestr = regexp.MustCompile(`\b(rk_live_)[A-Za-z0-9]{16,}\b`)
-	reStripeWhsec = regexp.MustCompile(`\b(whsec_)[A-Za-z0-9]{16,}\b`)
-	reSlack       = regexp.MustCompile(`(xox[baprs]-)[A-Za-z0-9-]{10,}`)
-	reAnthropic   = regexp.MustCompile(`(sk-ant-)[A-Za-z0-9_-]{16,}`)
-	reOpenAIProj  = regexp.MustCompile(`(sk-proj-)[A-Za-z0-9_-]{16,}`)
-	reLLMKey      = regexp.MustCompile(`(sk-)[A-Za-z0-9]{20,}`)
-	reJWT         = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}`)
-	reBasicAuth   = regexp.MustCompile(`(?i)https?://([^\s/@:"'\x60]+):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)`)
-	reBearer      = regexp.MustCompile(`(?i)\bAuthorization["']?\s*:\s*["']?Bearer\s+([^\s"'\x60,;)}\]]+)`)
+	rePEM              = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	reGitHub           = regexp.MustCompile(`\b(ghp_|gho_|ghu_|ghs_)[A-Za-z0-9]{16,}\b`)
+	reGitHubPAT        = regexp.MustCompile(`\b(github_pat_)[A-Za-z0-9_]{16,}\b`)
+	reAWS              = regexp.MustCompile(`\b(AKIA|ASIA)[A-Z0-9]{16}\b`)
+	reStripeLive       = regexp.MustCompile(`\b(sk_live_)[A-Za-z0-9]{16,}\b`)
+	reStripeRestr      = regexp.MustCompile(`\b(rk_live_)[A-Za-z0-9]{16,}\b`)
+	reStripeWhsec      = regexp.MustCompile(`\b(whsec_)[A-Za-z0-9]{16,}\b`)
+	reSlack            = regexp.MustCompile(`(xox[baprs]-)[A-Za-z0-9-]{10,}`)
+	reAnthropic        = regexp.MustCompile(`(sk-ant-)[A-Za-z0-9_-]{16,}`)
+	reOpenAIProj       = regexp.MustCompile(`(sk-proj-)[A-Za-z0-9_-]{16,}`)
+	reLLMKey           = regexp.MustCompile(`(sk-)[A-Za-z0-9]{20,}`)
+	reJWT              = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}`)
+	reBasicAuth        = regexp.MustCompile(`(?i)https?://([^\s/@:"'\x60]+):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)`)
+	reAnySchemeAuthURL = regexp.MustCompile(`(?i)\b[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)?://([^\s/@:"'\x60]*):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)`)
+	reFullAuthURL      = regexp.MustCompile(`^(?i)[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)?://([^\s/@:"'\x60]*):([^\s/@"'\x60]+)@([^\s/?#:"'\x60]+)(?:[:/?#][^\s"'\x60]*)?$`)
+	reBearer           = regexp.MustCompile(`(?i)\bAuthorization["']?\s*:\s*["']?Bearer\s+(` + unquotedTokenPattern + `)`)
 
 	reTier2Key      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)["'\x60]?`)
 	reTier2FullKey  = regexp.MustCompile(`(?i)^[A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|connection[_-]?string)$`)
-	reTier2Assigned = regexp.MustCompile(`^[ \t]*(?::=|=|:)[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|((?:\$\{[A-Za-z0-9_.:-]+\}|[^\s"'\x60,;)}\]])+))`)
+	reTier2Assigned = regexp.MustCompile(`^[ \t]*(?::=|=|:)[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|(` + unquotedTokenPattern + `))`)
 	reTier2Quoted   = regexp.MustCompile(`^[ \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60)`)
 
-	reAnglePlaceholder = regexp.MustCompile(`<[A-Za-z0-9_.-]{2,}>`)
-	reTmplPlaceholder  = regexp.MustCompile(`\$\{[A-Za-z0-9_.:-]+\}`)
+	reAnglePlaceholder      = regexp.MustCompile(`<[A-Za-z0-9_.-]{2,}>`)
+	reTmplPlaceholder       = regexp.MustCompile(`\$\{[A-Za-z0-9_.:-]+\}`)
+	reExactAnglePlaceholder = regexp.MustCompile(`^<[A-Za-z0-9_.-]{2,}>$`)
+	reExactTmplPlaceholder  = regexp.MustCompile(`^\$\{[A-Za-z0-9_.:-]+\}$`)
 )
 
 func isTokenCharDash(b byte) bool {
@@ -78,10 +86,6 @@ func isTokenCharDash(b byte) bool {
 
 func isTokenCharAlnum(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-}
-
-func isJWTChar(b byte) bool {
-	return isTokenCharDash(b) || b == '.'
 }
 
 func dashTokenBoundary(text string, start, end int) bool {
@@ -99,16 +103,6 @@ func llmKeyBoundary(text string, start, end int) bool {
 		return false
 	}
 	if end < len(text) && isTokenCharAlnum(text[end]) {
-		return false
-	}
-	return true
-}
-
-func jwtBoundary(text string, start, end int) bool {
-	if start > 0 && isJWTChar(text[start-1]) {
-		return false
-	}
-	if end < len(text) && isJWTChar(text[end]) {
 		return false
 	}
 	return true
@@ -199,7 +193,7 @@ var tier1Rules = []tier1Rule{
 		re:              reJWT,
 		staticPrefix:    func([]string) string { return "eyJ..." },
 		skipAllowlisted: true,
-		boundary:        jwtBoundary,
+		boundary:        dashTokenBoundary,
 	},
 }
 
@@ -466,10 +460,24 @@ func isHighEntropySecret(val string) bool {
 	if len(val) < 20 {
 		return false
 	}
-	if isAllowlistedCandidate(val) {
-		return false
+	if m := reFullAuthURL.FindStringSubmatch(val); m != nil {
+		// Judge credential URLs by host and password only so placeholder words
+		// in non-reserved domains or paths cannot exempt a real password.
+		if isPlaceholderHost(m[3]) || isPlaceholderPassword(m[2]) {
+			return false
+		}
+		return hasMixedClasses(val) && shannonEntropy(val) >= 3.8
 	}
-	if isPlaceholderURL(val) {
+	// Do not let substring allowlisting exempt a non-placeholder credential URL
+	// embedded inside a larger quoted value.
+	hasRealAuthURL := false
+	for _, m := range reAnySchemeAuthURL.FindAllStringSubmatch(val, -1) {
+		if !isPlaceholderHost(m[3]) && !isPlaceholderPassword(m[2]) {
+			hasRealAuthURL = true
+			break
+		}
+	}
+	if !hasRealAuthURL && isAllowlistedCandidate(val) {
 		return false
 	}
 	if !hasMixedClasses(val) {
@@ -539,14 +547,20 @@ func isAllowlistedCandidate(candidate string) bool {
 }
 
 func isPlaceholderHost(host string) bool {
-	lower := strings.ToLower(host)
-	if lower == "example.com" || lower == "example.org" || lower == "example.net" || lower == "example" || lower == "host" {
+	if reExactAnglePlaceholder.MatchString(host) || reExactTmplPlaceholder.MatchString(host) {
 		return true
 	}
-	if strings.HasSuffix(lower, ".example.com") || strings.HasSuffix(lower, ".example.org") || strings.HasSuffix(lower, ".example.net") {
+	// Strip a single trailing dot for DNS FQDNs and sentence-ending periods.
+	lower := strings.ToLower(strings.TrimSuffix(host, "."))
+	switch lower {
+	case "example.com", "example.org", "example.net", "example",
+		"host", "hostname", "placeholder", "redacted", "changeme":
 		return true
 	}
-	return isAllowlistedCandidate(host)
+	return strings.HasSuffix(lower, ".example.com") ||
+		strings.HasSuffix(lower, ".example.org") ||
+		strings.HasSuffix(lower, ".example.net") ||
+		strings.HasSuffix(lower, ".example")
 }
 
 func isPlaceholderPassword(pass string) bool {
@@ -564,12 +578,4 @@ func isPlaceholderPassword(pass string) bool {
 		}
 	}
 	return len(pass) > 0
-}
-
-func isPlaceholderURL(val string) bool {
-	m := reBasicAuth.FindStringSubmatch(val)
-	if m == nil {
-		return false
-	}
-	return isPlaceholderHost(m[3]) || isPlaceholderPassword(m[2])
 }

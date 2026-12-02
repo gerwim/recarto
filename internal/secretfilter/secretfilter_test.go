@@ -223,6 +223,34 @@ func TestTier1Rules(t *testing.T) {
 			wantHidden: "AbCdEfGhIjKlMnOpQrSt" + "UvWxYz012345-",
 		},
 		{
+			name:       "jwt_sentence_period",
+			text:       "The previous token was eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c.",
+			rule:       "jwt",
+			prefix:     "eyJ...",
+			wantHidden: "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_" + "adQssw5c",
+		},
+		{
+			name:       "jwt_ellipsis",
+			text:       "token eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c...",
+			rule:       "jwt",
+			prefix:     "eyJ...",
+			wantHidden: "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_" + "adQssw5c",
+		},
+		{
+			name:       "jwt_prose_next_sentence",
+			text:       "Token was eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c. Rotate immediately.",
+			rule:       "jwt",
+			prefix:     "eyJ...",
+			wantHidden: "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_" + "adQssw5c",
+		},
+		{
+			name:       "jwt_trailing_dash_period",
+			text:       "Rotated eyJ" + "hbGciOiJIUzM4NCJ9." + "eyJzdWIiOiJhYmNkZWYifQ." + "AbCdEfGhIjKlMnOpQrStUvWxYz012345-.",
+			rule:       "jwt",
+			prefix:     "eyJ...",
+			wantHidden: "AbCdEfGhIjKlMnOpQrSt" + "UvWxYz012345-",
+		},
+		{
 			name:       "basic_auth_https",
 			text:       "connect to https://admin:" + "SuperSecretPass99@db.internal.corp/app",
 			rule:       "basic_auth_url",
@@ -254,8 +282,10 @@ func TestTier1Rules(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckText("body", tc.text)
-			assertRejected(t, err, "body", tc.rule, tc.prefix, tc.wantHidden)
+			for _, field := range []string{"body", "reason"} {
+				err := CheckText(field, tc.text)
+				assertRejected(t, err, field, tc.rule, tc.prefix, tc.wantHidden)
+			}
 		})
 	}
 }
@@ -269,6 +299,7 @@ func TestTier1SafeCases(t *testing.T) {
 		"slug my-sk-AbCdEfGhIjKlMnOpQrSt12",
 		"Authorization: Bearer short123",
 		"xoxb----------",
+		"postgres://" + "user:pass@db.internal/app",
 	}
 	for _, text := range safe {
 		if err := CheckText("body", text); err != nil {
@@ -333,14 +364,31 @@ func TestAllowlistAndAntiBypass(t *testing.T) {
 		"Authorization: Bearer <bearer_token_placeholder_value>",
 		"commit 4b825dc642cb6eb9a060e54bf8d69288fbee4904",
 		"memory id 019ea406-9b42-7678-8de3-74ca8cfda043",
+		`connection_string = "postgres://` + `user:pass@db.internal/app"`,
+		`connection_string = "redis://` + `user:password@cache.internal:6379/0"`,
+		`connection_string = "redis://` + `:password@cache.internal:6379/0"`,
+		`connection_string = "postgres://` + `user:${DB_PASS}@db.internal/app"`,
+		`connection_string = "postgres://` + `admin:SyntheticDummyVal987!@example.com/app"`,
+		"Authorization: Bearer ${MY_API_KEY_SECRET_VALUE}",
+		`{"Authorization": "Bearer ${MY_API_KEY_SECRET_VALUE}"}`,
+		"https://" + "admin:SyntheticDummyVal987!@api.example.com/path",
+		"https://" + "admin:SyntheticDummyVal987!@db.example/path",
+		"https://" + "admin:SyntheticDummyVal987!@<host>/path",
+		"https://" + "admin:SyntheticDummyVal987!@${DB_HOST}/path",
+		"https://" + "admin:SyntheticDummyVal987!@example.com.",
 	}
 	for _, text := range allowed {
-		if err := CheckText("body", text); err != nil {
-			t.Errorf("expected allowlisted text %q to pass, got: %v", text, err)
+		for _, field := range []string{"body", "reason"} {
+			if err := CheckText(field, text); err != nil {
+				t.Errorf("expected allowlisted text %q in %s to pass, got: %v", text, field, err)
+			}
 		}
 	}
 
-	// Surrounding allowlist words must NOT bypass a real secret.
+	synthPass := "SyntheticActual" + "Password987!"
+
+	// Surrounding allowlist words and non-reserved domains containing placeholder
+	// substrings must NOT bypass a real secret.
 	bypassAttempts := []struct {
 		text       string
 		rule       string
@@ -365,10 +413,60 @@ func TestAllowlistAndAntiBypass(t *testing.T) {
 			prefix:     "",
 			wantHidden: "019ea406-" + "9b42-7678-8de3-74ca8cfda043",
 		},
+		{
+			text:       "https://admin:" + synthPass + "@api.example-business.com/path",
+			rule:       "basic_auth_url",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
+		{
+			text:       "https://admin:" + synthPass + "@redacted-corp.internal/path",
+			rule:       "basic_auth_url",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
+		{
+			text:       "https://admin:" + synthPass + "@changeme-db.prod.net/path",
+			rule:       "basic_auth_url",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
+		{
+			text:       "https://admin:" + synthPass + "@notexample.com/path",
+			rule:       "basic_auth_url",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
+		{
+			text:       "https://admin:" + synthPass + "@${ENV}.prod.corp.com/path",
+			rule:       "basic_auth_url",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
+		{
+			text:       `connection_string = "postgres://admin:` + synthPass + `@api.example-business.com/app"`,
+			rule:       "high_entropy_secret",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
+		{
+			text:       `connection_string = "redis://admin:` + synthPass + `@redacted-corp.internal:6379/0"`,
+			rule:       "high_entropy_secret",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
+		{
+			text:       `connection_string = "postgres://admin:` + synthPass + `@db.internal/example_app"`,
+			rule:       "high_entropy_secret",
+			prefix:     "",
+			wantHidden: synthPass,
+		},
 	}
 	for _, tc := range bypassAttempts {
-		err := CheckText("body", tc.text)
-		assertRejected(t, err, "body", tc.rule, tc.prefix, tc.wantHidden)
+		for _, field := range []string{"body", "reason"} {
+			err := CheckText(field, tc.text)
+			assertRejected(t, err, field, tc.rule, tc.prefix, tc.wantHidden)
+		}
 	}
 }
 
@@ -461,12 +559,20 @@ func TestCheckExtra(t *testing.T) {
 		})
 	}
 
-	// Safe extra passes.
+	// Non-reserved domain connection_string in Extra is rejected without leaking.
+	synthPass := "SyntheticActual" + "Password987!"
+	err = CheckExtra(map[string]any{
+		"connection_string": "postgres://admin:" + synthPass + "@api.example-business.com/app",
+	})
+	assertRejected(t, err, "extra.connection_string", "high_entropy_secret", "", synthPass)
+
+	// Safe extra passes, including placeholder connection strings.
 	if err := CheckExtra(map[string]any{
-		"error_message": "database locked",
-		"root_cause":    "long-running read transaction",
-		"tags":          []string{"sqlite", "concurrency"},
-		"nested":        map[string]string{"sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"},
+		"error_message":     "database locked",
+		"root_cause":        "long-running read transaction",
+		"tags":              []string{"sqlite", "concurrency"},
+		"nested":            map[string]string{"sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"},
+		"connection_string": "postgres://" + "user:pass@db.internal/app",
 	}); err != nil {
 		t.Errorf("unexpected rejection for safe extra: %v", err)
 	}

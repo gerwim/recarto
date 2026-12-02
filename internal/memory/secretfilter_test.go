@@ -69,6 +69,7 @@ func TestRecordRejectsSecretsWithoutPersisting(t *testing.T) {
 	jwt := "eyJ" + "hbGciOiJIUzM4NCJ9." + "eyJzdWIiOiJhYmNkZWYifQ." + "AbCdEfGhIjKlMnOpQrStUvWxYz012345-"
 	passphrase := "Correct Horse Battery Staple 29!"
 	gh := "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+	synthPass := "SyntheticActual" + "Password987!"
 
 	cases := []struct {
 		name   string
@@ -79,6 +80,21 @@ func TestRecordRejectsSecretsWithoutPersisting(t *testing.T) {
 			name:   "title_jwt",
 			nm:     NewMemory{Kind: KindLearning, Title: "token " + jwt, Body: "safe body"},
 			secret: jwt,
+		},
+		{
+			name:   "body_jwt_sentence_period",
+			nm:     NewMemory{Kind: KindLearning, Title: "safe title", Body: "The previous token was " + jwt + "."},
+			secret: jwt,
+		},
+		{
+			name:   "body_basic_auth_non_reserved_example_host",
+			nm:     NewMemory{Kind: KindLearning, Title: "safe title", Body: "https://admin:" + synthPass + "@api.example-business.com/path"},
+			secret: synthPass,
+		},
+		{
+			name:   "body_conn_str_non_reserved_example_host",
+			nm:     NewMemory{Kind: KindLearning, Title: "safe title", Body: `connection_string = "postgres://admin:` + synthPass + `@api.example-business.com/app"`},
+			secret: synthPass,
 		},
 		{
 			name:   "body_passphrase",
@@ -177,6 +193,7 @@ func TestRateRejectsSecretsWithoutPersisting(t *testing.T) {
 	jwt := "eyJ" + "hbGciOiJIUzM4NCJ9." + "eyJzdWIiOiJhYmNkZWYifQ." + "AbCdEfGhIjKlMnOpQrStUvWxYz012345-"
 	passphrase := "Correct Horse Battery Staple 29!"
 	gh := "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+	synthPass := "SyntheticActual" + "Password987!"
 
 	for _, tc := range []struct {
 		name   string
@@ -187,6 +204,21 @@ func TestRateRejectsSecretsWithoutPersisting(t *testing.T) {
 			name:   "outdated_reason_jwt",
 			in:     RateInput{ID: id, SessionID: "s1", Verdict: VerdictOutdated, Reason: "rotated " + jwt},
 			secret: jwt,
+		},
+		{
+			name:   "outdated_reason_jwt_sentence_period",
+			in:     RateInput{ID: id, SessionID: "s1", Verdict: VerdictOutdated, Reason: "The previous token was " + jwt + "."},
+			secret: jwt,
+		},
+		{
+			name:   "outdated_reason_basic_auth_non_reserved_example_host",
+			in:     RateInput{ID: id, SessionID: "s1", Verdict: VerdictOutdated, Reason: "https://admin:" + synthPass + "@api.example-business.com/path"},
+			secret: synthPass,
+		},
+		{
+			name:   "outdated_reason_conn_str_non_reserved_example_host",
+			in:     RateInput{ID: id, SessionID: "s1", Verdict: VerdictOutdated, Reason: `connection_string = "postgres://admin:` + synthPass + `@api.example-business.com/app"`},
+			secret: synthPass,
 		},
 		{
 			name:   "incorrect_reason_passphrase",
@@ -268,6 +300,27 @@ func TestAllowlistAllowSecretAndConfigToggle(t *testing.T) {
 		Reason: "verified against ${API_KEY} and tok_visa",
 	}); err != nil {
 		t.Fatalf("allowlisted Rate failed: %v", err)
+	}
+
+	for _, allowedText := range []string{
+		`connection_string = "postgres://` + `user:pass@db.internal/app"`,
+		`connection_string = "redis://` + `user:password@cache.internal:6379/0"`,
+		"Authorization: Bearer ${MY_API_KEY_SECRET_VALUE}",
+	} {
+		recID, _, _, err := e.Record(ctx, NewMemory{
+			Kind:  KindLearning,
+			Title: "allowlisted placeholder",
+			Body:  allowedText,
+		})
+		if err != nil {
+			t.Fatalf("allowlisted Record(%q) failed: %v", allowedText, err)
+		}
+		if _, err := e.Rate(ctx, RateInput{
+			ID: recID, SessionID: "s-placeholder", Verdict: VerdictVerified,
+			Reason: allowedText,
+		}); err != nil {
+			t.Fatalf("allowlisted Rate(%q) failed: %v", allowedText, err)
+		}
 	}
 
 	// AllowSecret permits writes on both Record and Rate.
