@@ -1,10 +1,30 @@
 package mcp
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gerwim/recarto/internal/memory"
 )
+
+func TestRecordMemorySchemaHasSupersedesIDsAndNoClusterTool(t *testing.T) {
+	a := newTestApp(t, "main")
+	sc := recordMemorySchema(a.Served())
+	if sc.Properties["supersedes_id"] == nil || sc.Properties["supersedes_id"].Type != "string" {
+		t.Fatalf("unexpected supersedes_id schema: %+v", sc.Properties["supersedes_id"])
+	}
+	supIDs := sc.Properties["supersedes_ids"]
+	isArray := supIDs != nil && (supIDs.Type == "array" || slices.Contains(supIDs.Types, "array"))
+	if !isArray || supIDs.Items == nil || supIDs.Items.Type != "string" {
+		t.Fatalf("unexpected supersedes_ids schema: %+v", supIDs)
+	}
+	for _, tool := range listTools(t, a) {
+		if strings.Contains(tool.Name, "cluster") || strings.Contains(tool.Name, "compact") {
+			t.Fatalf("unexpected cluster/compact MCP tool registered: %q", tool.Name)
+		}
+	}
+}
 
 func TestRecordMemorySchemaHasKindEnum(t *testing.T) {
 	sc := recordMemorySchema(newTestApp(t, "main").Served())

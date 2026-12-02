@@ -21,6 +21,9 @@ type Embedder interface {
 // SetEmbedder installs the semantic backend; nil disables semantic recall.
 func (e *Engine) SetEmbedder(emb Embedder) { e.emb = emb }
 
+// SemanticEnabled reports whether local semantic embeddings are active on e.
+func (e *Engine) SemanticEnabled() bool { return e.emb != nil }
+
 type semanticHits struct {
 	ranked []string
 	cos    map[string]float64
@@ -75,6 +78,10 @@ type vectorSource struct {
 }
 
 func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]float32, error) {
+	return e.loadMemoryVectors(ctx, kind, true)
+}
+
+func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool) (map[string][]float32, error) {
 	// ponytail: this brute-force scan re-reads every active vector (~5–8 ms at
 	// 1k memories); add an in-process cache or vec0 KNN only past ~5k memories.
 	query := `SELECT m.id, m.updated_at, v.model, v.source_at, v.vec
@@ -125,7 +132,7 @@ func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]flo
 		}
 		stale = append(stale, vectorSource{id: row.id, updatedAt: row.updatedAt})
 	}
-	var persist []vectorSource
+	var toPersist []vectorSource
 	for start := 0; start < len(stale); start += 500 {
 		end := min(start+500, len(stale))
 		chunk := stale[start:end]
@@ -160,15 +167,17 @@ func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]flo
 		for _, item := range current {
 			vec := e.emb.Embed(item.title + "\n" + item.body)
 			vecs[item.id] = vec
-			item.vec = encodeVec(vec)
-			persist = append(persist, item)
+			if persist {
+				item.vec = encodeVec(vec)
+				toPersist = append(toPersist, item)
+			}
 		}
 	}
-	if len(persist) > 0 {
+	if persist && len(toPersist) > 0 {
 		// Best effort: the current recall uses its in-memory vectors even when a
 		// concurrent delete or a transient write failure prevents persistence.
 		_ = e.st.WriteTx(ctx, func(c store.Conn) error {
-			for _, item := range persist {
+			for _, item := range toPersist {
 				if _, err := c.ExecContext(ctx, `INSERT INTO memory_vectors(memory_id, model, source_at, vec)
 					SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM memories WHERE id=?)
 					ON CONFLICT(memory_id) DO UPDATE SET model=excluded.model, source_at=excluded.source_at, vec=excluded.vec`,
