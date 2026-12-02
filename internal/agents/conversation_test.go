@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
+	"github.com/gerwim/recarto/internal/ids"
 	"github.com/gerwim/recarto/internal/memory"
 )
 
@@ -118,7 +120,7 @@ func TestResumeAfterStartupAddsNothingUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := start(t, a, "s", "startup")
-	if !strings.Contains(got, "pinned rule P") || !strings.Contains(got, "workspace W") || strings.Contains(got, "decision D") {
+	if !strings.Contains(got, "pinned rule P") || strings.Contains(got, "decision D") {
 		t.Fatalf("startup block:\n%s", got)
 	}
 	if got := start(t, a, "s", "resume"); got != "" {
@@ -136,8 +138,14 @@ func TestResumeAddsOnlyMemoryRecordedSince(t *testing.T) {
 	if got := start(t, a, "s", "startup"); !strings.Contains(got, "Code map") {
 		t.Fatalf("startup block has no code map:\n%s", got)
 	}
-	record(t, a, memory.KindLearning, "learning B about queues", "")
-	want := "Recarto memory for this repo/branch:\n- [learning] learning B about queues\n  learning B about queues body"
+	idB, _, _, err := a.Engine.Record(context.Background(), memory.NewMemory{
+		Kind: memory.KindLearning, Title: "learning B about queues", Body: "learning B about queues body",
+		Branch: a.Git.Branch, Source: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := memoryHeader + priorObsHeader(true) + fmt.Sprintf("- [learning] [%s] learning B about queues\n  learning B about queues body", ids.Short(idB))
 	if got := start(t, a, "s", "resume"); got != want {
 		t.Errorf("resume:\n%s\nwant:\n%s", got, want)
 	}

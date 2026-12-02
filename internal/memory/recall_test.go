@@ -687,3 +687,91 @@ func TestTrustFactorRanking(t *testing.T) {
 		t.Fatalf("dispute factor = %v, want 0.35", disp)
 	}
 }
+
+func TestBaselineDefersAnchoredLearnings(t *testing.T) {
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(10_000_000)))
+	ctx := context.Background()
+
+	record := func(nm NewMemory) string {
+		t.Helper()
+		id, _, _, err := e.Record(ctx, nm)
+		if err != nil {
+			t.Fatalf("Record(%q): %v", nm.Title, err)
+		}
+		return id
+	}
+
+	// Deferred: non-pinned file-anchored and symbol-anchored learnings.
+	deferredFile := record(NewMemory{
+		Kind: KindLearning, Title: "deferred file learning", Body: "file specific detail xq1",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	deferredSym := record(NewMemory{
+		Kind: KindLearning, Title: "deferred symbol learning", Body: "symbol specific detail xq2",
+		Refs: []Ref{{Type: RefSymbol, Value: "Helper"}},
+	})
+
+	// Kept: pinned file-anchored learning, unanchored learning, tag-only learning,
+	// preference, do_not_repeat, anchored decision, and open todo.
+	keptPinned := record(NewMemory{
+		Kind: KindLearning, Title: "pinned learning", Body: "important pinned learning xq3", Pinned: true,
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptUnanchored := record(NewMemory{
+		Kind: KindLearning, Title: "unanchored learning", Body: "repo wide learning xq4",
+	})
+	keptTagOnly := record(NewMemory{
+		Kind: KindLearning, Title: "tag-only learning", Body: "tagged learning xq5",
+		Refs: []Ref{{Type: RefTag, Value: "perf"}},
+	})
+	keptPref := record(NewMemory{
+		Kind: KindPreference, Title: "pref", Body: "style preference xq6",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptDNR := record(NewMemory{
+		Kind: KindDoNotRepeat, Title: "dnr", Body: "never do this xq7",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptDec := record(NewMemory{
+		Kind: KindDecision, Title: "decision", Body: "settled architecture xq8",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+	keptTodo := record(NewMemory{
+		Kind: KindTodo, Title: "todo", Body: "open work item xq9",
+		Refs: []Ref{{Type: RefFile, Value: "a.go"}},
+	})
+
+	set, err := e.Recall(ctx, RecallQuery{Baseline: true, TokenBudget: 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, r := range set.Results {
+		got[r.Record.ID] = true
+	}
+	for _, id := range []string{deferredFile, deferredSym} {
+		if got[id] {
+			t.Errorf("baseline recall unexpectedly included deferred anchored learning %s", id)
+		}
+	}
+	for _, id := range []string{keptPinned, keptUnanchored, keptTagOnly, keptPref, keptDNR, keptDec, keptTodo} {
+		if !got[id] {
+			t.Errorf("baseline recall omitted %s", id)
+		}
+	}
+
+	// Non-baseline recall still surfaces the deferred anchored learnings.
+	qSet, err := e.Recall(ctx, RecallQuery{TaskHint: "file specific detail xq1", Files: []string{"a.go"}, TokenBudget: 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDeferred := false
+	for _, r := range qSet.Results {
+		if r.Record.ID == deferredFile {
+			foundDeferred = true
+		}
+	}
+	if !foundDeferred {
+		t.Errorf("non-baseline recall did not find deferred file-anchored learning")
+	}
+}

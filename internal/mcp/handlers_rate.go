@@ -73,12 +73,6 @@ func rateMemorySchema(sv app.Served) *jsonschema.Schema {
 	return s
 }
 
-type rateStoreTarget struct {
-	eng      *memory.Engine
-	branch   string
-	worktree string
-}
-
 func validateRateBatch(a *app.App, items []RateMemoryItemInput) error {
 	for i, item := range items {
 		if strings.TrimSpace(item.ID) == "" {
@@ -123,32 +117,29 @@ func validateRateBatch(a *app.App, items []RateMemoryItemInput) error {
 	return nil
 }
 
-func resolveRateTargets(a *app.App, repo string) ([]rateStoreTarget, error) {
+func resolveRateTargets(a *app.App, repo string) ([]app.MemoryTarget, error) {
 	if repo != "" {
 		t, err := repoTarget(a, repo)
 		if err != nil {
 			return nil, err
 		}
-		return []rateStoreTarget{{eng: t.Engine, branch: t.Git.Branch, worktree: t.Git.Worktree}}, nil
+		return []app.MemoryTarget{{Engine: t.Engine, Repo: t}}, nil
 	}
-	var targets []rateStoreTarget
-	for _, rc := range a.AllRepos() {
-		targets = append(targets, rateStoreTarget{eng: rc.Engine, branch: rc.Git.Branch, worktree: rc.Git.Worktree})
-	}
-	if a.Workspace != nil {
-		targets = append(targets, rateStoreTarget{eng: a.Workspace.Engine})
-	}
-	return targets, nil
+	return a.MemoryTargets(), nil
 }
 
-func buildRateReplacement(st rateStoreTarget, r *RateReplacementInput) *memory.RateReplacement {
+func buildRateReplacement(t app.MemoryTarget, r *RateReplacementInput) *memory.RateReplacement {
 	if r == nil {
 		return nil
+	}
+	var branch, worktree string
+	if t.Repo != nil {
+		branch, worktree = t.Repo.Git.Branch, t.Repo.Git.Worktree
 	}
 	inheritRefs := r.Files == nil && r.Symbols == nil && r.Tags == nil
 	var refs []memory.Ref
 	if !inheritRefs {
-		refs = refsFrom(st.worktree, r.Files, r.Symbols, r.Tags)
+		refs = refsFrom(worktree, r.Files, r.Symbols, r.Tags)
 	}
 	return &memory.RateReplacement{
 		Body:        r.Body,
@@ -156,43 +147,53 @@ func buildRateReplacement(st rateStoreTarget, r *RateReplacementInput) *memory.R
 		Kind:        memory.Kind(r.Kind),
 		Refs:        refs,
 		InheritRefs: inheritRefs,
-		Branch:      st.branch,
+		Branch:      branch,
 		Global:      r.Global,
-		Worktree:    st.worktree,
+		Worktree:    worktree,
 		Author:      "mcp",
 		Source:      "mcp",
 		Pinned:      r.Pinned,
 	}
 }
 
-func rateOneItem(ctx context.Context, targets []rateStoreTarget, sessionID string, item RateMemoryItemInput) (RateMemoryItemOutput, bool, error) {
-	for _, st := range targets {
-		r, err := st.eng.Rate(ctx, memory.RateInput{
-			ID:          item.ID,
-			SessionID:   sessionID,
-			Verdict:     memory.Verdict(item.Verdict),
-			Reason:      item.Reason,
-			Worktree:    st.worktree,
-			Replacement: buildRateReplacement(st, item.Replacement),
-		})
-		if err != nil {
-			return RateMemoryItemOutput{}, false, err
-		}
-		if r.Action == memory.RateActionNotFound {
-			continue
-		}
-		out := RateMemoryItemOutput{
-			ID:            r.ID,
-			Action:        string(r.Action),
-			ReplacementID: r.ReplacementID,
-		}
-		if r.Action == memory.RateActionDisputed {
-			out.ActiveDisputes = r.ActiveDisputes
-			out.DisputeThreshold = r.DisputeThreshold
-		}
-		return out, r.Action != memory.RateActionUnchanged, nil
+type resolvedRateItem struct {
+	item  RateMemoryItemInput
+	res   app.ResolvedMemory
+	found bool
+}
+
+func rateOneResolved(ctx context.Context, sessionID string, entry resolvedRateItem) (RateMemoryItemOutput, bool, error) {
+	if !entry.found {
+		return RateMemoryItemOutput{ID: entry.item.ID, Action: string(memory.RateActionNotFound)}, false, nil
 	}
-	return RateMemoryItemOutput{ID: item.ID, Action: string(memory.RateActionNotFound)}, false, nil
+	var worktree string
+	if entry.res.Target.Repo != nil {
+		worktree = entry.res.Target.Repo.Git.Worktree
+	}
+	r, err := entry.res.Target.Engine.Rate(ctx, memory.RateInput{
+		ID:          entry.res.ID,
+		SessionID:   sessionID,
+		Verdict:     memory.Verdict(entry.item.Verdict),
+		Reason:      entry.item.Reason,
+		Worktree:    worktree,
+		Replacement: buildRateReplacement(entry.res.Target, entry.item.Replacement),
+	})
+	if err != nil {
+		return RateMemoryItemOutput{}, false, err
+	}
+	if r.Action == memory.RateActionNotFound {
+		return RateMemoryItemOutput{ID: entry.res.ID, Action: string(memory.RateActionNotFound)}, false, nil
+	}
+	out := RateMemoryItemOutput{
+		ID:            r.ID,
+		Action:        string(r.Action),
+		ReplacementID: r.ReplacementID,
+	}
+	if r.Action == memory.RateActionDisputed {
+		out.ActiveDisputes = r.ActiveDisputes
+		out.DisputeThreshold = r.DisputeThreshold
+	}
+	return out, r.Action != memory.RateActionUnchanged, nil
 }
 
 func rateMemory(ctx context.Context, a *app.App, sessionID string, in RateMemoryInput) (RateMemoryOutput, error) {
@@ -207,15 +208,26 @@ func rateMemory(ctx context.Context, a *app.App, sessionID string, in RateMemory
 		return RateMemoryOutput{}, err
 	}
 
-	results := make([]RateMemoryItemOutput, 0, len(in.Items))
+	// Pre-resolve every item before mutating any store so an ambiguous short ID
+	// aborts the entire batch without leaving partial writes behind.
+	resolved := make([]resolvedRateItem, len(in.Items))
+	for i, item := range in.Items {
+		res, found, err := app.ResolveMemoryID(ctx, targets, item.ID)
+		if err != nil {
+			return RateMemoryOutput{}, err
+		}
+		resolved[i] = resolvedRateItem{item: item, res: res, found: found}
+	}
+
+	results := make([]RateMemoryItemOutput, 0, len(resolved))
 	mutated := false
 	defer func() {
 		if mutated {
 			a.SignalSync()
 		}
 	}()
-	for _, item := range in.Items {
-		out, itemMutated, err := rateOneItem(ctx, targets, sessionID, item)
+	for _, entry := range resolved {
+		out, itemMutated, err := rateOneResolved(ctx, sessionID, entry)
 		if err != nil {
 			return RateMemoryOutput{}, err
 		}

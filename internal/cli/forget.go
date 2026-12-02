@@ -21,7 +21,15 @@ func Forget(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	}
 	id := args[0]
 	reason := strings.Join(args[1:], " ")
-	ok, err := a.Engine.Forget(ctx, id, reason)
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), id)
+	if err != nil {
+		return err
+	}
+	if !found {
+		fmt.Fprintf(w, "no memory with id %s\n", id)
+		return nil
+	}
+	ok, err := res.Target.Engine.Forget(ctx, res.ID, reason)
 	if err != nil {
 		return err
 	}
@@ -29,6 +37,6 @@ func Forget(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 		fmt.Fprintf(w, "no memory with id %s\n", id)
 		return nil
 	}
-	fmt.Fprintf(w, "forgotten %s\n", id)
+	fmt.Fprintf(w, "forgotten %s\n", res.ID)
 	return nil
 }

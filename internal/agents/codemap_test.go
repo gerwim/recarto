@@ -204,7 +204,7 @@ func await[T any](t *testing.T, what string, ch <-chan T) T {
 func recordNoSuchHelper(t *testing.T, a *app.App) {
 	t.Helper()
 	if _, _, _, err := a.Engine.Record(context.Background(), memory.NewMemory{
-		Kind: memory.KindLearning, Title: "NoSuchHelper wraps the retries", Body: "x",
+		Kind: memory.KindDecision, Title: "NoSuchHelper wraps the retries", Body: "x",
 		Branch: a.Git.Branch, Source: "cli",
 		Refs: []memory.Ref{{Type: memory.RefSymbol, Value: "NoSuchHelper"}},
 	}); err != nil {

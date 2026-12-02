@@ -117,39 +117,29 @@ func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) err
 		return err
 	}
 
-	type rateTarget struct {
-		eng      *memory.Engine
-		worktree string
-	}
-	var targets []rateTarget
-	for _, rc := range a.AllRepos() {
-		targets = append(targets, rateTarget{eng: rc.Engine, worktree: rc.Git.Worktree})
-	}
-	if a.Workspace != nil {
-		targets = append(targets, rateTarget{eng: a.Workspace.Engine})
-	}
-
-	var res memory.RateResult
-	found := false
-	for _, t := range targets {
-		r, err := t.eng.Rate(ctx, memory.RateInput{
-			ID:          id,
-			SessionID:   sessionID,
-			Verdict:     v,
-			Reason:      reason,
-			Worktree:    t.worktree,
-			AllowSecret: allowSecret,
-		})
-		if err != nil {
-			return err
-		}
-		if r.Action != memory.RateActionNotFound {
-			res = r
-			found = true
-			break
-		}
+	resolved, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), id)
+	if err != nil {
+		return err
 	}
 	if !found {
+		return fmt.Errorf("memory %q not found", id)
+	}
+	var worktree string
+	if resolved.Target.Repo != nil {
+		worktree = resolved.Target.Repo.Git.Worktree
+	}
+	res, err := resolved.Target.Engine.Rate(ctx, memory.RateInput{
+		ID:          resolved.ID,
+		SessionID:   sessionID,
+		Verdict:     v,
+		Reason:      reason,
+		Worktree:    worktree,
+		AllowSecret: allowSecret,
+	})
+	if err != nil {
+		return err
+	}
+	if res.Action == memory.RateActionNotFound {
 		return fmt.Errorf("memory %q not found", id)
 	}
 	if res.Action != memory.RateActionUnchanged {

@@ -438,7 +438,7 @@ func TestSearchHintListsValidAnchoredBugs(t *testing.T) {
 		memory.Ref{Type: memory.RefFile, Value: "gone.go"})
 
 	got := grepHint(t, a, "s", "handleAugment")
-	if !strings.Contains(got, "\n- ⚠ "+title[:160]+"…") {
+	if !strings.Contains(got, "\n- ⚠ [") || !strings.Contains(got, title[:160]+"…") {
 		t.Errorf("anchored bug missing or not cut to 160 runes:\n%s", got)
 	}
 	if strings.Count(got, "- ⚠") != 1 || strings.Contains(got, "fff") ||
@@ -530,7 +530,7 @@ func TestFormatSessionContextDegradesToTitles(t *testing.T) {
 		{Record: &memory.Record{Kind: memory.KindLearning, Title: "AAA", Body: "short body"}},
 		{Record: &memory.Record{Kind: memory.KindLearning, Title: "BBB", Body: strings.Repeat("x", 2000)}},
 	}
-	s, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 60, nil)
+	s, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 80, 0, nil)
 	if !strings.Contains(s, "AAA") || !strings.Contains(s, "short body") {
 		t.Errorf("first entry should render with its body:\n%s", s)
 	}
@@ -676,7 +676,7 @@ func TestFormatSessionContextDropsEntryUnderTinyBudget(t *testing.T) {
 	results := []memory.RecallResult{
 		{Record: &memory.Record{Kind: memory.KindLearning, Title: "WontFitAtAll", Body: "body"}},
 	}
-	s, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 2, nil)
+	s, _ := formatSessionContext(memoryHeader, "", results, "", nil, graph.Architecture{}, "", nil, nil, 0, 0, 2, 0, nil)
 	if strings.Contains(s, "WontFitAtAll") {
 		t.Errorf("entry should be dropped entirely when even its title exceeds the budget:\n%s", s)
 	}
@@ -1011,19 +1011,22 @@ func TestReadAndEditNotesShowUntitledBodies(t *testing.T) {
 		memory.KindTodo:        {"Split the index queue.", "📝 open todo for big.go: "},
 		memory.KindBug:         {"Reindex drops the last edge.", "⚠ prior bug in big.go: "},
 	}
+	idsByKind := map[memory.Kind]string{}
 	for k, n := range notes {
-		if _, _, _, err := a.Engine.Record(ctx, memory.NewMemory{Kind: k, Body: n.body, Branch: a.Git.Branch,
-			Refs: []memory.Ref{{Type: memory.RefFile, Value: "big.go"}}}); err != nil {
+		id, _, _, err := a.Engine.Record(ctx, memory.NewMemory{Kind: k, Body: n.body, Branch: a.Git.Branch,
+			Refs: []memory.Ref{{Type: memory.RefFile, Value: "big.go"}}})
+		if err != nil {
 			t.Fatal(err)
 		}
+		idsByKind[k] = id
 	}
 	for session, kind := range map[string]EventKind{"read": KindPostRead, "edit": KindPostEdit} {
 		res, err := Handle(ctx, a, Event{Kind: kind, SessionID: session, FilePath: filepath.Join(wt, "big.go")})
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, n := range notes {
-			if want := n.prefix + n.body; !strings.Contains(res.Context, want) {
+		for k, n := range notes {
+			if want := n.prefix + shortIDTag(idsByKind[k]) + n.body; !strings.Contains(res.Context, want) {
 				t.Errorf("%s: missing %q:\n%s", session, want, res.Context)
 			}
 		}
@@ -1042,7 +1045,7 @@ func TestSearchHintShowsUntitledBugBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := grepHint(t, a, "s", "handleAugment")
-	if !strings.Contains(got, "\n- ⚠ Hint drops the last line.") || strings.Contains(got, "(untitled)") {
+	if !strings.Contains(got, "\n- ⚠ [") || !strings.Contains(got, "] Hint drops the last line.") || strings.Contains(got, "(untitled)") {
 		t.Errorf("untitled bug hint does not show its body:\n%s", got)
 	}
 }

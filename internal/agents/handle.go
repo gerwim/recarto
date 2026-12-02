@@ -429,12 +429,13 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 
 	budget := sessionBudget()
 	repoBudget := budget
+	wsBudget := 0
 	// The workspace tier borrows a third of the session budget rather than
 	// growing the block: RECARTO_SESSION_BUDGET stays the whole block's bound.
 	var results, wsResults []memory.RecallResult
 	if a.Features.On(features.SessionMemories) {
 		if a.Workspace != nil {
-			wsBudget := budget / 3
+			wsBudget = budget / 3
 			repoBudget = budget - wsBudget
 			if wsSet, err := a.Workspace.Engine.Recall(skip, memory.RecallQuery{
 				Baseline:    true,
@@ -465,12 +466,16 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		reads = []repoRead{{wt: rc.Git.Worktree, mark: r.Read}}
 	}
 
+	f := toolFeatures(a)
+	if !s.tools {
+		f = withoutTools(f)
+	}
 	wsName := ""
 	if a.Workspace != nil {
 		wsName = a.Workspace.Name
 	}
 	if resumed {
-		return resumeContext(ctx, a, scope, results, s.header, wsName, wsResults, repoBudget)
+		return resumeContext(ctx, a, scope, results, s.header, wsName, wsResults, repoBudget, wsBudget, f.On(features.MemoryTools))
 	}
 	// Orientation map + recent bugs are best-effort tiers; failure omits the tier.
 	var bugs []*memory.Record
@@ -478,12 +483,8 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		bugs, _ = rc.Engine.RecentBugs(ctx, rc.Git.Branch, recentBugLimit)
 	}
 
-	f := toolFeatures(a)
-	if !s.tools {
-		f = withoutTools(f)
-	}
 	arch, line := tier.result()
-	out, emitted := formatSessionContext(s.header, s.reposLine, results, wsName, wsResults, arch, line, bugs, deltas, deltaTotal, deltaBaseline, repoBudget, f)
+	out, emitted := formatSessionContext(s.header, s.reposLine, results, wsName, wsResults, arch, line, bugs, deltas, deltaTotal, deltaBaseline, repoBudget, wsBudget, f)
 	// Mark every memory rendered into this block as surfaced for the conversation, so the
 	// just-in-time read/edit hooks won't re-inject a guardrail/bug/todo the agent can
 	// already see here. Memories dropped under budget stay unmarked and still surface
@@ -497,7 +498,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 	// the memory budget, so the marks just written match the block rendered again.
 	if tier.recheck(ctx, skip) {
 		arch, line = tier.result()
-		out, _ = formatSessionContext(s.header, s.reposLine, results, wsName, wsResults, arch, line, bugs, deltas, deltaTotal, deltaBaseline, repoBudget, f)
+		out, _ = formatSessionContext(s.header, s.reposLine, results, wsName, wsResults, arch, line, bugs, deltas, deltaTotal, deltaBaseline, repoBudget, wsBudget, f)
 	}
 	return Result{Context: out}, nil
 }
@@ -647,20 +648,22 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 // full block would show now that scope's conversation has not been shown, and
 // marks them shown. No context when there are none.
 func resumeContext(ctx context.Context, a *app.App, scope string, results []memory.RecallResult,
-	header, wsName string, wsResults []memory.RecallResult, budget int) (Result, error) {
+	header, wsName string, wsResults []memory.RecallResult, repoBudget, wsBudget int, memoryTools bool) (Result, error) {
 	// A memory the block drops for its budget stays out on a resume too, as it
 	// did at startup; otherwise every resume would inject it.
-	_, inBlock := formatMemories(results, budget)
+	_, inBlock := formatMemories(results, nil, repoBudget, memoryTools)
 	results = slices.DeleteFunc(results, func(r memory.RecallResult) bool { return !slices.Contains(inBlock, r.Record.ID) })
 	results, err := unshown(ctx, a, scope, results)
 	if err != nil {
 		return Result{}, err
 	}
+	_, wsInBlock := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
+	wsResults = slices.DeleteFunc(wsResults, func(r memory.RecallResult) bool { return !slices.Contains(wsInBlock, r.Record.ID) })
 	wsResults, err = unshown(ctx, a, scope, wsResults)
 	if err != nil {
 		return Result{}, err
 	}
-	out, emitted := formatResumeContext(header, results, wsName, wsResults, budget)
+	out, emitted := formatResumeContext(header, results, wsName, wsResults, repoBudget, wsBudget, memoryTools)
 	markSurfaced(ctx, a, scope, emitted)
 	return Result{Context: out}, nil
 }
@@ -799,34 +802,46 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 // target that scope's conversation has not seen yet, marking them seen. It matches
 // stored refs by path, so the file need not exist on disk.
 func anchoredNotes(ctx context.Context, a *app.App, scope string, target *app.RepoContext, rel string) []string {
+	memoryTools := toolFeatures(a).On(features.MemoryTools)
+	// Hooks are advisory: if the graph cannot be read, fall back to file-only matching.
+	syms, _ := target.Graph.FileSymbolNames(ctx, target.Git.Worktree, rel)
+	files := []string{rel}
+	caveatsFor := func(recs []*memory.Record) map[string]string {
+		out := make(map[string]string, len(recs))
+		for _, r := range recs {
+			if c := anchoredCaveat(ctx, target.Engine, target.Git.Worktree, r, memoryTools); c != "" {
+				out[r.ID] = c
+			}
+		}
+		return out
+	}
 	var msgs []string
 	if a.Features.On(features.BugWarnings) {
-		if found, err := target.Engine.BugsForCode(ctx, target.Git.Branch, []string{rel}, nil); err == nil {
+		if found, err := target.Engine.BugsForCode(ctx, target.Git.Branch, files, syms); err == nil {
 			if found = dedupSurfaced(ctx, a, scope, found); len(found) > 0 {
-				msgs = append(msgs, formatBugWarnings(rel, found, toolFeatures(a).On(features.MemoryTools)))
+				msgs = append(msgs, formatBugWarnings(rel, found, caveatsFor(found), memoryTools))
 			}
 		}
 	}
 	if a.Features.On(features.Guidance) {
-		if found, err := target.Engine.GuidanceForCode(ctx, target.Git.Branch, []string{rel}, nil); err == nil {
+		if found, err := target.Engine.GuidanceForCode(ctx, target.Git.Branch, files, syms); err == nil {
 			if found = dedupSurfaced(ctx, a, scope, found); len(found) > 0 {
-				msgs = append(msgs, formatGuidance(rel, found))
+				msgs = append(msgs, formatGuidance(rel, found, caveatsFor(found)))
 			}
 		}
 	}
 	if a.Features.On(features.Todos) {
-		if found, err := target.Engine.TodosForCode(ctx, target.Git.Branch, []string{rel}, nil); err == nil {
+		if found, err := target.Engine.TodosForCode(ctx, target.Git.Branch, files, syms); err == nil {
 			if found = dedupSurfaced(ctx, a, scope, found); len(found) > 0 {
-				msgs = append(msgs, formatTodoReminders(rel, found))
+				msgs = append(msgs, formatTodoReminders(rel, found, caveatsFor(found)))
 			}
 		}
 	}
 	return msgs
 }
 
-// handlePostEdit surfaces any prior bug tied to the edited file, then incrementally
-// re-indexes it and resolves references. The bug context is built before the
-// (best-effort) reindex so RunHook can emit it even if reindex errors.
+// handlePostEdit incrementally re-indexes the edited file (so drift caveats
+// reflect the edit immediately) and surfaces any anchored bug/guidance/todo.
 func handlePostEdit(ctx context.Context, a *app.App, ev Event) (Result, error) {
 	abs := ev.FilePath
 	if abs == "" {
@@ -846,22 +861,17 @@ func handlePostEdit(ctx context.Context, a *app.App, ev Event) (Result, error) {
 		_ = a.Ledger.Incr(ctx, ev.SessionID, "edits", 1)
 	}
 
-	// Surface any prior bug/guidance/todo tied to this file before re-indexing
-	// (best-effort), each deduped per session so repeated edits don't re-inject.
+	// Incremental reindex before surfacing anchored notes so an edit that
+	// introduces symbol/file drift surfaces its drift caveat immediately.
+	// If the file vanished between edit and hook, ignore the stat/read error.
+	var reindexErr error
+	if content, err := os.ReadFile(abs); err == nil {
+		if info, err := os.Stat(abs); err == nil {
+			reindexErr = target.Graph.ReindexFileIncremental(ctx, target.Git.Worktree, rel, content, info.ModTime().UnixMilli(), info.Size())
+		}
+	}
 	res := Result{Context: strings.Join(anchoredNotes(ctx, a, conversation(ev), target, rel), "\n")}
-	content, err := os.ReadFile(abs)
-	if err != nil {
-		return res, nil // file vanished between edit and hook; ignore
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return res, nil
-	}
-	// Incremental: rewrite this file's graph and re-resolve only the edges the
-	// edit can affect (a full resolve only when a Python base or a module others
-	// name changes). The previous unconditional full Resolve cost ~14s per edit on
-	// a large repo — paid inside the agent's edit hook.
-	return res, target.Graph.ReindexFileIncremental(ctx, target.Git.Worktree, rel, content, info.ModTime().UnixMilli(), info.Size())
+	return res, reindexErr
 }
 
 // handleAugment answers a Grep/Glob call with the search hint for its pattern

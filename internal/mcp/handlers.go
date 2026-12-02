@@ -88,19 +88,64 @@ const feedbackKindErr = "kind %q goes to the recarto MCP tool `report_recarto_is
 // conflictNote asks the agent to settle a new memory against similar ones.
 const conflictNote = "Review these existing memories — if your new memory supersedes or contradicts one, call the recarto MCP tool forget_memory(old_id) (or re-record with supersedes_id). If they genuinely coexist, no action needed."
 
-func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+func resolveSupersedesID(ctx context.Context, a *app.App, in RecordMemoryInput, targetRepo *app.RepoContext, routed bool) (string, error) {
+	if in.SupersedesID == "" {
+		return "", nil
+	}
+	var supTargets []app.MemoryTarget
+	switch {
+	case in.Scope == scopeWorkspace:
+		supTargets = []app.MemoryTarget{{Engine: a.Workspace.Engine, Workspace: true}}
+	case targetRepo != nil:
+		supTargets = []app.MemoryTarget{{Engine: targetRepo.Engine, Repo: targetRepo}}
+	case routed:
+		supTargets = a.MemoryTargets()
+	default:
+		supTargets = []app.MemoryTarget{{Engine: a.Engine, Repo: a.AllRepos()[0]}}
+	}
+	res, found, err := app.ResolveMemoryID(ctx, supTargets, in.SupersedesID)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		return res.ID, nil
+	}
+	return in.SupersedesID, nil
+}
+
+func validateRecordInput(a *app.App, in RecordMemoryInput) (memory.Kind, error) {
 	kind := memory.Kind(in.Kind)
 	if !kind.Valid() {
-		return RecordMemoryOutput{}, fmt.Errorf("invalid kind %q", in.Kind)
+		return "", fmt.Errorf("invalid kind %q", in.Kind)
 	}
 	if kind == memory.KindFeedback {
-		return RecordMemoryOutput{}, fmt.Errorf(feedbackKindErr, in.Kind)
+		return "", fmt.Errorf(feedbackKindErr, in.Kind)
 	}
 	if kind == memory.KindTodo && !a.Features.On(features.Todos) {
-		return RecordMemoryOutput{}, fmt.Errorf("todos are off in the Recarto config (recarto config)")
+		return "", fmt.Errorf("todos are off in the Recarto config (recarto config)")
 	}
 	if in.Body == "" {
-		return RecordMemoryOutput{}, fmt.Errorf("body is required")
+		return "", fmt.Errorf("body is required")
+	}
+	if in.Repo != "" && in.Scope == scopeWorkspace {
+		return "", fmt.Errorf("repo and scope=workspace are mutually exclusive")
+	}
+	switch in.Scope {
+	case "", scopeRepo:
+	case scopeWorkspace:
+		if a.Workspace == nil {
+			return "", fmt.Errorf("scope %q requires a configured workspace (set %s)", in.Scope, "RECARTO_WORKSPACE")
+		}
+	default:
+		return "", fmt.Errorf("invalid scope %q (repo or workspace)", in.Scope)
+	}
+	return kind, nil
+}
+
+func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+	kind, err := validateRecordInput(a, in)
+	if err != nil {
+		return RecordMemoryOutput{}, err
 	}
 	eng := a.Engine
 	branch := a.Git.Branch
@@ -108,22 +153,25 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 	refWorktree := a.Git.Worktree
 	files := in.Files
 	routed := in.Repo == "" && (in.Scope == "" || in.Scope == scopeRepo) && a.CodelessWithRepos()
-	var w anchors
-	var rt route
+	var targetRepo *app.RepoContext
 	if in.Repo != "" {
-		if in.Scope == scopeWorkspace {
-			return RecordMemoryOutput{}, fmt.Errorf("repo and scope=workspace are mutually exclusive")
-		}
 		// Route the write to a served repo's store (RECARTO_REPOS) — e.g. a
 		// repo-less verifier recording a decision about one of the task's repos.
 		t, err := repoTarget(a, in.Repo)
 		if err != nil {
 			return RecordMemoryOutput{}, err
 		}
+		targetRepo = t
 		eng, branch, worktree, refWorktree = t.Engine, t.Git.Branch, t.Git.Worktree, t.Git.Worktree
 	}
+	supersedesID, err := resolveSupersedesID(ctx, a, in, targetRepo, routed)
+	if err != nil {
+		return RecordMemoryOutput{}, err
+	}
+	var w anchors
+	var rt route
 	if routed {
-		w = anchors{files: in.Files, symbols: in.Symbols, supersedes: in.SupersedesID}
+		w = anchors{files: in.Files, symbols: in.Symbols, supersedes: supersedesID}
 		var err error
 		rt, err = routeWrite(ctx, a, w)
 		if err != nil {
@@ -131,18 +179,11 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 		}
 		eng, branch, worktree, refWorktree, files = rt.rc.Engine, rt.rc.Git.Branch, rt.rc.Git.Worktree, rt.rc.Git.Worktree, rt.files
 	}
-	switch in.Scope {
-	case "", scopeRepo:
-	case scopeWorkspace:
-		if a.Workspace == nil {
-			return RecordMemoryOutput{}, fmt.Errorf("scope %q requires a configured workspace (set %s)", in.Scope, "RECARTO_WORKSPACE")
-		}
+	if in.Scope == scopeWorkspace {
 		// Workspace memories are branch-less and worktree-less by construction:
 		// branches and worktrees are repo concepts. File refs still normalize
 		// against the current worktree so they read repo-relative.
 		eng, branch, worktree = a.Workspace.Engine, "", ""
-	default:
-		return RecordMemoryOutput{}, fmt.Errorf("invalid scope %q (repo or workspace)", in.Scope)
 	}
 	if in.Global {
 		branch = ""
@@ -157,7 +198,7 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 		Author:       "mcp",
 		Source:       "mcp",
 		Pinned:       in.Pinned,
-		SupersedesID: in.SupersedesID,
+		SupersedesID: supersedesID,
 	}
 	if routed && beforeRoutedWrite != nil {
 		beforeRoutedWrite()
@@ -165,8 +206,7 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 	var id string
 	var reinforced, replaced bool
 	var conflicts []memory.ConflictCandidate
-	var err error
-	if routed && in.SupersedesID != "" {
+	if routed && supersedesID != "" {
 		id, reinforced, replaced, conflicts, err = eng.RecordReplacing(ctx, nm)
 		if errors.Is(err, memory.ErrNotHeld) {
 			return RecordMemoryOutput{}, replaceMissed(ctx, a, w, rt.rc)
@@ -182,7 +222,7 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 	if routed {
 		out.Repo = repoLabel(a, rt.rc)
 		if replaced {
-			out.Superseded = in.SupersedesID
+			out.Superseded = supersedesID
 		}
 	}
 	for _, c := range conflicts {
@@ -330,22 +370,16 @@ type CompleteTodoOutput struct {
 }
 
 func completeTodo(ctx context.Context, a *app.App, in CompleteTodoInput) (CompleteTodoOutput, error) {
-	var ok bool
-	for _, rc := range a.AllRepos() {
-		done, err := rc.Engine.CompleteTodo(ctx, in.ID)
-		if err != nil {
-			return CompleteTodoOutput{}, err
-		}
-		if done {
-			ok = true
-			break
-		}
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), in.ID)
+	if err != nil {
+		return CompleteTodoOutput{}, err
 	}
-	if !ok && a.Workspace != nil {
-		var err error
-		if ok, err = a.Workspace.Engine.CompleteTodo(ctx, in.ID); err != nil {
-			return CompleteTodoOutput{}, err
-		}
+	if !found {
+		return CompleteTodoOutput{Completed: false}, nil
+	}
+	ok, err := res.Target.Engine.CompleteTodo(ctx, res.ID)
+	if err != nil {
+		return CompleteTodoOutput{}, err
 	}
 	if ok {
 		a.SignalSync()
@@ -506,37 +540,33 @@ type GetMemoryOutput struct {
 }
 
 func getMemory(ctx context.Context, a *app.App, in GetMemoryInput) (GetMemoryOutput, error) {
-	// Ids are unique across stores (UUIDv7), so an id the primary store does
-	// not know may live in a served repo's store or the workspace store —
-	// every id-taking tool checks them all.
-	for _, rc := range a.AllRepos() {
-		rec, err := rc.Engine.GetByID(ctx, in.ID)
-		if err != nil {
-			return GetMemoryOutput{}, err
-		}
-		if rec != nil {
-			v, err := viewOfWithWorktree(ctx, rc.Engine, rc.Git.Worktree, rec)
-			if err != nil {
-				return GetMemoryOutput{}, err
-			}
-			if rc.Git.RepoID != a.Git.RepoID {
-				v.Repo = repoLabel(a, rc)
-			}
-			return GetMemoryOutput{Found: true, Memory: &v}, nil
-		}
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), in.ID)
+	if err != nil {
+		return GetMemoryOutput{}, err
 	}
-	if a.Workspace != nil {
-		rec, err := a.Workspace.Engine.GetByID(ctx, in.ID)
-		if err != nil {
-			return GetMemoryOutput{}, err
-		}
-		if rec != nil {
-			v := viewOf(rec)
-			v.Scope = scopeWorkspace
-			return GetMemoryOutput{Found: true, Memory: &v}, nil
-		}
+	if !found {
+		return GetMemoryOutput{Found: false}, nil
 	}
-	return GetMemoryOutput{Found: false}, nil
+	rec, err := res.Target.Engine.GetByID(ctx, res.ID)
+	if err != nil {
+		return GetMemoryOutput{}, err
+	}
+	if rec == nil {
+		return GetMemoryOutput{Found: false}, nil
+	}
+	if res.Target.Workspace {
+		v := viewOf(rec)
+		v.Scope = scopeWorkspace
+		return GetMemoryOutput{Found: true, Memory: &v}, nil
+	}
+	v, err := viewOfWithWorktree(ctx, res.Target.Engine, res.Target.Repo.Git.Worktree, rec)
+	if err != nil {
+		return GetMemoryOutput{}, err
+	}
+	if res.Target.Repo.Git.RepoID != a.Git.RepoID {
+		v.Repo = repoLabel(a, res.Target.Repo)
+	}
+	return GetMemoryOutput{Found: true, Memory: &v}, nil
 }
 
 // ListMemoryInput are the arguments to the list_memory tool (all optional).
@@ -624,22 +654,16 @@ type ForgetMemoryOutput struct {
 }
 
 func forgetMemory(ctx context.Context, a *app.App, in ForgetMemoryInput) (ForgetMemoryOutput, error) {
-	var ok bool
-	for _, rc := range a.AllRepos() {
-		gone, err := rc.Engine.Forget(ctx, in.ID, in.Reason)
-		if err != nil {
-			return ForgetMemoryOutput{}, err
-		}
-		if gone {
-			ok = true
-			break
-		}
+	res, found, err := app.ResolveMemoryID(ctx, a.MemoryTargets(), in.ID)
+	if err != nil {
+		return ForgetMemoryOutput{}, err
 	}
-	if !ok && a.Workspace != nil {
-		var err error
-		if ok, err = a.Workspace.Engine.Forget(ctx, in.ID, in.Reason); err != nil {
-			return ForgetMemoryOutput{}, err
-		}
+	if !found {
+		return ForgetMemoryOutput{Forgotten: false}, nil
+	}
+	ok, err := res.Target.Engine.Forget(ctx, res.ID, in.Reason)
+	if err != nil {
+		return ForgetMemoryOutput{}, err
 	}
 	if ok {
 		a.SignalSync()

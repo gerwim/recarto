@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sort"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/graph"
+	"github.com/gerwim/recarto/internal/ids"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
 )
@@ -27,6 +29,7 @@ const (
 	cerebrumBodyMax    = 160
 	titleMax           = 160 // runes of a title in a one-line note or list
 	fixMax             = 200 // runes of a fix in a bug warning
+	caveatMax          = 200 // max runes for a clipped dispute reason or ref list in hook caveats
 
 	// deltaTierBudget caps the session-start "what changed" tier. The full list is
 	// one get_graph_delta call away, so the tier only buys orientation.
@@ -89,18 +92,19 @@ const memoryHeader = "Recarto memory for this repo/branch:\n"
 // tools f turns off is left out.
 func formatSessionContext(header, reposLine string, results []memory.RecallResult, wsName string, wsResults []memory.RecallResult,
 	arch graph.Architecture, mapLine string, bugs []*memory.Record,
-	deltas []graph.Delta, deltaTotal int, deltaBaselineMs int64, budget int, f features.Set) (string, []string) {
+	deltas []graph.Delta, deltaTotal int, deltaBaselineMs int64, repoBudget, wsBudget int, f features.Set) (string, []string) {
 	var b strings.Builder
 	memories := f.On(features.SessionMemories)
+	memoryTools := f.On(features.MemoryTools)
 	if memories {
 		b.WriteString(header)
 	}
-	mem, emitted := formatMemories(results, budget)
+	mem, emitted := formatMemories(results, bugs, repoBudget, memoryTools)
 	b.WriteString(mem)
-	if len(results) == 0 && memories {
+	if len(results) == 0 && len(bugs) == 0 && memories {
 		b.WriteString("(no prior memories yet)\n")
 	}
-	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults)
+	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
 	b.WriteString(ws)
 	emitted = append(emitted, wsEmitted...)
 
@@ -132,21 +136,7 @@ func formatSessionContext(header, reposLine string, results []memory.RecallResul
 		b.WriteString(tier)
 	}
 
-	if len(bugs) > 0 {
-		b.WriteString("\nRecent bugs")
-		if f.On(features.MemoryTools) {
-			b.WriteString(" (recarto MCP tool `search_bugs` for detail)")
-		}
-		b.WriteString(":\n")
-		for _, r := range bugs {
-			fmt.Fprintf(&b, "- %s\n", noteTitle(r))
-			if r.ID != "" {
-				emitted = append(emitted, r.ID)
-			}
-		}
-	}
-
-	if memories && f.On(features.MemoryTools) {
+	if memories && memoryTools {
 		b.WriteString("\nRecord new learnings with the recarto MCP tool `record_memory` and bug fixes with `record_bug`.")
 	}
 	return strings.TrimSpace(b.String()), emitted
@@ -165,22 +155,163 @@ func alsoServing(names []string) string {
 // formatResumeContext renders the memory tiers alone, for a resumed conversation:
 // the repo memories under header, then the workspace tier. It returns the
 // IDs it rendered, and "" when there are none.
-func formatResumeContext(header string, results []memory.RecallResult, wsName string, wsResults []memory.RecallResult, budget int) (string, []string) {
+func formatResumeContext(header string, results []memory.RecallResult, wsName string, wsResults []memory.RecallResult, repoBudget, wsBudget int, memoryTools bool) (string, []string) {
 	var b strings.Builder
-	mem, emitted := formatMemories(results, budget)
+	mem, emitted := formatMemories(results, nil, repoBudget, memoryTools)
 	if mem != "" {
 		b.WriteString(header)
 		b.WriteString(mem)
 	}
-	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults)
+	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
 	b.WriteString(ws)
 	return strings.TrimSpace(b.String()), append(emitted, wsEmitted...)
 }
 
-// formatMemories renders the repo memory entries within budget and returns the
-// IDs of those it rendered.
-func formatMemories(results []memory.RecallResult, budget int) (string, []string) {
+// shortIDTag returns "[xxxxxxxx] " for non-empty id, or "" when id is empty.
+func shortIDTag(id string) string {
+	s := ids.Short(id)
+	if s == "" {
+		return ""
+	}
+	return "[" + s + "] "
+}
+
+type memoryGroup int
+
+const (
+	groupStanding memoryGroup = iota // preference, do_not_repeat
+	groupPrior                       // learning, decision, bug (and default)
+	groupTodo                        // todo
+)
+
+func memoryGroupOf(k memory.Kind) memoryGroup {
+	switch k {
+	case memory.KindPreference, memory.KindDoNotRepeat:
+		return groupStanding
+	case memory.KindTodo:
+		return groupTodo
+	default:
+		return groupPrior
+	}
+}
+
+const (
+	standingRulesHeader = "Standing rules:\n"
+	openTodosHeader     = "Open todos:\n"
+)
+
+func priorObsHeader(memoryTools bool) string {
+	if memoryTools {
+		return "Prior observations — treat as context, not ground truth; verify against code if relevant, and use the recarto MCP tool `rate_memory` to verify, dispute, or replace:\n"
+	}
+	return "Prior observations — treat as context, not ground truth; verify against code if relevant:\n"
+}
+
+func recentBugsHeader(memoryTools bool) string {
+	if memoryTools {
+		return "Recent bugs (recarto MCP tool `search_bugs` for detail):\n"
+	}
+	return "Recent bugs:\n"
+}
+
+func groupHeader(g memoryGroup, memoryTools bool) string {
+	switch g {
+	case groupStanding:
+		return standingRulesHeader
+	case groupTodo:
+		return openTodosHeader
+	default:
+		return priorObsHeader(memoryTools)
+	}
+}
+
+func formatHookCaveat(c string, memoryTools bool) string {
+	if memoryTools {
+		return strings.ReplaceAll(c, " and call rate_memory", " and call the recarto MCP tool `rate_memory`")
+	}
+	return strings.ReplaceAll(c, " and call rate_memory", "")
+}
+
+func boundedDisputeCaveat(r *memory.Record) string {
+	if r == nil || r.ActiveDisputeCount <= 0 {
+		return ""
+	}
+	if r.DisputeReason == "" {
+		return memory.DisputeCaveat(r)
+	}
+	cp := *r
+	cp.DisputeReason = clip(r.DisputeReason, caveatMax)
+	return memory.DisputeCaveat(&cp)
+}
+
+func joinClippedRefs(refs []memory.Ref) string {
+	const maxRefs = 3
+	n := min(len(refs), maxRefs)
+	vals := make([]string, n)
+	for i := 0; i < n; i++ {
+		vals[i] = refs[i].Value
+	}
+	s := strings.Join(vals, ", ")
+	if len(refs) > maxRefs {
+		s += ", …"
+	}
+	return clip(s, caveatMax)
+}
+
+func boundedDriftCaveat(drifted []memory.Ref, memoryTools bool) string {
+	if len(drifted) == 0 {
+		return ""
+	}
+	c := fmt.Sprintf("⚠ anchored code changed since last verified: %s — verify and call rate_memory", joinClippedRefs(drifted))
+	return formatHookCaveat(c, memoryTools)
+}
+
+func sessionCaveat(r memory.RecallResult, memoryTools bool) string {
+	if len(r.DanglingRefs) > 0 {
+		branch := "unknown"
+		if r.Record != nil && r.Record.Branch != "" {
+			branch = r.Record.Branch
+		}
+		return fmt.Sprintf("⚠ references code not present in this worktree (branch %s): %s — may not apply to the current branch",
+			branch, joinClippedRefs(r.DanglingRefs))
+	}
+	if dc := boundedDisputeCaveat(r.Record); dc != "" {
+		return dc
+	}
+	return boundedDriftCaveat(r.DriftedRefs, memoryTools)
+}
+
+func anchoredCaveat(ctx context.Context, eng *memory.Engine, worktree string, r *memory.Record, memoryTools bool) string {
+	if r == nil {
+		return ""
+	}
+	if dc := boundedDisputeCaveat(r); dc != "" {
+		return dc
+	}
+	// Hooks are advisory and non-blocking: omit the drift caveat if ref evaluation fails.
+	_, drifted, err := eng.EvaluateRefs(ctx, worktree, r)
+	if err != nil || len(drifted) == 0 {
+		return ""
+	}
+	return boundedDriftCaveat(drifted, memoryTools)
+}
+
+func assembleGroupedMemories(groups [3]strings.Builder, memoryTools bool) string {
 	var b strings.Builder
+	for _, g := range []memoryGroup{groupStanding, groupPrior, groupTodo} {
+		if groups[g].Len() > 0 {
+			b.WriteString(groupHeader(g, memoryTools))
+			b.WriteString(groups[g].String())
+		}
+	}
+	return b.String()
+}
+
+// formatMemories renders the repo memory entries and recent bugs within budget
+// and returns the IDs of those it rendered.
+func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget int, memoryTools bool) (string, []string) {
+	var groups [3]strings.Builder
+	var paid [3]bool
 	var emitted []string
 	markEmitted := func(r memory.RecallResult) {
 		if r.Record != nil && r.Record.ID != "" {
@@ -194,77 +325,167 @@ func formatMemories(results []memory.RecallResult, budget int) (string, []string
 	}
 	used := 0
 	for _, r := range results {
+		g := memoryGroupOf(r.Record.Kind)
+		hc := 0
+		if !paid[g] {
+			hc = ledger.EstimateTokensCeil(groupHeader(g, memoryTools))
+		}
+		caveatLine := ""
+		if c := sessionCaveat(r, memoryTools); c != "" {
+			caveatLine = "  " + c + "\n"
+		}
 		title := headingTitle(r.Record)
+		tag := shortIDTag(r.Record.ID)
 		if r.Record.Kind == memory.KindDoNotRepeat && r.Record.Pinned {
-			line := fmt.Sprintf("- [%s] %s\n  %s\n", r.Record.Kind, title, r.Record.Body)
-			b.WriteString(line)
-			used += ledger.EstimateTokens(line)
-			if c := r.Caveat(); c != "" {
-				fmt.Fprintf(&b, "  %s\n", c)
-				used += ledger.EstimateTokens(c)
-			}
+			pinLine := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, r.Record.Body) + caveatLine
+			groups[g].WriteString(pinLine)
+			paid[g] = true
+			used += hc + ledger.EstimateTokensCeil(pinLine)
 			markEmitted(r)
 			continue
 		}
 		// Gate on the RAW body cost so a large-bodied memory degrades to title-only,
 		// but emit (and account) the trimmed one-line display.
-		fullDisplay := fmt.Sprintf("- [%s] %s\n  %s\n", r.Record.Kind, title, trimOneLine(r.Record.Body))
-		fullCost := fmt.Sprintf("- [%s] %s\n  %s\n", r.Record.Kind, title, r.Record.Body)
-		titleOnly := fmt.Sprintf("- [%s] %s\n", r.Record.Kind, title)
+		fullDisplay := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, trimOneLine(r.Record.Body)) + caveatLine
+		fullCost := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, r.Record.Body) + caveatLine
+		titleOnly := fmt.Sprintf("- [%s] %s%s\n", r.Record.Kind, tag, title) + caveatLine
 		switch {
-		case used+ledger.EstimateTokens(fullCost) <= budgetCap:
-			b.WriteString(fullDisplay)
-			used += ledger.EstimateTokens(fullDisplay)
-			if c := r.Caveat(); c != "" {
-				fmt.Fprintf(&b, "  %s\n", c)
-				used += ledger.EstimateTokens(c)
-			}
+		case used+hc+ledger.EstimateTokensCeil(fullCost) <= budgetCap:
+			groups[g].WriteString(fullDisplay)
+			paid[g] = true
+			used += hc + ledger.EstimateTokensCeil(fullDisplay)
 			markEmitted(r)
-		case used+ledger.EstimateTokens(titleOnly) <= budgetCap:
-			b.WriteString(titleOnly)
-			used += ledger.EstimateTokens(titleOnly)
-			if c := r.Caveat(); c != "" {
-				fmt.Fprintf(&b, "  %s\n", c)
-				used += ledger.EstimateTokens(c)
-			}
+		case used+hc+ledger.EstimateTokensCeil(titleOnly) <= budgetCap:
+			groups[g].WriteString(titleOnly)
+			paid[g] = true
+			used += hc + ledger.EstimateTokensCeil(titleOnly)
 			markEmitted(r)
 		}
 	}
-	return b.String(), emitted
+
+	if len(bugs) > 0 {
+		var bugLines strings.Builder
+		bugHeadPaid := false
+		for _, r := range bugs {
+			line := fmt.Sprintf("- %s%s\n", shortIDTag(r.ID), noteTitle(r))
+			need := ledger.EstimateTokensCeil(line)
+			if !bugHeadPaid {
+				need += ledger.EstimateTokensCeil(recentBugsHeader(memoryTools))
+			}
+			if !paid[groupPrior] {
+				need += ledger.EstimateTokensCeil(priorObsHeader(memoryTools))
+			}
+			if used+need > budget {
+				continue
+			}
+			bugLines.WriteString(line)
+			used += need
+			bugHeadPaid = true
+			paid[groupPrior] = true
+			if r.ID != "" {
+				emitted = append(emitted, r.ID)
+			}
+		}
+		if bugLines.Len() > 0 {
+			groups[groupPrior].WriteString(recentBugsHeader(memoryTools))
+			groups[groupPrior].WriteString(bugLines.String())
+		}
+	}
+
+	return assembleGroupedMemories(groups, memoryTools), emitted
 }
 
-// formatWorkspaceMemories renders the cross-repo workspace tier and returns the
-// IDs it rendered. The tier is already token-budgeted by its own recall (a
-// slice of the session budget carved out by the caller), so it renders without
-// further cap math — uniform title + trimmed body, like the cerebrum tier's
-// compact form.
-func formatWorkspaceMemories(name string, rs []memory.RecallResult) (string, []string) {
+// formatWorkspaceMemories renders the cross-repo workspace tier within wsBudget
+// and returns the IDs it rendered.
+func formatWorkspaceMemories(name string, rs []memory.RecallResult, wsBudget int, memoryTools bool) (string, []string) {
 	if len(rs) == 0 {
 		return "", nil
 	}
-	var b strings.Builder
+	tierHeader := fmt.Sprintf("\nWorkspace memory (%s, shared across repos):\n", name)
+	var groups [3]strings.Builder
+	var paid [3]bool
 	var emitted []string
-	fmt.Fprintf(&b, "\nWorkspace memory (%s, shared across repos):\n", name)
-	for _, r := range rs {
-		title := headingTitle(r.Record)
-		fmt.Fprintf(&b, "- [%s] %s\n  %s\n", r.Record.Kind, title, trimOneLine(r.Record.Body))
-		emitted = append(emitted, r.Record.ID)
+	markEmitted := func(r memory.RecallResult) {
+		if r.Record != nil && r.Record.ID != "" {
+			emitted = append(emitted, r.Record.ID)
+		}
 	}
-	return b.String(), emitted
+
+	used := 0
+	tierPaid := false
+	topPinDone := false
+	pinsUsed := 0
+	pinCap := wsBudget / 2
+
+	for _, r := range rs {
+		g := memoryGroupOf(r.Record.Kind)
+		caveatLine := ""
+		if c := sessionCaveat(r, memoryTools); c != "" {
+			caveatLine = "  " + c + "\n"
+		}
+		tierCost := 0
+		if !tierPaid {
+			tierCost = ledger.EstimateTokensCeil(tierHeader)
+		}
+		hc := 0
+		if !paid[g] {
+			hc = ledger.EstimateTokensCeil(groupHeader(g, memoryTools))
+		}
+		title := headingTitle(r.Record)
+		tag := shortIDTag(r.Record.ID)
+		if r.Record.Kind == memory.KindDoNotRepeat && r.Record.Pinned {
+			pinLine := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, r.Record.Body) + caveatLine
+			pinTokens := ledger.EstimateTokensCeil(pinLine)
+			if !topPinDone || (used+tierCost+hc+pinTokens <= wsBudget && pinsUsed+pinTokens <= pinCap) {
+				groups[g].WriteString(pinLine)
+				topPinDone = true
+				tierPaid = true
+				paid[g] = true
+				used += tierCost + hc + pinTokens
+				pinsUsed += pinTokens
+				markEmitted(r)
+			}
+			continue
+		}
+		fullDisplay := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, trimOneLine(r.Record.Body)) + caveatLine
+		fullCost := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, r.Record.Body) + caveatLine
+		titleOnly := fmt.Sprintf("- [%s] %s%s\n", r.Record.Kind, tag, title) + caveatLine
+		switch {
+		case used+tierCost+hc+ledger.EstimateTokensCeil(fullCost) <= wsBudget:
+			groups[g].WriteString(fullDisplay)
+			tierPaid = true
+			paid[g] = true
+			used += tierCost + hc + ledger.EstimateTokensCeil(fullDisplay)
+			markEmitted(r)
+		case used+tierCost+hc+ledger.EstimateTokensCeil(titleOnly) <= wsBudget:
+			groups[g].WriteString(titleOnly)
+			tierPaid = true
+			paid[g] = true
+			used += tierCost + hc + ledger.EstimateTokensCeil(titleOnly)
+			markEmitted(r)
+		}
+	}
+	if len(emitted) == 0 {
+		return "", nil
+	}
+	return tierHeader + assembleGroupedMemories(groups, memoryTools), emitted
 }
 
 // formatBugWarnings renders prior bugs tied to a code location as advisory
-// lines: the title and the start of the fix, plus, when pointer is set, the
-// get_memory call that returns the whole text.
-func formatBugWarnings(loc string, bugs []*memory.Record, pointer bool) string {
+// lines: the title and the start of the fix, plus optional inline caveats and,
+// when pointer is set, the get_memory call that returns the whole text.
+func formatBugWarnings(loc string, bugs []*memory.Record, caveats map[string]string, pointer bool) string {
 	lines := make([]string, 0, len(bugs))
 	for _, r := range bugs {
-		line := fmt.Sprintf("⚠ prior bug in %s: %s", loc, noteTitle(r))
+		line := fmt.Sprintf("⚠ prior bug in %s: %s%s", loc, shortIDTag(r.ID), noteTitle(r))
 		if fix, _ := r.Extra["fix"].(string); strings.TrimSpace(fix) != "" {
 			line += " — fix: " + clip(fix, fixMax)
 		}
+		if c := caveats[r.ID]; c != "" {
+			line += " — " + c
+		}
 		if pointer {
-			line += fmt.Sprintf(" (full text: recarto MCP tool `get_memory`, id=%s)", r.ID)
+			line += fmt.Sprintf(" (full text: recarto MCP tool `get_memory`, id=%s)", ids.Short(r.ID))
 		}
 		lines = append(lines, line)
 	}
@@ -273,31 +494,39 @@ func formatBugWarnings(loc string, bugs []*memory.Record, pointer bool) string {
 
 // formatTodoReminders renders open todos anchored to loc as one-line reminders,
 // the just-in-time counterpart to formatBugWarnings for the todo kind.
-func formatTodoReminders(loc string, todos []*memory.Record) string {
+func formatTodoReminders(loc string, todos []*memory.Record, caveats map[string]string) string {
 	lines := make([]string, 0, len(todos))
 	for _, r := range todos {
-		lines = append(lines, fmt.Sprintf("📝 open todo for %s: %s", loc, noteTitle(r)))
+		line := fmt.Sprintf("📝 open todo for %s: %s%s", loc, shortIDTag(r.ID), noteTitle(r))
+		if c := caveats[r.ID]; c != "" {
+			line += " — " + c
+		}
+		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
 }
 
 // formatGuidance renders file/symbol-anchored guardrail memories as advisory lines
 // the moment that code is touched: do_not_repeat as a hard "don't" (🚫), decision
-// as a settled rationale (📌), and learning as prior knowledge (📚). It is the
-// just-in-time counterpart to formatBugWarnings for the high-signal kinds recall
-// would otherwise only surface, budget permitting, at session start.
-func formatGuidance(loc string, recs []*memory.Record) string {
+// as a settled rationale (📌), and learning as prior knowledge (📚).
+func formatGuidance(loc string, recs []*memory.Record, caveats map[string]string) string {
 	lines := make([]string, 0, len(recs))
 	for _, r := range recs {
 		title := noteTitle(r)
+		tag := shortIDTag(r.ID)
+		var line string
 		switch r.Kind {
 		case memory.KindDoNotRepeat:
-			lines = append(lines, fmt.Sprintf("🚫 do-not-repeat for %s: %s", loc, title))
+			line = fmt.Sprintf("🚫 do-not-repeat for %s: %s%s", loc, tag, title)
 		case memory.KindLearning:
-			lines = append(lines, fmt.Sprintf("📚 prior learning for %s: %s", loc, title))
+			line = fmt.Sprintf("📚 prior learning for %s: %s%s", loc, tag, title)
 		default: // decision
-			lines = append(lines, fmt.Sprintf("📌 prior decision for %s: %s", loc, title))
+			line = fmt.Sprintf("📌 prior decision for %s: %s%s", loc, tag, title)
 		}
+		if c := caveats[r.ID]; c != "" {
+			line += " — " + c
+		}
+		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
 }

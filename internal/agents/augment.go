@@ -354,7 +354,7 @@ func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoCo
 			if err != nil {
 				return "", err
 			}
-			line := "\n- ⚠ " + noteTitle(r)
+			line := "\n- ⚠ " + shortIDTag(r.ID) + noteTitle(r)
 			need := len(line)
 			if printed == 0 {
 				need += len(header)
