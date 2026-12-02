@@ -482,6 +482,26 @@ func (e *Engine) syncApplyExisting(ctx context.Context, c store.Conn, rec syncwi
 	return e.applyExistingMetadataUpdateTx(ctx, c, rec, local, st)
 }
 
+func (e *Engine) mergeCanonicalRefsAndReinforceTx(ctx context.Context, c store.Conn, targetID string, rec syncwire.Record, nm NewMemory, curLastVerifiedAt, curUpdatedAt int64, doReinforce bool, now int64) (changed, refsChanged bool, err error) {
+	incomingVotes, _ := mergeVotes(nil, votesFromWire(rec.Votes))
+	incomingDerived := deriveFeedback(incomingVotes)
+	localClk := anchorClock{lastVerifiedAt: curLastVerifiedAt, updatedAt: curUpdatedAt}
+	incomingClk := anchorClock{lastVerifiedAt: incomingDerived.LastVerifiedAt, updatedAt: rec.UpdatedAt}
+
+	refsChanged, hashesChanged, err := mergeRefsTx(ctx, c, targetID, rec.Refs, localClk, incomingClk)
+	if err != nil {
+		return false, false, err
+	}
+	changed = refsChanged || hashesChanged
+	if doReinforce {
+		changed = true
+		if err := e.reinforce(ctx, c, targetID, nm, now); err != nil {
+			return false, false, err
+		}
+	}
+	return changed, refsChanged, nil
+}
+
 // mergeIntoCanonicalTx merges rec's refs, soft signals, and votes onto an
 // existing canonical row (either via near-duplicate reinforce or an alias
 // replay/vote update). It returns (changed, finalStatus, err).
@@ -505,24 +525,9 @@ func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetI
 	curPinned := curPinnedInt != 0
 	curDA := curDAInt != 0
 
-	incomingVotes, _ := mergeVotes(nil, votesFromWire(rec.Votes))
-	incomingDerived := deriveFeedback(incomingVotes)
-	localClk := anchorClock{lastVerifiedAt: curDerived.LastVerifiedAt, updatedAt: curUpdatedAt}
-	incomingClk := anchorClock{lastVerifiedAt: incomingDerived.LastVerifiedAt, updatedAt: rec.UpdatedAt}
-
-	changed := false
-	refsChanged, hashesChanged, err := mergeRefsTx(ctx, c, targetID, rec.Refs, localClk, incomingClk)
+	changed, refsChanged, err := e.mergeCanonicalRefsAndReinforceTx(ctx, c, targetID, rec, nm, curDerived.LastVerifiedAt, curUpdatedAt, doReinforce, now)
 	if err != nil {
 		return false, err
-	}
-	if refsChanged || hashesChanged {
-		changed = true
-	}
-	if doReinforce {
-		changed = true
-		if err := e.reinforce(ctx, c, targetID, nm, now); err != nil {
-			return false, err
-		}
 	}
 
 	newPinned := curPinned || rec.Pinned

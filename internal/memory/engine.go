@@ -307,37 +307,7 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (id st
 		}
 		if found {
 			id, reinforced = candID, true
-			var prevUpdatedAt int64
-			if err := c.QueryRowContext(ctx, `SELECT updated_at FROM memories WHERE id = ?`, candID).Scan(&prevUpdatedAt); err != nil {
-				return err
-			}
-			if err := e.reinforce(ctx, c, candID, nm, now); err != nil {
-				return err
-			}
-			hashChanged := false
-			for _, r := range nm.Refs {
-				if (r.Type != RefFile && r.Type != RefSymbol) || r.AnchorHash == "" {
-					continue
-				}
-				res, err := c.ExecContext(ctx,
-					`UPDATE memory_refs SET anchor_hash = ?
-					  WHERE memory_id = ? AND ref_type = ? AND ref_value = ? AND anchor_hash <> ?`,
-					r.AnchorHash, candID, string(r.Type), r.Value, r.AnchorHash)
-				if err != nil {
-					return err
-				}
-				if n, _ := res.RowsAffected(); n > 0 {
-					hashChanged = true
-				}
-			}
-			dirtyAt := now
-			if hashChanged {
-				dirtyAt = max(prevUpdatedAt+1, now)
-				if _, err := c.ExecContext(ctx, `UPDATE memories SET updated_at = ? WHERE id = ?`, dirtyAt, candID); err != nil {
-					return err
-				}
-			}
-			return e.markDirty(ctx, c, candID, dirtyAt)
+			return e.reinforceAndRefreshTx(ctx, c, candID, nm, now)
 		}
 		id, reinforced = ids.New(), false
 		if err := e.insert(ctx, c, id, nm, searchText, sim, bands, now); err != nil {
@@ -516,6 +486,40 @@ func (e *Engine) refConflicts(ctx context.Context, c store.Conn, kind Kind, self
 // rewritten here: lexical content from a reinforcing restatement is dropped
 // (Phase 1C may revisit), but the unioned refs keep the structural signal —
 // the recall workhorse — current.
+func (e *Engine) reinforceAndRefreshTx(ctx context.Context, c store.Conn, candID string, nm NewMemory, now int64) error {
+	var prevUpdatedAt int64
+	if err := c.QueryRowContext(ctx, `SELECT updated_at FROM memories WHERE id = ?`, candID).Scan(&prevUpdatedAt); err != nil {
+		return err
+	}
+	if err := e.reinforce(ctx, c, candID, nm, now); err != nil {
+		return err
+	}
+	hashChanged := false
+	for _, r := range nm.Refs {
+		if (r.Type != RefFile && r.Type != RefSymbol) || r.AnchorHash == "" {
+			continue
+		}
+		res, err := c.ExecContext(ctx,
+			`UPDATE memory_refs SET anchor_hash = ?
+			  WHERE memory_id = ? AND ref_type = ? AND ref_value = ? AND anchor_hash <> ?`,
+			r.AnchorHash, candID, string(r.Type), r.Value, r.AnchorHash)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			hashChanged = true
+		}
+	}
+	dirtyAt := now
+	if hashChanged {
+		dirtyAt = max(prevUpdatedAt+1, now)
+		if _, err := c.ExecContext(ctx, `UPDATE memories SET updated_at = ? WHERE id = ?`, dirtyAt, candID); err != nil {
+			return err
+		}
+	}
+	return e.markDirty(ctx, c, candID, dirtyAt)
+}
+
 func (e *Engine) reinforce(ctx context.Context, c store.Conn, id string, nm NewMemory, now int64) error {
 	if _, err := c.ExecContext(ctx,
 		`UPDATE memories

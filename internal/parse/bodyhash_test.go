@@ -26,6 +26,18 @@ func parseOneSymbol(t *testing.T, r *Registry, lang, path, src, name string) str
 	return ""
 }
 
+func checkBodyHashPair(t *testing.T, r *Registry, lang, path, sym, srcA, srcB string, wantEqual bool) {
+	t.Helper()
+	ha := parseOneSymbol(t, r, lang, path, srcA, sym)
+	hb := parseOneSymbol(t, r, lang, path, srcB, sym)
+	if wantEqual && ha != hb {
+		t.Errorf("%s: expected equal hashes, got %s != %s", lang, ha, hb)
+	}
+	if !wantEqual && ha == hb {
+		t.Errorf("%s: expected distinct hashes for %q vs %q, both %s", lang, srcA, srcB, ha)
+	}
+}
+
 func TestBodyHashFormattingInertVsLogicAcrossLanguages(t *testing.T) {
 	r, err := NewRegistry()
 	if err != nil {
@@ -33,69 +45,55 @@ func TestBodyHashFormattingInertVsLogicAcrossLanguages(t *testing.T) {
 	}
 	defer r.Close()
 
-	cases := []struct {
-		lang      string
-		path      string
-		sym       string
-		base      string
-		formatted string
-		edited    string
+	for _, tc := range []struct {
+		lang, path, sym, base, formatted, edited string
 	}{
 		{
-			lang: "go", path: "a.go", sym: "Add",
-			base:      "package p\nfunc Add(a int, b int) int {\n\treturn a + b\n}\n",
-			formatted: "package p\r\n// leading\r\nfunc Add(a  int ,  b int )  int {\r\n\t// comment\r\n\r\n\treturn a+b   \r\n}\r\n",
-			edited:    "package p\nfunc Add(a int, b int) int {\n\treturn a - b\n}\n",
+			"go", "a.go", "Add",
+			"package p\nfunc Add(a int, b int) int {\n\treturn a + b\n}\n",
+			"package p\r\n// leading\r\nfunc Add(a  int ,  b int )  int {\r\n\t// comment\r\n\r\n\treturn a+b   \r\n}\r\n",
+			"package p\nfunc Add(a int, b int) int {\n\treturn a - b\n}\n",
 		},
 		{
-			lang: "csharp", path: "A.cs", sym: "Add",
-			base:      "class C { int Add(int a, int b) { return a + b; } }",
-			formatted: "class C {\r\n  /// <summary>doc</summary>\r\n  int Add( int a , int b )\r\n  {\r\n    /* c */ return a+b ;  \r\n  }\r\n}",
-			edited:    "class C { int Add(int a, int b) { return a * b; } }",
+			"csharp", "A.cs", "Add",
+			"class C { int Add(int a, int b) { return a + b; } }",
+			"class C {\r\n  /// <summary>doc</summary>\r\n  int Add( int a , int b )\r\n  {\r\n    /* c */ return a+b ;  \r\n  }\r\n}",
+			"class C { int Add(int a, int b) { return a * b; } }",
 		},
 		{
-			lang: "typescript", path: "a.ts", sym: "add",
-			base:      "function add(a: number, b: number): number { return a + b; }",
-			formatted: "// c\r\nfunction add( a : number , b : number ) : number {\r\n\r\n  return a+b ; // trailing\r\n}",
-			edited:    "function add(a: number, b: number): number { return a - b; }",
+			"typescript", "a.ts", "add",
+			"function add(a: number, b: number): number { return a + b; }",
+			"// c\r\nfunction add( a : number , b : number ) : number {\r\n\r\n  return a+b ; // trailing\r\n}",
+			"function add(a: number, b: number): number { return a - b; }",
 		},
 		{
-			lang: "tsx", path: "a.tsx", sym: "Card",
-			base:      "function Card(n: string) { return <div>{n}</div>; }",
-			formatted: "function Card( n : string ) {\r\n  // c\r\n  return <div>{ n }</div> ;\r\n}",
-			edited:    "function Card(n: string) { return <span>{n}</span>; }",
+			"tsx", "a.tsx", "Card",
+			"function Card(n: string) { return <div>{n}</div>; }",
+			"function Card( n : string ) {\r\n  // c\r\n  return <div>{ n }</div> ;\r\n}",
+			"function Card(n: string) { return <span>{n}</span>; }",
 		},
 		{
-			lang: "javascript", path: "a.js", sym: "add",
-			base:      "function add(a, b) { return a + b; }",
-			formatted: "/* block */\r\nfunction add( a , b ) {\r\n  return a+b ;  \r\n}",
-			edited:    "function add(a, b) { return a * b; }",
+			"javascript", "a.js", "add",
+			"function add(a, b) { return a + b; }",
+			"/* block */\r\nfunction add( a , b ) {\r\n  return a+b ;  \r\n}",
+			"function add(a, b) { return a * b; }",
 		},
 		{
-			lang: "rust", path: "a.rs", sym: "add",
-			base:      "#[inline]\nfn add(a: i32, b: i32) -> i32 { a + b }",
-			formatted: "#[inline]\r\n// doc\r\nfn add( a : i32 , b : i32 ) -> i32 {\r\n  /* c */ a+b\r\n}",
-			edited:    "#[inline]\nfn add(a: i32, b: i32) -> i32 { a - b }",
+			"rust", "a.rs", "add",
+			"#[inline]\nfn add(a: i32, b: i32) -> i32 { a + b }",
+			"#[inline]\r\n// doc\r\nfn add( a : i32 , b : i32 ) -> i32 {\r\n  /* c */ a+b\r\n}",
+			"#[inline]\nfn add(a: i32, b: i32) -> i32 { a - b }",
 		},
 		{
-			lang: "python", path: "a.py", sym: "add",
-			base:      "def add(a, b):\n    return a + b\n",
-			formatted: "def add( a , b ):\r\n  # comment\r\n\r\n  return a+b  \r\n",
-			edited:    "def add(a, b):\n    return a - b\n",
+			"python", "a.py", "add",
+			"def add(a, b):\n    return a + b\n",
+			"def add( a , b ):\r\n  # comment\r\n\r\n  return a+b  \r\n",
+			"def add(a, b):\n    return a - b\n",
 		},
-	}
-
-	for _, tc := range cases {
+	} {
 		t.Run(tc.lang, func(t *testing.T) {
-			hBase := parseOneSymbol(t, r, tc.lang, tc.path, tc.base, tc.sym)
-			hFmt := parseOneSymbol(t, r, tc.lang, tc.path, tc.formatted, tc.sym)
-			hEdit := parseOneSymbol(t, r, tc.lang, tc.path, tc.edited, tc.sym)
-			if hBase != hFmt {
-				t.Errorf("%s formatting-only edit changed hash: %s vs %s", tc.lang, hBase, hFmt)
-			}
-			if hBase == hEdit {
-				t.Errorf("%s logic edit did not change hash: %s", tc.lang, hBase)
-			}
+			checkBodyHashPair(t, r, tc.lang, tc.path, tc.sym, tc.base, tc.formatted, true)
+			checkBodyHashPair(t, r, tc.lang, tc.path, tc.sym, tc.base, tc.edited, false)
 		})
 	}
 }
@@ -107,60 +105,19 @@ func TestBodyHashPreservesLiteralsAndCommentText(t *testing.T) {
 	}
 	defer r.Close()
 
-	cases := []struct {
-		name string
-		lang string
-		path string
-		sym  string
-		a    string
-		b    string
-	}{
-		{
-			name: "go_string_space", lang: "go", path: "a.go", sym: "F",
-			a: `package p; func F() string { return "a b" }`,
-			b: `package p; func F() string { return "a  b" }`,
-		},
-		{
-			name: "go_raw_string_indent", lang: "go", path: "a.go", sym: "F",
-			a: "package p; func F() string { return `\n  x\n` }",
-			b: "package p; func F() string { return `\n    x\n` }",
-		},
-		{
-			name: "go_comment_in_string", lang: "go", path: "a.go", sym: "F",
-			a: `package p; func F() string { return "// not a comment" }`,
-			b: `package p; func F() string { return "// different" }`,
-		},
-		{
-			name: "ts_template_literal_space", lang: "typescript", path: "a.ts", sym: "f",
-			a: "function f(x: string) { return `a ${x} b`; }",
-			b: "function f(x: string) { return `a  ${x} b`; }",
-		},
-		{
-			name: "csharp_verbatim_string", lang: "csharp", path: "A.cs", sym: "F",
-			a: "class C { string F() => @\"a\n  b\"; }",
-			b: "class C { string F() => @\"a\n    b\"; }",
-		},
-		{
-			name: "rust_raw_string", lang: "rust", path: "a.rs", sym: "f",
-			a: `fn f() -> &'static str { r#"a b"# }`,
-			b: `fn f() -> &'static str { r#"a  b"# }`,
-		},
-		{
-			name: "python_comment_in_string", lang: "python", path: "a.py", sym: "f",
-			a: "def f():\n    return '# not a comment'\n",
-			b: "def f():\n    return '# other'\n",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ha := parseOneSymbol(t, r, tc.lang, tc.path, tc.a, tc.sym)
-			hb := parseOneSymbol(t, r, tc.lang, tc.path, tc.b, tc.sym)
-			if ha == hb {
-				t.Errorf("%s: expected distinct hashes for %q vs %q, both %s", tc.name, tc.a, tc.b, ha)
-			}
+	check := func(name, lang, path, sym, a, b string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			checkBodyHashPair(t, r, lang, path, sym, a, b, false)
 		})
 	}
+	check("go_string_space", "go", "a.go", "F", `package p; func F() string { return "a b" }`, `package p; func F() string { return "a  b" }`)
+	check("go_raw_string_indent", "go", "a.go", "F", "package p; func F() string { return `\n  x\n` }", "package p; func F() string { return `\n    x\n` }")
+	check("go_comment_in_string", "go", "a.go", "F", `package p; func F() string { return "// not a comment" }`, `package p; func F() string { return "// different" }`)
+	check("ts_template_literal_space", "typescript", "a.ts", "f", "function f(x: string) { return `a ${x} b`; }", "function f(x: string) { return `a  ${x} b`; }")
+	check("csharp_verbatim_string", "csharp", "A.cs", "F", "class C { string F() => @\"a\n  b\"; }", "class C { string F() => @\"a\n    b\"; }")
+	check("rust_raw_string", "rust", "a.rs", "f", `fn f() -> &'static str { r#"a b"# }`, `fn f() -> &'static str { r#"a  b"# }`)
+	check("python_comment_in_string", "python", "a.py", "f", "def f():\n    return '# not a comment'\n", "def f():\n    return '# other'\n")
 }
 
 func TestBodyHashJSXTextSemantics(t *testing.T) {

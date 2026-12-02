@@ -335,8 +335,8 @@ func TestSyncAnchorHashWireMergeAndConvergence(t *testing.T) {
 	recEmpty.UpdatedAt = 200
 	recEmpty.Refs = []syncwire.Ref{{Type: "file", Value: "a.go", AnchorHash: ""}}
 	out, _, err = e.SyncApplyTx(ctx, recEmpty, nil)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || out != SyncUpdated {
+		t.Fatalf("empty-hash sync = (%v, %v), want SyncUpdated", out, err)
 	}
 	got, _ = e.GetByID(ctx, "sync-m1")
 	if got.Refs[0].AnchorHash != "1111111111111111" {
