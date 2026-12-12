@@ -134,9 +134,11 @@ func TestReportRecartoIssueImmediateDeliveryAndVMDiscard(t *testing.T) {
 
 	a := newTestApp(t, "main")
 	// Re-apply cacheDir and sync env because newTestApp resets RECARTO_CACHE_DIR.
+	// Allow headroom for first-open SQLite migration under parallel `go test ./...` load.
 	t.Setenv("RECARTO_CACHE_DIR", cacheDir)
 	t.Setenv("RECARTO_SYNC_URL", srvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "sync-key")
+	t.Setenv("RECARTO_SYNC_TIMEOUT", "30")
 	ctx := context.Background()
 
 	for _, tc := range []struct {
@@ -196,6 +198,7 @@ func TestReportRecartoIssueScratchAndMultiRepoCountsOnce(t *testing.T) {
 	t.Setenv("RECARTO_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 	t.Setenv("RECARTO_SYNC_URL", srvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "sync-key")
+	t.Setenv("RECARTO_SYNC_TIMEOUT", "30")
 
 	scratchApp, err := app.Open(app.Config{CWD: t.TempDir(), Clock: clock.NewFake(time.UnixMilli(1_700_000_000_000))})
 	if err != nil {
@@ -220,6 +223,7 @@ func TestReportRecartoIssueScratchAndMultiRepoCountsOnce(t *testing.T) {
 	t.Setenv("RECARTO_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 	t.Setenv("RECARTO_SYNC_URL", srvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "sync-key")
+	t.Setenv("RECARTO_SYNC_TIMEOUT", "30")
 	served.IssueSync, _ = remotesync.NewIssueSyncer(remotesync.ConfigFromEnv())
 
 	outMulti, err := reportRecartoIssue(ctx, served, ReportRecartoIssueInput{
@@ -394,6 +398,7 @@ func TestReportRecartoIssueSwitchesNoBackfillRecurrenceAndSecrets(t *testing.T) 
 	a := newTestApp(t, "main")
 	a.Git.RepoName = "old-repo"
 	t.Setenv("RECARTO_CACHE_DIR", cacheDir)
+	t.Setenv("RECARTO_SYNC_TIMEOUT", "30")
 	ctx := context.Background()
 
 	// 1. issue-reports=false rejects reporting with zero HTTP calls.
