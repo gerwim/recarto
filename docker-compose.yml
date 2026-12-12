@@ -10,6 +10,8 @@ services:
     environment:
       # REQUIRED — a long random static token, shared verbatim with every client.
       RECARTO_SERVER_KEY: ${RECARTO_SERVER_KEY:?RECARTO_SERVER_KEY must be set (see .env.example)}
+      # OPTIONAL — distinct maintainer bearer token for remote issue triage on /mcp.
+      RECARTO_SERVER_TRIAGE_KEY: ${RECARTO_SERVER_TRIAGE_KEY:-}
     command: ["server", "--addr", ":8080", "--data-dir", "/data"]
     volumes:
       - recarto-sync-data:/data

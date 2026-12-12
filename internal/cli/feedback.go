@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/clock"
@@ -61,13 +60,7 @@ func feedbackList(ctx context.Context, b *feedback.Bundle, w io.Writer, args []s
 		}
 		recs = append(recs, resolved...)
 	}
-	// Rank by reinforcement (occurrence) desc, then most-recent.
-	sort.SliceStable(recs, func(i, j int) bool {
-		if recs[i].ReinforcementCount != recs[j].ReinforcementCount {
-			return recs[i].ReinforcementCount > recs[j].ReinforcementCount
-		}
-		return recs[i].UpdatedAt > recs[j].UpdatedAt
-	})
+	feedback.SortReports(recs)
 	if len(recs) == 0 {
 		_, err := fmt.Fprintln(w, "(no feedback)")
 		return err
@@ -145,11 +138,5 @@ func feedbackResolve(ctx context.Context, b *feedback.Bundle, w io.Writer, args 
 
 // sourceRepos extracts the comma-joined repo names from the record's repo: tag refs.
 func sourceRepos(r *memory.Record) string {
-	var repos []string
-	for _, ref := range r.Refs {
-		if ref.Type == memory.RefTag && strings.HasPrefix(ref.Value, feedback.RepoRefPrefix) {
-			repos = append(repos, strings.TrimPrefix(ref.Value, feedback.RepoRefPrefix))
-		}
-	}
-	return strings.Join(repos, ", ")
+	return strings.Join(feedback.SourceRepos(r), ", ")
 }

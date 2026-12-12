@@ -215,3 +215,88 @@ func TestRecordFeedbackOccurrenceRejectsSecrets(t *testing.T) {
 		t.Fatalf("issue_occurrences count = %d, want 0 after secret rejection", count)
 	}
 }
+
+func TestResolveFeedbackWithResult(t *testing.T) {
+	eng, clk := newTestFeedbackEngine(t)
+	ctx := context.Background()
+
+	r1, err := eng.RecordFeedbackOccurrence(ctx, "occ-res-1", NewMemory{
+		Kind: KindFeedback, Title: "issue one", Body: "issue one\n\ndetail one",
+		Author: "mcp", Source: "sync", Extra: map[string]any{"signal_type": "error"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := eng.RecordFeedbackOccurrence(ctx, "occ-res-2", NewMemory{
+		Kind: KindFeedback, Title: "issue two", Body: "issue two\n\ndetail two",
+		Author: "mcp", Source: "sync", Extra: map[string]any{"signal_type": "gap"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	learningID, _, _, err := eng.Record(ctx, NewMemory{
+		Kind: KindLearning, Title: "normal memory", Body: "not a feedback record", Source: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Resolve with note.
+	clk.Advance(time.Minute)
+	res1, err := eng.ResolveFeedbackWithResult(ctx, r1.IssueID, "commit abc1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Status != FeedbackResolved || res1.FixRef != "commit abc1234" {
+		t.Fatalf("res1 = %+v, want resolved with fix_ref", res1)
+	}
+	rec1, err := eng.GetByID(ctx, r1.IssueID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedAt := rec1.UpdatedAt
+
+	// Repeat resolution with different note and empty note must not overwrite.
+	for _, attempt := range []string{"commit ffffff", ""} {
+		clk.Advance(time.Minute)
+		rep, err := eng.ResolveFeedbackWithResult(ctx, r1.IssueID, attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Status != FeedbackAlreadyFixed || rep.FixRef != "commit abc1234" {
+			t.Fatalf("repeat(%q) = %+v, want already_fixed preserving commit abc1234", attempt, rep)
+		}
+		after, err := eng.GetByID(ctx, r1.IssueID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.UpdatedAt != resolvedAt || after.Extra["resolution_note"] != "commit abc1234" {
+			t.Fatalf("repeat(%q) mutated row: updated_at=%d (want %d), note=%v", attempt, after.UpdatedAt, resolvedAt, after.Extra["resolution_note"])
+		}
+	}
+
+	// Resolve without note.
+	clk.Advance(time.Minute)
+	res2, err := eng.ResolveFeedbackWithResult(ctx, r2.IssueID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Status != FeedbackResolved || res2.FixRef != "" {
+		t.Fatalf("res2 = %+v, want resolved with empty fix_ref", res2)
+	}
+
+	// Unknown ID and non-feedback ID both report FeedbackNotFound.
+	for _, id := range []string{"does-not-exist", learningID} {
+		nf, err := eng.ResolveFeedbackWithResult(ctx, id, "ignored")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nf.Status != FeedbackNotFound || nf.FixRef != "" {
+			t.Fatalf("resolve(%q) = %+v, want not_found", id, nf)
+		}
+	}
+	nonFB, err := eng.GetByID(ctx, learningID)
+	if err != nil || nonFB.Status != "active" {
+		t.Fatalf("non-feedback memory status = %v (err=%v), want active", nonFB, err)
+	}
+}
