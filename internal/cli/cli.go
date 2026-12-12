@@ -163,7 +163,7 @@ func usage(w io.Writer) error {
   update            self-update to the latest (or a chosen) release (--version --list --check --yes)
   warm              index this worktree and the served repos, then drop the graph of dead and unused worktrees (session start runs it in the background)
   sync              manual HTTP memory sync (--pull --push --full); auto-runs at session-start/stop
-  server            run the HTTP memory-sync server (--addr --data-dir --tls-cert --tls-key; needs RECARTO_SERVER_KEY)
+  server            run the HTTP memory-sync server (--addr --data-dir --tls-cert --tls-key; needs RECARTO_SERVER_KEY, optional RECARTO_SERVER_TRIAGE_KEY)
   export            export every project's full memory history to an archive (--out --repo --push --url --key)
   import [--url --key] <file>  upload a previously written export archive to the sync server
 `)

@@ -12,4 +12,4 @@ Include the version (`recarto version`), steps to reproduce and the impact.
 
 The code in this repository, including the HTTP sync server (`recarto server`) and its
 key-based authentication: `RECARTO_SERVER_KEY` on the server, `RECARTO_SYNC_KEY` on
-clients.
+clients, and `RECARTO_SERVER_TRIAGE_KEY` for remote issue triage on `/mcp`.

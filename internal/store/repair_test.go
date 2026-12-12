@@ -171,6 +171,14 @@ func seedPrecious(t *testing.T, st *Store) {
 			`INSERT INTO memory_sync_merges(id,canonical_id,updated_at) VALUES ('inc-1','m000',7)`); err != nil {
 			return err
 		}
+		if _, err := c.ExecContext(ctx,
+			`INSERT INTO issue_delivery_outbox(occurrence_id,destination,payload,created_at) VALUES ('occ-out-1','https://sync.example','{}',10)`); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx,
+			`INSERT INTO issue_occurrences(occurrence_id,issue_id,received_at) VALUES ('occ-in-1','iss-1',11)`); err != nil {
+			return err
+		}
 		for i := 0; i < seedDeltas; i++ {
 			if _, err := c.ExecContext(ctx,
 				`INSERT INTO graph_deltas(id,worktree,path,qualified_name,kind,change,at)
@@ -321,40 +329,28 @@ func TestRepairSalvagesPreciousTablesAndDropsDerivedGraph(t *testing.T) {
 	}
 	defer st.Close()
 
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memories`); got != seedMemories {
-		t.Errorf("memories = %d, want %d", got, seedMemories)
-	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_refs`); got != seedMemories {
-		t.Errorf("memory_refs = %d, want %d", got, seedMemories)
-	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_minhash`); got != seedMemories {
-		t.Errorf("memory_minhash = %d, want %d", got, seedMemories)
-	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_sync_outbox`); got != seedMemories {
-		t.Errorf("memory_sync_outbox = %d, want %d", got, seedMemories)
-	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_votes`); got != seedMemories {
-		t.Errorf("memory_votes = %d, want %d (orphaned row must be cleaned up)", got, seedMemories)
-	}
-	if got := scalar(t, st.DB, `SELECT upvote_count FROM memories WHERE id='m000'`); got != 1 {
-		t.Errorf("memories.upvote_count = %d, want 1", got)
-	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_tombstones`); got != 2 {
-		t.Errorf("memory_tombstones = %d, want 2", got)
-	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_sync_merges`); got != 1 {
-		t.Errorf("memory_sync_merges = %d, want 1", got)
-	}
-	if got := scalar(t, st.DB, `SELECT value FROM counters WHERE scope='lifetime' AND metric='records'`); got != 42 {
-		t.Errorf("counters value = %d, want 42", got)
-	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM sessions`); got != 1 {
-		t.Errorf("sessions = %d, want 1", got)
-	}
-	// graph_deltas is a historical journal read alongside sessions — NOT
-	// rebuildable graph state — so it must survive a repair.
-	if got := scalar(t, st.DB, `SELECT count(*) FROM graph_deltas`); got != seedDeltas {
-		t.Errorf("graph_deltas = %d, want %d", got, seedDeltas)
+	for _, tc := range []struct {
+		name, query string
+		want        int
+	}{
+		{"memories", `SELECT count(*) FROM memories`, seedMemories},
+		{"memory_refs", `SELECT count(*) FROM memory_refs`, seedMemories},
+		{"memory_minhash", `SELECT count(*) FROM memory_minhash`, seedMemories},
+		{"memory_sync_outbox", `SELECT count(*) FROM memory_sync_outbox`, seedMemories},
+		{"memory_votes", `SELECT count(*) FROM memory_votes`, seedMemories},
+		{"memories.upvote_count", `SELECT upvote_count FROM memories WHERE id='m000'`, 1},
+		{"memory_tombstones", `SELECT count(*) FROM memory_tombstones`, 2},
+		{"memory_sync_merges", `SELECT count(*) FROM memory_sync_merges`, 1},
+		{"issue_delivery_outbox", `SELECT count(*) FROM issue_delivery_outbox`, 1},
+		{"issue_occurrences", `SELECT count(*) FROM issue_occurrences`, 1},
+		{"counters", `SELECT value FROM counters WHERE scope='lifetime' AND metric='records'`, 42},
+		{"sessions", `SELECT count(*) FROM sessions`, 1},
+		// graph_deltas is a historical journal read alongside sessions, not rebuildable graph state.
+		{"graph_deltas", `SELECT count(*) FROM graph_deltas`, seedDeltas},
+	} {
+		if got := scalar(t, st.DB, tc.query); got != tc.want {
+			t.Errorf("%s = %d, want %d", tc.name, got, tc.want)
+		}
 	}
 
 	// The derived graph is dropped and its freshness token cleared, so the next

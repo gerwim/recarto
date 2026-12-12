@@ -779,7 +779,7 @@ reachable from localhost.
 Whichever proxy you use, it must:
 1. **Terminate TLS** — the bearer token travels in the `Authorization` header and must
    never cross an unencrypted public hop.
-2. **Forward the request path unmodified** (`/v1/repos/{key}/changes`, `/healthz`).
+2. **Forward the request path unmodified** (`/v1/repos/{key}/changes`, `/v1/issues`, `/v1/import`, `/mcp`, `/healthz`).
 3. **Allow request bodies up to 32 MB** (`client_max_body_size 32m;` in nginx) and not
    strip `Content-Encoding: gzip`.
 
@@ -816,6 +816,73 @@ within headroom; it only matters if you're fronting a large fleet.
 
 State lives entirely in the named `recarto-sync-data` volume — back it up like any other
 SQLite data directory, and it survives `docker compose restart`/upgrades.
+
+### Issue reports (one-way delivery)
+
+- **Which reports leave the machine:** Only new `report_recarto_issue` calls (`error`,
+  `quality`, `friction`, `gap`) made while both `issue-reports` and `sync` are enabled and
+  `RECARTO_SYNC_URL`/`RECARTO_SYNC_KEY` are set. Each call is still saved locally, filtered
+  for secrets before writing, and should not include proprietary source code. Delivery works
+  from non-git scratch directories and multi-repo sessions, counting once per call. Older
+  local reports, prior local counts, and prior source repos are never backfilled. Local
+  `recarto feedback` commands stay local and never pull central reports or resolutions back;
+  manual archives (`recarto export`/`recarto import`) and ordinary per-repo memory sync
+  (including project bugs and memory ratings) stay separate.
+- **How to recognize unconfirmed delivery:** `report_recarto_issue` waits up to
+  `RECARTO_SYNC_TIMEOUT` (default 5s) and returns `"delivery": "delivered"` only after the
+  sync server saves the occurrence (`"delivery": "local"` when sync is off or unconfigured).
+  On failure, server rejection, or timeout, the report is still saved locally and the tool
+  returns `"delivery": "unconfirmed"` with a `"warning"` stating that server delivery was
+  not confirmed and whether it will retry.
+- **Limits of retry when a VM is discarded:** Unconfirmed occurrences from transient
+  failures or timeouts stay queued in the local feedback store and retry automatically on
+  subsequent sync opportunities (later `report_recarto_issue` calls, `recarto serve`
+  periodic sync, SessionStart/Stop hooks, and `recarto sync` / `recarto sync --push`) only
+  while that local store survives and the same `RECARTO_SYNC_URL` remains configured.
+  Permanent per-payload rejections (`400`, `413`, `422`) are dropped from the retry queue so
+  they do not block later reports. Retries of already-accepted occurrences are idempotent.
+  If a disposable VM is discarded before an unconfirmed delivery reaches the server, its
+  local queue is lost with the VM and that report cannot be retried.
+
+### Remote issue triage over MCP (for Kanship)
+
+`recarto server` exposes the central issue inbox over a stateless Streamable HTTP MCP endpoint at `/mcp`. A maintainer can triage reports collected from all projects in a fresh session without the original reporting VM or a local MCP launcher.
+
+#### Server setup
+
+Set `RECARTO_SERVER_TRIAGE_KEY` to a random token distinct from `RECARTO_SERVER_KEY`:
+
+```sh
+# Standalone CLI
+export RECARTO_SERVER_KEY=<sync-token>
+export RECARTO_SERVER_TRIAGE_KEY=<distinct-maintainer-token>
+recarto server --addr 127.0.0.1:8080 --data-dir /var/lib/recarto-server
+```
+
+For Docker Compose, uncomment `RECARTO_SERVER_TRIAGE_KEY` in `.env` and restart with `docker compose up -d`.
+
+When `RECARTO_SERVER_TRIAGE_KEY` is unset, blank, or equal to `RECARTO_SERVER_KEY`, `/mcp` stays unavailable (`503 Service Unavailable`) while ordinary memory sync and `POST /v1/issues` continue normally.
+
+#### Adding the remote MCP server to Kanship
+
+Register the sync server's remote MCP URL in Kanship's Recarto project settings:
+
+- **Transport:** Streamable HTTP (remote MCP URL)
+- **URL:** `https://<sync-server-host>/mcp`
+- **Header:** `Authorization: Bearer <RECARTO_SERVER_TRIAGE_KEY>`
+
+Keep `RECARTO_SERVER_TRIAGE_KEY` only in the Recarto project configuration. Never reuse `RECARTO_SYNC_KEY` / `RECARTO_SERVER_KEY`: ordinary sync credentials receive `401 Unauthorized` on `/mcp`, and `RECARTO_SERVER_TRIAGE_KEY` receives `401 Unauthorized` on `/v1/*` sync and issue-submission endpoints.
+
+#### Triage operations
+
+- **`list_recarto_issues`**: Lists central issue reports across all projects and report types, ranked by occurrence count descending then most recent (`updated_at` descending).
+  - Arguments: `status` (`"open"` default, `"fixed"`, or `"all"`), `limit` (default `50`, max `200`), `offset` (default `0`).
+  - Returns compact summaries (`id`, `title`, `status`, `type`, optional `severity`, `count`) plus `count`, `total`, `has_more`, and `next_offset` so every match is reachable. An empty result returns `issues: []` with `total: 0` (not an error); invalid inputs or server/store failures return an MCP tool error (`isError: true`).
+- **`get_recarto_issue`**: Looks up an open or fixed report by `id`.
+  - Returns `found: true` with `issue` (`id`, `title`, `status`, `type`, `severity`, `count`, `detail`, `tool`, `repro`, `suggested_fix`, `recarto_version`, `source_repos`, `fix_ref`, `created_at`, `updated_at`), or `found: false` for unknown IDs.
+- **`resolve_recarto_issue`**: Marks an open report fixed centrally by `id`, optionally storing `fix_ref` (for example, a Git commit hash or PR link).
+  - Returns `outcome`: `"resolved"` (persists across server restarts, removes the report from the default open list, and remains visible by ID and in `status: "fixed"` / `"all"`), `"already_fixed"` (preserves any existing `fix_ref` without overwriting), or `"not_found"`.
+  - A fresh recurrence of the same problem with a new occurrence ID opens a separate new report and leaves the fixed report untouched.
 
 ### Seed the server from an existing local history
 

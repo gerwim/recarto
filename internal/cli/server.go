@@ -31,10 +31,6 @@ func ServerCmd(ctx context.Context, out io.Writer, args []string) error {
 		return err
 	}
 
-	key := os.Getenv("RECARTO_SERVER_KEY")
-	if key == "" {
-		return errors.New("recarto server: RECARTO_SERVER_KEY must be set (a static bearer token shared by every client)")
-	}
 	if (*tlsCert == "") != (*tlsKey == "") {
 		return errors.New("recarto server: --tls-cert and --tls-key must be given together")
 	}
@@ -51,7 +47,10 @@ func ServerCmd(ctx context.Context, out io.Writer, args []string) error {
 		dir = filepath.Join(base, "recarto-server")
 	}
 
-	srv := syncserver.New(key, dir)
+	srv, err := newSyncServerFromEnv(dir, out)
+	if err != nil {
+		return err
+	}
 	defer func() { _ = srv.Close() }()
 
 	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
@@ -69,6 +68,10 @@ func ServerCmd(ctx context.Context, out io.Writer, args []string) error {
 	}()
 
 	fmt.Fprintf(out, "recarto server listening on %s (data-dir=%s)\n", *addr, dir)
+	if srv.TriageEnabled() {
+		// Startup status output is best-effort; a closed stdout must not abort the daemon.
+		_, _ = fmt.Fprintln(out, "recarto server: remote issue triage MCP enabled on /mcp")
+	}
 
 	select {
 	case err := <-errCh:
@@ -81,4 +84,18 @@ func ServerCmd(ctx context.Context, out io.Writer, args []string) error {
 		defer shutdownCancel()
 		return httpSrv.Shutdown(shutdownCtx)
 	}
+}
+
+func newSyncServerFromEnv(dir string, out io.Writer) (*syncserver.Server, error) {
+	key := os.Getenv("RECARTO_SERVER_KEY")
+	if key == "" {
+		return nil, errors.New("recarto server: RECARTO_SERVER_KEY must be set (a static bearer token shared by every client)")
+	}
+	triageKey := os.Getenv("RECARTO_SERVER_TRIAGE_KEY")
+	srv := syncserver.New(key, dir, syncserver.WithTriageKey(triageKey))
+	if triageKey != "" && !srv.TriageEnabled() {
+		// Startup warning output is best-effort; a closed stdout must not prevent server startup.
+		_, _ = fmt.Fprintln(out, "recarto server: warning: RECARTO_SERVER_TRIAGE_KEY is blank or matches RECARTO_SERVER_KEY; remote issue triage on /mcp is disabled")
+	}
+	return srv, nil
 }

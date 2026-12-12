@@ -3,12 +3,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/feedback"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/unixhttptest"
 )
 
 func seedFeedback(t *testing.T) string {
@@ -104,5 +107,35 @@ func TestFeedbackListShowResolve(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "search_content rejected") {
 		t.Fatalf("--all did not show the resolved report:\n%s", out.String())
+	}
+}
+
+func TestFeedbackActionsStayLocalWhenSyncConfigured(t *testing.T) {
+	var hits atomic.Int32
+	srvURL := unixhttptest.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "feedback CLI must never call sync server", http.StatusInternalServerError)
+	}))
+
+	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
+	t.Setenv("RECARTO_SYNC_URL", srvURL)
+	t.Setenv("RECARTO_SYNC_KEY", "k")
+	ctx := context.Background()
+	id := seedFeedback(t)
+
+	var out bytes.Buffer
+	for _, args := range [][]string{
+		{"list"},
+		{"show", id},
+		{"resolve", id, "--note", "local-only"},
+		{"list", "--all"},
+	} {
+		out.Reset()
+		if err := Feedback(ctx, &out, args); err != nil {
+			t.Fatalf("feedback %v: %v", args, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("feedback CLI made %d HTTP requests, want 0", hits.Load())
 	}
 }
