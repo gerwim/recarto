@@ -47,16 +47,18 @@ func Sync(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 		fmt.Fprintln(w, "sync: off (recarto config enable sync turns it on)")
 		return nil
 	}
-	if len(targets) == 0 {
-		fmt.Fprintln(w, "sync: not configured (set RECARTO_SYNC_URL and RECARTO_SYNC_KEY; "+
-			"this repo also needs a resolvable root commit, or RECARTO_SYNC_REPO)")
-		return nil
-	}
 
 	doPull, doPush := *pull, *push
 	if !doPull && !doPush {
 		doPull, doPush = true, true
 	}
+	doIssues := doPush && a.CanSyncIssues()
+	if len(targets) == 0 && !doIssues {
+		fmt.Fprintln(w, "sync: not configured (set RECARTO_SYNC_URL and RECARTO_SYNC_KEY; "+
+			"this repo also needs a resolvable root commit, or RECARTO_SYNC_REPO)")
+		return nil
+	}
+
 	for _, t := range targets {
 		fmt.Fprintf(w, "sync: %s key %s\n", t.label, t.s.RepoKeyValue())
 		if *full {
@@ -77,6 +79,16 @@ func Sync(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 			}
 			fmt.Fprintf(w, "%s push: ok\n", t.label)
 		}
+	}
+	if doIssues {
+		n, err := a.IssueSync.FlushPending(ctx)
+		if err != nil {
+			if n > 0 {
+				fmt.Fprintf(w, "issues push: %d delivered\n", n)
+			}
+			return fmt.Errorf("issues push: %w", err)
+		}
+		fmt.Fprintf(w, "issues push: ok (%d delivered)\n", n)
 	}
 	return nil
 }

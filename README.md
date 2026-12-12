@@ -779,7 +779,7 @@ reachable from localhost.
 Whichever proxy you use, it must:
 1. **Terminate TLS** — the bearer token travels in the `Authorization` header and must
    never cross an unencrypted public hop.
-2. **Forward the request path unmodified** (`/v1/repos/{key}/changes`, `/healthz`).
+2. **Forward the request path unmodified** (`/v1/repos/{key}/changes`, `/v1/issues`, `/v1/import`, `/healthz`).
 3. **Allow request bodies up to 32 MB** (`client_max_body_size 32m;` in nginx) and not
    strip `Content-Encoding: gzip`.
 
@@ -816,6 +816,33 @@ within headroom; it only matters if you're fronting a large fleet.
 
 State lives entirely in the named `recarto-sync-data` volume — back it up like any other
 SQLite data directory, and it survives `docker compose restart`/upgrades.
+
+### Issue reports (one-way delivery)
+
+- **Which reports leave the machine:** Only new `report_recarto_issue` calls (`error`,
+  `quality`, `friction`, `gap`) made while both `issue-reports` and `sync` are enabled and
+  `RECARTO_SYNC_URL`/`RECARTO_SYNC_KEY` are set. Each call is still saved locally, filtered
+  for secrets before writing, and should not include proprietary source code. Delivery works
+  from non-git scratch directories and multi-repo sessions, counting once per call. Older
+  local reports, prior local counts, and prior source repos are never backfilled. Local
+  `recarto feedback` commands stay local and never pull central reports or resolutions back;
+  manual archives (`recarto export`/`recarto import`) and ordinary per-repo memory sync
+  (including project bugs and memory ratings) stay separate.
+- **How to recognize unconfirmed delivery:** `report_recarto_issue` waits up to
+  `RECARTO_SYNC_TIMEOUT` (default 5s) and returns `"delivery": "delivered"` only after the
+  sync server saves the occurrence (`"delivery": "local"` when sync is off or unconfigured).
+  On failure, server rejection, or timeout, the report is still saved locally and the tool
+  returns `"delivery": "unconfirmed"` with a `"warning"` stating that server delivery was
+  not confirmed and whether it will retry.
+- **Limits of retry when a VM is discarded:** Unconfirmed occurrences from transient
+  failures or timeouts stay queued in the local feedback store and retry automatically on
+  subsequent sync opportunities (later `report_recarto_issue` calls, `recarto serve`
+  periodic sync, SessionStart/Stop hooks, and `recarto sync` / `recarto sync --push`) only
+  while that local store survives and the same `RECARTO_SYNC_URL` remains configured.
+  Permanent per-payload rejections (`400`, `413`, `422`) are dropped from the retry queue so
+  they do not block later reports. Retries of already-accepted occurrences are idempotent.
+  If a disposable VM is discarded before an unconfirmed delivery reaches the server, its
+  local queue is lost with the VM and that report cannot be retried.
 
 ### Seed the server from an existing local history
 

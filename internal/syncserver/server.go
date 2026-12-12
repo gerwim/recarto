@@ -62,6 +62,7 @@ type Server struct {
 
 	mu     sync.Mutex
 	stores map[string]*repoStore
+	inbox  *issueInbox
 }
 
 // New returns a Server. key must be non-empty (callers must refuse to start
@@ -83,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/repos/{key}/changes", s.rateLimit(s.requireKey(withGzipResponse(s.handleGetChanges))))
 	mux.HandleFunc("POST /v1/repos/{key}/changes", s.rateLimit(s.requireKey(withGzipResponse(s.handlePostChanges))))
 	mux.HandleFunc("POST /v1/import", s.rateLimit(s.requireKey(s.handleImport)))
+	mux.HandleFunc("POST /v1/issues", s.rateLimit(s.requireKey(withGzipResponse(s.handlePostIssue))))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
 }
@@ -96,6 +98,12 @@ func (s *Server) Close() error {
 		if err := rs.st.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if s.inbox != nil {
+		if err := s.inbox.st.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.inbox = nil
 	}
 	return firstErr
 }

@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 31
+const schemaVersion = 32
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -716,6 +716,26 @@ CREATE TABLE IF NOT EXISTS memory_votes (
 		}
 		return wipeCodeGraph(ctx, c)
 	}},
+	// v32: client pending delivery outbox and server idempotency ledger for
+	// one-way Recarto issue reports. Additive only; code graph is untouched.
+	{sql: `
+CREATE TABLE IF NOT EXISTS issue_delivery_outbox (
+  occurrence_id TEXT PRIMARY KEY,
+  destination   TEXT NOT NULL,
+  payload       TEXT NOT NULL,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issue_delivery_dest
+  ON issue_delivery_outbox(destination, created_at, occurrence_id);
+
+CREATE TABLE IF NOT EXISTS issue_occurrences (
+  occurrence_id TEXT PRIMARY KEY,
+  issue_id      TEXT NOT NULL,
+  received_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issue_occurrences_issue
+  ON issue_occurrences(issue_id);
+`},
 }
 
 // wipeCodeGraph runs inside the migration's transaction, rebuilding the code
