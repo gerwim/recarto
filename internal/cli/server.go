@@ -69,7 +69,8 @@ func ServerCmd(ctx context.Context, out io.Writer, args []string) error {
 
 	fmt.Fprintf(out, "recarto server listening on %s (data-dir=%s)\n", *addr, dir)
 	if srv.TriageEnabled() {
-		fmt.Fprintln(out, "recarto server: remote issue triage MCP enabled on /mcp")
+		// Startup status output is best-effort; a closed stdout must not abort the daemon.
+		_, _ = fmt.Fprintln(out, "recarto server: remote issue triage MCP enabled on /mcp")
 	}
 
 	select {
@@ -93,7 +94,8 @@ func newSyncServerFromEnv(dir string, out io.Writer) (*syncserver.Server, error)
 	triageKey := os.Getenv("RECARTO_SERVER_TRIAGE_KEY")
 	srv := syncserver.New(key, dir, syncserver.WithTriageKey(triageKey))
 	if triageKey != "" && !srv.TriageEnabled() {
-		fmt.Fprintln(out, "recarto server: warning: RECARTO_SERVER_TRIAGE_KEY is blank or matches RECARTO_SERVER_KEY; remote issue triage on /mcp is disabled")
+		// Startup warning output is best-effort; a closed stdout must not prevent server startup.
+		_, _ = fmt.Fprintln(out, "recarto server: warning: RECARTO_SERVER_TRIAGE_KEY is blank or matches RECARTO_SERVER_KEY; remote issue triage on /mcp is disabled")
 	}
 	return srv, nil
 }
