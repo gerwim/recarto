@@ -19,7 +19,10 @@ type FeedbackOccurrenceResult struct {
 	Deduplicated bool // true when occurrenceID was already recorded previously
 }
 
-var feedbackBackfillKeys = []string{
+// FeedbackOptionalKeys are the optional string fields a feedback memory's
+// Extra may carry. The sync server stores exactly these and a reinforcing
+// occurrence backfills them, so both sides must read this one list.
+var FeedbackOptionalKeys = []string{
 	"severity",
 	"tool",
 	"repro",
@@ -146,7 +149,7 @@ func backfillFeedbackExtra(existingJSON string, incoming map[string]any) (string
 		}
 	}
 	changed := false
-	for _, k := range feedbackBackfillKeys {
+	for _, k := range FeedbackOptionalKeys {
 		inVal, _ := incoming[k].(string)
 		if inVal == "" {
 			continue

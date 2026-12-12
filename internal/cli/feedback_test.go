@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +11,7 @@ import (
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/feedback"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/unixhttptest"
 )
 
 func seedFeedback(t *testing.T) string {
@@ -112,14 +112,13 @@ func TestFeedbackListShowResolve(t *testing.T) {
 
 func TestFeedbackActionsStayLocalWhenSyncConfigured(t *testing.T) {
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvURL := unixhttptest.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		http.Error(w, "feedback CLI must never call sync server", http.StatusInternalServerError)
 	}))
-	t.Cleanup(srv.Close)
 
 	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
-	t.Setenv("RECARTO_SYNC_URL", srv.URL)
+	t.Setenv("RECARTO_SYNC_URL", srvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "k")
 	ctx := context.Background()
 	id := seedFeedback(t)

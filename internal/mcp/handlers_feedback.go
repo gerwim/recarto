@@ -134,41 +134,32 @@ func reportRecartoIssue(ctx context.Context, a *app.App, in ReportRecartoIssueIn
 }
 
 func captureIssueSource(a *app.App) (repoID, repoName string, repos []string) {
-	nameOrID := func(gc gitctx.Context) string {
-		if gc.RepoName != "" {
-			return gc.RepoName
+	seen := map[string]bool{}
+	add := func(gc gitctx.Context) {
+		s := gc.RepoName
+		if s == "" {
+			s = gc.RepoID
 		}
-		return gc.RepoID
+		if s != "" && !seen[s] {
+			seen[s] = true
+			repos = append(repos, s)
+		}
 	}
 	if !a.Git.NonGit {
-		repoID, repoName = a.Git.RepoID, a.Git.RepoName
-		seen := map[string]bool{}
-		add := func(gc gitctx.Context) {
-			if s := nameOrID(gc); s != "" && !seen[s] {
-				seen[s] = true
-				repos = append(repos, s)
-			}
-		}
 		add(a.Git)
 		for _, rc := range a.Repos {
 			add(rc.Git)
 		}
-		return repoID, repoName, repos
+		return a.Git.RepoID, a.Git.RepoName, repos
 	}
 	if len(a.Repos) == 1 {
 		gc := a.Repos[0].Git
-		if s := nameOrID(gc); s != "" {
-			repos = []string{s}
-		}
+		add(gc)
 		return gc.RepoID, gc.RepoName, repos
 	}
 	if len(a.Repos) > 1 {
-		seen := map[string]bool{}
 		for _, rc := range a.Repos {
-			if s := nameOrID(rc.Git); s != "" && !seen[s] {
-				seen[s] = true
-				repos = append(repos, s)
-			}
+			add(rc.Git)
 		}
 		sort.Strings(repos)
 		return "", "", repos

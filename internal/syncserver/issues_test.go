@@ -333,3 +333,23 @@ func TestCentralInboxDurabilityAcrossRestartAndProjectSyncPreserved(t *testing.T
 		t.Fatalf("project bug sync records = %+v, want bug-1 with 1 vote", changes.Records)
 	}
 }
+
+func TestOccurrenceOptionalFieldsMatchFeedbackOptionalKeys(t *testing.T) {
+	occ := syncwire.IssueOccurrence{
+		SignalType: "error", Title: "t", Detail: "d",
+		Severity: "high", Tool: "recall_memory", Repro: "r", SuggestedFix: "f",
+		SourceRepoID: "id", SourceRepoName: "name", RecartoVersion: "v1",
+	}
+	fields := occurrenceOptionalFields(occ)
+	for _, k := range memory.FeedbackOptionalKeys {
+		if fields[k] == "" {
+			t.Errorf("FeedbackOptionalKeys has %q, but no occurrence field maps to it", k)
+		}
+	}
+	extra := occurrenceToNewMemory(occ).Extra
+	for k, v := range fields {
+		if extra[k] != v {
+			t.Errorf("Extra[%q] = %v, want %q: the field is missing from memory.FeedbackOptionalKeys", k, extra[k], v)
+		}
+	}
+}

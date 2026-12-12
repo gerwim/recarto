@@ -110,12 +110,8 @@ func (s *Server) handlePostIssue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, syncwire.SubmitIssueResponse{Accepted: true})
 }
 
-func occurrenceToNewMemory(occ syncwire.IssueOccurrence) memory.NewMemory {
-	extra := map[string]any{
-		"signal_type": occ.SignalType,
-		"detail":      occ.Detail,
-	}
-	for k, v := range map[string]string{
+func occurrenceOptionalFields(occ syncwire.IssueOccurrence) map[string]string {
+	return map[string]string{
 		"severity":         occ.Severity,
 		"tool":             occ.Tool,
 		"repro":            occ.Repro,
@@ -123,8 +119,17 @@ func occurrenceToNewMemory(occ syncwire.IssueOccurrence) memory.NewMemory {
 		"source_repo_id":   occ.SourceRepoID,
 		"source_repo_name": occ.SourceRepoName,
 		"recarto_version":  occ.RecartoVersion,
-	} {
-		if v != "" {
+	}
+}
+
+func occurrenceToNewMemory(occ syncwire.IssueOccurrence) memory.NewMemory {
+	extra := map[string]any{
+		"signal_type": occ.SignalType,
+		"detail":      occ.Detail,
+	}
+	fields := occurrenceOptionalFields(occ)
+	for _, k := range memory.FeedbackOptionalKeys {
+		if v := fields[k]; v != "" {
 			extra[k] = v
 		}
 	}
