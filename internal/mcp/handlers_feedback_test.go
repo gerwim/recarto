@@ -473,7 +473,11 @@ func TestReportRecartoIssueSwitchesNoBackfillRecurrenceAndSecrets(t *testing.T) 
 	// 5. Fix the central report, then report again from the same client (which still
 	//    reinforces locally). Server must open a NEW active ID while keeping the fixed
 	//    report intact.
-	origCentralID := central[0].ID
+	assertRecurrenceAfterFix(t, ctx, a, inboxEng, central[0].ID)
+}
+
+func assertRecurrenceAfterFix(t *testing.T, ctx context.Context, a *app.App, inboxEng *memory.Engine, origCentralID string) {
+	t.Helper()
 	if ok, err := inboxEng.ResolveFeedback(ctx, origCentralID, "fixed in 111aaaa"); err != nil || !ok {
 		t.Fatalf("ResolveFeedback = (%v, %v)", ok, err)
 	}

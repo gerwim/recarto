@@ -25,11 +25,10 @@ func newTestFeedbackEngine(t *testing.T) (*Engine, *clock.Fake) {
 	return New(st, ledger.New(st), clk), clk
 }
 
-func TestRecordFeedbackOccurrenceLifecycle(t *testing.T) {
-	eng, clk := newTestFeedbackEngine(t)
+func TestRecordFeedbackOccurrencePreservesSignalTypes(t *testing.T) {
+	eng, _ := newTestFeedbackEngine(t)
 	ctx := context.Background()
 
-	// All 4 signal types are preserved with their details and version metadata.
 	typeCases := []struct {
 		st     string
 		title  string
@@ -72,43 +71,44 @@ func TestRecordFeedbackOccurrenceLifecycle(t *testing.T) {
 			t.Fatalf("type %s: extra mismatch: %+v", tc.st, rec.Extra)
 		}
 	}
+}
 
-	// Cross-project near-duplicate reinforces one stable ID, unions sources, and
-	// backfills missing optional Extra fields without overwriting existing ones.
-	first, err := eng.RecordFeedbackOccurrence(ctx, "occ-1", NewMemory{
+func sampleFeedbackOccurrence(repo string, extra map[string]any) NewMemory {
+	return NewMemory{
 		Kind:   KindFeedback,
 		Title:  "search_content rejects query parameter on regex calls",
 		Body:   "search_content rejects query parameter on regex calls\n\nCalling search_content with a regex pattern fails with invalid argument error in go repos.",
-		Refs:   []Ref{{Type: RefTag, Value: "repo:proj-a"}},
+		Refs:   []Ref{{Type: RefTag, Value: "repo:" + repo}},
 		Author: "mcp",
 		Source: "sync",
-		Extra: map[string]any{
-			"signal_type":     "error",
-			"detail":          "Calling search_content with a regex pattern fails with invalid argument error in go repos.",
-			"tool":            "search_content",
-			"recarto_version": "1.9.0",
-		},
-	})
+		Extra:  extra,
+	}
+}
+
+func TestRecordFeedbackOccurrenceLifecycle(t *testing.T) {
+	eng, clk := newTestFeedbackEngine(t)
+	ctx := context.Background()
+
+	// Cross-project near-duplicate reinforces one stable ID, unions sources, and
+	// backfills missing optional Extra fields without overwriting existing ones.
+	first, err := eng.RecordFeedbackOccurrence(ctx, "occ-1", sampleFeedbackOccurrence("proj-a", map[string]any{
+		"signal_type":     "error",
+		"detail":          "Calling search_content with a regex pattern fails with invalid argument error in go repos.",
+		"tool":            "search_content",
+		"recarto_version": "1.9.0",
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	clk.Advance(time.Minute)
 
-	second, err := eng.RecordFeedbackOccurrence(ctx, "occ-2", NewMemory{
-		Kind:   KindFeedback,
-		Title:  "search_content rejects query parameter on regex calls",
-		Body:   "search_content rejects query parameter on regex calls\n\nCalling search_content with a regex pattern fails with invalid argument error in go repos.",
-		Refs:   []Ref{{Type: RefTag, Value: "repo:proj-b"}},
-		Author: "mcp",
-		Source: "sync",
-		Extra: map[string]any{
-			"signal_type":     "error",
-			"tool":            "different_tool_must_not_overwrite",
-			"severity":        "high",
-			"suggested_fix":   "accept regex cleanly",
-			"recarto_version": "1.9.1",
-		},
-	})
+	second, err := eng.RecordFeedbackOccurrence(ctx, "occ-2", sampleFeedbackOccurrence("proj-b", map[string]any{
+		"signal_type":     "error",
+		"tool":            "different_tool_must_not_overwrite",
+		"severity":        "high",
+		"suggested_fix":   "accept regex cleanly",
+		"recarto_version": "1.9.1",
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,15 +117,7 @@ func TestRecordFeedbackOccurrenceLifecycle(t *testing.T) {
 	}
 
 	// Idempotent retry of occ-1 before fix must not double-count.
-	retryBefore, err := eng.RecordFeedbackOccurrence(ctx, "occ-1", NewMemory{
-		Kind:   KindFeedback,
-		Title:  "search_content rejects query parameter on regex calls",
-		Body:   "search_content rejects query parameter on regex calls\n\nCalling search_content with a regex pattern fails with invalid argument error in go repos.",
-		Refs:   []Ref{{Type: RefTag, Value: "repo:proj-c"}},
-		Author: "mcp",
-		Source: "sync",
-		Extra:  map[string]any{"signal_type": "error"},
-	})
+	retryBefore, err := eng.RecordFeedbackOccurrence(ctx, "occ-1", sampleFeedbackOccurrence("proj-c", map[string]any{"signal_type": "error"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +125,13 @@ func TestRecordFeedbackOccurrenceLifecycle(t *testing.T) {
 		t.Fatalf("retryBefore = %+v, want deduplicated %s", retryBefore, first.IssueID)
 	}
 
-	rec, err := eng.GetByID(ctx, first.IssueID)
+	assertReinforcedFeedbackState(t, ctx, eng, first.IssueID)
+	assertPostFixRetryAndRecurrence(t, ctx, eng, clk, first.IssueID)
+}
+
+func assertReinforcedFeedbackState(t *testing.T, ctx context.Context, eng *Engine, issueID string) {
+	t.Helper()
+	rec, err := eng.GetByID(ctx, issueID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,50 +148,34 @@ func TestRecordFeedbackOccurrenceLifecycle(t *testing.T) {
 	if !refSet["repo:proj-a"] || !refSet["repo:proj-b"] || refSet["repo:proj-c"] {
 		t.Fatalf("refs = %+v, want proj-a and proj-b only", rec.Refs)
 	}
+}
 
-	// Fix the central report.
+func assertPostFixRetryAndRecurrence(t *testing.T, ctx context.Context, eng *Engine, clk *clock.Fake, origID string) {
+	t.Helper()
 	clk.Advance(time.Minute)
-	done, err := eng.ResolveFeedback(ctx, first.IssueID, "fixed in commit abc1234")
+	done, err := eng.ResolveFeedback(ctx, origID, "fixed in commit abc1234")
 	if err != nil || !done {
 		t.Fatalf("ResolveFeedback = (%v, %v), want (true, nil)", done, err)
 	}
 
-	// Retry of already-accepted occ-1 AFTER fix must be an idempotent no-op.
-	retryAfter, err := eng.RecordFeedbackOccurrence(ctx, "occ-1", NewMemory{
-		Kind:   KindFeedback,
-		Title:  "search_content rejects query parameter on regex calls",
-		Body:   "search_content rejects query parameter on regex calls\n\nCalling search_content with a regex pattern fails with invalid argument error in go repos.",
-		Refs:   []Ref{{Type: RefTag, Value: "repo:proj-d"}},
-		Author: "mcp",
-		Source: "sync",
-		Extra:  map[string]any{"signal_type": "error"},
-	})
+	retryAfter, err := eng.RecordFeedbackOccurrence(ctx, "occ-1", sampleFeedbackOccurrence("proj-d", map[string]any{"signal_type": "error"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !retryAfter.Deduplicated || retryAfter.IssueID != first.IssueID {
-		t.Fatalf("retryAfter = %+v, want deduplicated %s", retryAfter, first.IssueID)
+	if !retryAfter.Deduplicated || retryAfter.IssueID != origID {
+		t.Fatalf("retryAfter = %+v, want deduplicated %s", retryAfter, origID)
 	}
 
-	// Fresh occurrence after fix gets a NEW open ID; resolved report stays intact.
 	clk.Advance(time.Minute)
-	reopened, err := eng.RecordFeedbackOccurrence(ctx, "occ-3", NewMemory{
-		Kind:   KindFeedback,
-		Title:  "search_content rejects query parameter on regex calls",
-		Body:   "search_content rejects query parameter on regex calls\n\nCalling search_content with a regex pattern fails with invalid argument error in go repos.",
-		Refs:   []Ref{{Type: RefTag, Value: "repo:proj-e"}},
-		Author: "mcp",
-		Source: "sync",
-		Extra:  map[string]any{"signal_type": "error"},
-	})
+	reopened, err := eng.RecordFeedbackOccurrence(ctx, "occ-3", sampleFeedbackOccurrence("proj-e", map[string]any{"signal_type": "error"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.Reinforced || reopened.Deduplicated || reopened.IssueID == first.IssueID {
-		t.Fatalf("reopened = %+v, want new open ID != %s", reopened, first.IssueID)
+	if reopened.Reinforced || reopened.Deduplicated || reopened.IssueID == origID {
+		t.Fatalf("reopened = %+v, want new open ID != %s", reopened, origID)
 	}
 
-	oldRec, err := eng.GetByID(ctx, first.IssueID)
+	oldRec, err := eng.GetByID(ctx, origID)
 	if err != nil {
 		t.Fatal(err)
 	}
