@@ -19,6 +19,7 @@ import (
 	"github.com/gerwim/recarto/internal/graph"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/remotesync"
 	"github.com/gerwim/recarto/internal/snapshot"
 	"github.com/gerwim/recarto/internal/store"
 )
@@ -633,6 +634,9 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 	if a.Workspace != nil && a.Workspace.Sync != nil {
 		boundedSync(ctx, syncPushBudget, a.Workspace.Sync.Push)
 	}
+	if a.CanSyncIssues() {
+		flushPendingIssuesBounded(ctx, a)
+	}
 
 	// Opportunistic memory compaction (best-effort, gated to once per interval,
 	// single-flight across worktrees). Runs before recall so this session's
@@ -975,6 +979,19 @@ func pushStopSync(ctx context.Context, a *app.App) {
 	if a.Workspace != nil && a.Workspace.Sync != nil {
 		boundedSync(ctx, syncPushBudget, a.Workspace.Sync.Push)
 	}
+	if a.CanSyncIssues() {
+		flushPendingIssuesBounded(ctx, a)
+	}
+}
+
+func flushPendingIssuesBounded(ctx context.Context, a *app.App) {
+	boundedSync(ctx, syncPushBudget, func(sctx context.Context) error {
+		_, err := a.IssueSync.FlushPending(sctx)
+		if remotesync.IsPermanentRejection(err) {
+			fmt.Fprintf(os.Stderr, "recarto: dropped rejected issue report: %v\n", err)
+		}
+		return err
+	})
 }
 
 // handleStop closes the session row and, at most once per session, blocks the

@@ -437,12 +437,12 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs31(t *testing.T) {
-	if schemaVersion != 31 {
-		t.Fatalf("schemaVersion = %d, want 31", schemaVersion)
+func TestSchemaVersionIs32(t *testing.T) {
+	if schemaVersion != 32 {
+		t.Fatalf("schemaVersion = %d, want 32", schemaVersion)
 	}
-	if len(migrations) != 31 {
-		t.Fatalf("len(migrations) = %d, want 31", len(migrations))
+	if len(migrations) != 32 {
+		t.Fatalf("len(migrations) = %d, want 32", len(migrations))
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -453,8 +453,48 @@ func TestSchemaVersionIs31(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 31 {
-		t.Fatalf("user_version = %d, want 31", v)
+	if v != 32 {
+		t.Fatalf("user_version = %d, want 32", v)
+	}
+}
+
+func TestMigrationV32IssueTablesAndIdempotency(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "store.db")
+	st, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, st, `INSERT INTO issue_delivery_outbox(occurrence_id, destination, payload, created_at)
+		VALUES('occ-1', 'https://sync.example', '{}', 100)`)
+	mustExec(t, st, `INSERT INTO issue_occurrences(occurrence_id, issue_id, received_at)
+		VALUES('occ-2', 'iss-1', 200)`)
+	// Roll back user_version to 31 and reopen to confirm v32 replays idempotently without losing rows.
+	mustExec(t, st, `PRAGMA user_version = 31`)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(p)
+	if err != nil {
+		t.Fatalf("reopen after rollback to 31: %v", err)
+	}
+	defer st2.Close()
+
+	var v, outboxCount, occCount int
+	if err := st2.DB.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	if v != 32 {
+		t.Fatalf("user_version = %d, want 32", v)
+	}
+	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM issue_delivery_outbox`).Scan(&outboxCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM issue_occurrences`).Scan(&occCount); err != nil {
+		t.Fatal(err)
+	}
+	if outboxCount != 1 || occCount != 1 {
+		t.Fatalf("counts = (outbox=%d, occurrences=%d), want (1, 1)", outboxCount, occCount)
 	}
 }
 
@@ -693,7 +733,10 @@ func TestMigrationV31WipesGraphPreservesPreciousAnd1100Compat(t *testing.T) {
 			}
 
 			// Precious tables must survive intact.
-			for _, tc := range []struct{ tbl string; want int }{
+			for _, tc := range []struct {
+				tbl  string
+				want int
+			}{
 				{"memories", 1}, {"memory_refs", 1}, {"sessions", 1}, {"counters", 1}, {"graph_deltas", 1},
 			} {
 				var n int

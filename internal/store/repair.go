@@ -142,6 +142,8 @@ var preciousTables = []string{
 	"memory_sync_outbox",
 	"memory_sync_merges",
 	"graph_deltas",
+	"issue_delivery_outbox",
+	"issue_occurrences",
 }
 
 // salvageWhere restricts what is copied out of a table.

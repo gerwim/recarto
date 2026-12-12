@@ -171,6 +171,14 @@ func seedPrecious(t *testing.T, st *Store) {
 			`INSERT INTO memory_sync_merges(id,canonical_id,updated_at) VALUES ('inc-1','m000',7)`); err != nil {
 			return err
 		}
+		if _, err := c.ExecContext(ctx,
+			`INSERT INTO issue_delivery_outbox(occurrence_id,destination,payload,created_at) VALUES ('occ-out-1','https://sync.example','{}',10)`); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx,
+			`INSERT INTO issue_occurrences(occurrence_id,issue_id,received_at) VALUES ('occ-in-1','iss-1',11)`); err != nil {
+			return err
+		}
 		for i := 0; i < seedDeltas; i++ {
 			if _, err := c.ExecContext(ctx,
 				`INSERT INTO graph_deltas(id,worktree,path,qualified_name,kind,change,at)
@@ -344,6 +352,12 @@ func TestRepairSalvagesPreciousTablesAndDropsDerivedGraph(t *testing.T) {
 	}
 	if got := scalar(t, st.DB, `SELECT count(*) FROM memory_sync_merges`); got != 1 {
 		t.Errorf("memory_sync_merges = %d, want 1", got)
+	}
+	if got := scalar(t, st.DB, `SELECT count(*) FROM issue_delivery_outbox`); got != 1 {
+		t.Errorf("issue_delivery_outbox = %d, want 1", got)
+	}
+	if got := scalar(t, st.DB, `SELECT count(*) FROM issue_occurrences`); got != 1 {
+		t.Errorf("issue_occurrences = %d, want 1", got)
 	}
 	if got := scalar(t, st.DB, `SELECT value FROM counters WHERE scope='lifetime' AND metric='records'`); got != 42 {
 		t.Errorf("counters value = %d, want 42", got)

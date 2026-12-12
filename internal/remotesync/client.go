@@ -24,8 +24,25 @@ type Client struct {
 	HTTP    *http.Client
 }
 
+// httpStatusError records a non-200 HTTP response from the sync server while
+// preserving the exact error string format callers already expect.
+type httpStatusError struct {
+	method string
+	path   string
+	status string
+	code   int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("recarto sync: %s %s: %s", e.method, e.path, e.status)
+}
+
 func (c *Client) changesURL(repoKey string) string {
 	return strings.TrimRight(c.BaseURL, "/") + "/v1/repos/" + url.PathEscape(repoKey) + "/changes"
+}
+
+func (c *Client) issuesURL() string {
+	return strings.TrimRight(c.BaseURL, "/") + "/v1/issues"
 }
 
 // Healthz checks the server's unauthenticated /healthz endpoint (for
@@ -63,7 +80,12 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close() // the failed status is the error to report
-		return nil, fmt.Errorf("recarto sync: %s %s: %s", req.Method, req.URL.Path, resp.Status)
+		return nil, &httpStatusError{
+			method: req.Method,
+			path:   req.URL.Path,
+			status: resp.Status,
+			code:   resp.StatusCode,
+		}
 	}
 	if resp.Header.Get("Content-Encoding") == "gzip" {
 		gzr, err := gzip.NewReader(resp.Body)
@@ -184,4 +206,37 @@ func (c *Client) Import(ctx context.Context, gz io.Reader) (syncwire.ImportRespo
 		return syncwire.ImportResponse{}, err
 	}
 	return out, nil
+}
+
+// SubmitIssue sends one report_recarto_issue occurrence to POST /v1/issues
+// (gzip-compressed JSON) and returns nil only when the server responds 200 OK
+// with SubmitIssueResponse{Accepted: true}.
+func (c *Client) SubmitIssue(ctx context.Context, occ syncwire.IssueOccurrence) error {
+	body, err := json.Marshal(occ)
+	if err != nil {
+		return err
+	}
+	gz, err := gzipEncode(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.issuesURL(), bytes.NewReader(gz))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }() // closing a read body loses nothing
+	var out syncwire.SubmitIssueResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	if !out.Accepted {
+		return fmt.Errorf("recarto sync: POST /v1/issues: server did not confirm acceptance")
+	}
+	return nil
 }

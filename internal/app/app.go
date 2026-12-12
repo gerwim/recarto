@@ -96,6 +96,10 @@ type App struct {
 	// cross-machine identity). Every caller must nil-check before use — sync is
 	// entirely optional, and its absence must never be an error.
 	Sync *remotesync.Syncer
+	// IssueSync delivers report_recarto_issue occurrences one-way to the
+	// configured sync server (no Git identity needed), or nil when sync or
+	// issue-reports is off or unconfigured.
+	IssueSync *remotesync.IssueSyncer
 	// Workspace is the optional cross-repo workspace store (RECARTO_WORKSPACE),
 	// or nil when unconfigured. Like Sync, every caller must nil-check: the
 	// feature is opt-in and its absence must never be an error.
@@ -254,7 +258,13 @@ func OpenContext(ctx context.Context, cfg Config) (*App, error) {
 		return nil, err
 	}
 	eng.SetRefResolver(graphRefResolver{st: st})
-	syncer, _ := remotesync.New(remotesync.ConfigFromEnv(), gc, eng, st)
+	feats := features.Load()
+	syncCfg := remotesync.ConfigFromEnv()
+	syncer, _ := remotesync.New(syncCfg, gc, eng, st)
+	var issueSync *remotesync.IssueSyncer
+	if feats.On(features.IssueReports) && feats.On(features.Sync) {
+		issueSync, _ = remotesync.NewIssueSyncer(syncCfg)
+	}
 	var ws *workspace.Bundle
 	if !cfg.SkipWorkspace {
 		if ws, err = workspace.Open(clk, storeOpts...); err != nil {
@@ -266,8 +276,8 @@ func OpenContext(ctx context.Context, cfg Config) (*App, error) {
 
 	a := &App{
 		Git: gc, Runner: runner, Dir: dir, Store: st, Ledger: led, Engine: eng, Graph: gr, Clock: clk,
-		Sync: syncer, Workspace: ws, Repos: openRepos(extras, clk, storeOpts...), SyncTrigger: make(chan struct{}, 1),
-		Features: features.Load(),
+		Sync: syncer, IssueSync: issueSync, Workspace: ws, Repos: openRepos(extras, clk, storeOpts...), SyncTrigger: make(chan struct{}, 1),
+		Features: feats,
 	}
 	a.Codeless = codeless
 	if err := a.writeMeta(ctx); err != nil {
@@ -466,10 +476,17 @@ func (a *App) AllRepos() []*RepoContext {
 	return append([]*RepoContext{prim}, a.Repos...)
 }
 
-// HasSync reports whether any syncer — the repo stores' or the workspace
-// store's — is configured, i.e. whether a background sync loop has work.
+// CanSyncIssues reports whether this App is configured and allowed to deliver
+// and retry one-way Recarto issue reports.
+func (a *App) CanSyncIssues() bool {
+	return a.IssueSync != nil && a.Features.On(features.Sync) && a.Features.On(features.IssueReports)
+}
+
+// HasSync reports whether any syncer — the repo stores', the workspace
+// store's, or issue-report delivery — is configured, i.e. whether a background
+// sync loop has work.
 func (a *App) HasSync() bool {
-	if a.Sync != nil || (a.Workspace != nil && a.Workspace.Sync != nil) {
+	if a.Sync != nil || a.CanSyncIssues() || (a.Workspace != nil && a.Workspace.Sync != nil) {
 		return true
 	}
 	for _, rc := range a.Repos {
@@ -485,8 +502,8 @@ func (a *App) HasSync() bool {
 // RECARTO_SYNC_INTERVAL, so the first configured one speaks for all; the
 // point of asking App rather than a.Sync directly is that the PRIMARY syncer
 // is nil whenever the cwd is not a git repo (no cross-machine identity) even
-// while the workspace or RECARTO_REPOS syncers exist — exactly the state
-// HasSync reports true for.
+// while the workspace, RECARTO_REPOS, or issue-report syncers exist — exactly
+// the state HasSync reports true for.
 func (a *App) SyncInterval() time.Duration {
 	if a.Sync != nil {
 		return a.Sync.Interval()
@@ -498,6 +515,9 @@ func (a *App) SyncInterval() time.Duration {
 	}
 	if a.Workspace != nil && a.Workspace.Sync != nil {
 		return a.Workspace.Sync.Interval()
+	}
+	if a.CanSyncIssues() {
+		return a.IssueSync.Interval()
 	}
 	return remotesync.DefaultInterval
 }
@@ -516,6 +536,11 @@ func (a *App) SyncAll(ctx context.Context) {
 	}
 	if a.Workspace != nil && a.Workspace.Sync != nil {
 		_ = a.Workspace.Sync.Once(ctx)
+	}
+	if a.CanSyncIssues() {
+		if _, err := a.IssueSync.FlushPending(ctx); remotesync.IsPermanentRejection(err) {
+			fmt.Fprintf(os.Stderr, "recarto: dropped rejected issue report: %v\n", err)
+		}
 	}
 }
 

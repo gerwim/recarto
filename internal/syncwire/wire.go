@@ -114,3 +114,28 @@ type RepoImportStat struct {
 	Entries  int `json:"entries"`
 	Accepted int `json:"accepted"`
 }
+
+// IssueOccurrence is one report_recarto_issue occurrence submitted one-way to
+// POST /v1/issues. Each reporting call produces a distinct OccurrenceID.
+type IssueOccurrence struct {
+	OccurrenceID   string   `json:"occurrence_id"`
+	SignalType     string   `json:"signal_type"`
+	Title          string   `json:"title"`
+	Detail         string   `json:"detail"`
+	Tool           string   `json:"tool,omitempty"`
+	Severity       string   `json:"severity,omitempty"`
+	Repro          string   `json:"repro,omitempty"`
+	SuggestedFix   string   `json:"suggested_fix,omitempty"`
+	SourceRepoID   string   `json:"source_repo_id,omitempty"`
+	SourceRepoName string   `json:"source_repo_name,omitempty"`
+	SourceRepos    []string `json:"source_repos,omitempty"`
+	RecartoVersion string   `json:"recarto_version,omitempty"`
+	ReportedAt     int64    `json:"reported_at,omitempty"`
+}
+
+// SubmitIssueResponse answers POST /v1/issues once the server has durably saved
+// (or idempotently recognized) the occurrence. It exposes no central report
+// state so the normal sync key grants submission only.
+type SubmitIssueResponse struct {
+	Accepted bool `json:"accepted"`
+}
