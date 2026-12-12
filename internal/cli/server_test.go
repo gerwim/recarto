@@ -38,7 +38,11 @@ func TestNewSyncServerFromEnv(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			defer func() { _ = srv.Close() }()
+			t.Cleanup(func() {
+				if err := srv.Close(); err != nil {
+					t.Errorf("close server: %v", err)
+				}
+			})
 
 			if srv.TriageEnabled() != tc.wantEnabled {
 				t.Fatalf("TriageEnabled() = %v, want %v", srv.TriageEnabled(), tc.wantEnabled)

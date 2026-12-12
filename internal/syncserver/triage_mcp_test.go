@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gerwim/recarto/internal/clock"
+	"github.com/gerwim/recarto/internal/memory"
 	"github.com/gerwim/recarto/internal/syncwire"
 )
 
@@ -35,6 +37,13 @@ func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	return h.base.RoundTrip(clone)
 }
 
+func closeTriageResource(t *testing.T, resource io.Closer) {
+	t.Helper()
+	if err := resource.Close(); err != nil {
+		t.Errorf("close %T: %v", resource, err)
+	}
+}
+
 func connectTriageMCP(t *testing.T, baseClient *http.Client, baseURL, bearer, hostHdr string) *sdk.ClientSession {
 	t.Helper()
 	httpClient := &http.Client{
@@ -52,7 +61,7 @@ func connectTriageMCP(t *testing.T, baseClient *http.Client, baseURL, bearer, ho
 	if err != nil {
 		t.Fatalf("connect MCP: %v", err)
 	}
-	t.Cleanup(func() { _ = session.Close() })
+	t.Cleanup(func() { closeTriageResource(t, session) })
 	return session
 }
 
@@ -87,7 +96,7 @@ func decodeToolResult[T any](t *testing.T, res *sdk.CallToolResult) T {
 func submitIssue(t *testing.T, client *http.Client, base, syncKey string, occ syncwire.IssueOccurrence) {
 	t.Helper()
 	resp := postGzipJSON(t, client, base+"/v1/issues", syncKey, occ)
-	defer func() { _ = resp.Body.Close() }()
+	closeTriageResource(t, resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /v1/issues (%s) status = %d, want 200", occ.OccurrenceID, resp.StatusCode)
 	}
@@ -105,7 +114,7 @@ func TestTriageMCPDisabledModeAndSyncUnaffected(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dataDir := filepath.Join(t.TempDir(), "data")
 			srv := New("sync-key", dataDir, WithTriageKey(tc.triageKey))
-			t.Cleanup(func() { _ = srv.Close() })
+			t.Cleanup(func() { closeTriageResource(t, srv) })
 			if srv.TriageEnabled() {
 				t.Fatalf("TriageEnabled() = true for %s, want false", tc.name)
 			}
@@ -113,21 +122,19 @@ func TestTriageMCPDisabledModeAndSyncUnaffected(t *testing.T) {
 
 			for _, bearer := range []string{"", "wrong-key", "sync-key", tc.triageKey} {
 				resp := doReq(t, client, http.MethodPost, base+"/mcp", bearer, []byte(`{}`))
-				_ = resp.Body.Close()
+				closeTriageResource(t, resp.Body)
 				if resp.StatusCode != http.StatusServiceUnavailable {
 					t.Fatalf("POST /mcp (bearer=%q) status = %d, want 503", bearer, resp.StatusCode)
 				}
 			}
 
-			// Disabled /mcp must not create the central inbox store.
 			inboxPath := filepath.Join(dataDir, issueInboxDir, "store.db")
 			if _, err := os.Stat(inboxPath); !os.IsNotExist(err) {
 				t.Fatalf("inbox store created while triage disabled: stat err = %v", err)
 			}
 
-			// Ordinary sync and one-way issue submission keep working.
 			pullResp := doReq(t, client, http.MethodGet, base+"/v1/repos/repo1/changes?since=0", "sync-key", nil)
-			_ = pullResp.Body.Close()
+			closeTriageResource(t, pullResp.Body)
 			if pullResp.StatusCode != http.StatusOK {
 				t.Fatalf("GET /v1/repos/repo1/changes status = %d, want 200", pullResp.StatusCode)
 			}
@@ -144,10 +151,9 @@ func TestTriageMCPDisabledModeAndSyncUnaffected(t *testing.T) {
 func TestTriageMCPAuthIsolationRateLimitAndProxyHost(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	srv := New("sync-key", dataDir, WithTriageKey("maintainer-key"))
-	t.Cleanup(func() { _ = srv.Close() })
+	t.Cleanup(func() { closeTriageResource(t, srv) })
 	client, base := unixHTTPClient(t, srv.Handler())
 
-	// Missing, non-Bearer, wrong token, and ordinary sync key all get 401 on /mcp.
 	for _, method := range []string{http.MethodPost, http.MethodGet} {
 		for _, authHdr := range []string{"", "Basic dXNlcjpwYXNz", "Bearer wrong-key", "Bearer sync-key"} {
 			req, err := http.NewRequest(method, base+"/mcp", strings.NewReader(`{}`))
@@ -161,20 +167,18 @@ func TestTriageMCPAuthIsolationRateLimitAndProxyHost(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = resp.Body.Close()
+			closeTriageResource(t, resp.Body)
 			if resp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("%s /mcp (%q) status = %d, want 401", method, authHdr, resp.StatusCode)
 			}
 		}
 	}
 
-	// Auth rejections must not open the inbox.
 	inboxPath := filepath.Join(dataDir, issueInboxDir, "store.db")
 	if _, err := os.Stat(inboxPath); !os.IsNotExist(err) {
 		t.Fatalf("inbox store opened before auth succeeded: %v", err)
 	}
 
-	// Maintainer key must not grant access to ordinary sync or issue-submission routes.
 	for _, ep := range []struct {
 		method string
 		path   string
@@ -185,13 +189,12 @@ func TestTriageMCPAuthIsolationRateLimitAndProxyHost(t *testing.T) {
 		{http.MethodPost, "/v1/import"},
 	} {
 		resp := doReq(t, client, ep.method, base+ep.path, "maintainer-key", []byte(`{}`))
-		_ = resp.Body.Close()
+		closeTriageResource(t, resp.Body)
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("%s %s with triage key: status = %d, want 401", ep.method, ep.path, resp.StatusCode)
 		}
 	}
 
-	// Non-loopback Host header (reverse-proxy deployment) succeeds and exposes all 3 tools.
 	session := connectTriageMCP(t, client, base, "maintainer-key", "recarto-sync.example.com")
 	toolsResp, err := session.ListTools(context.Background(), nil)
 	if err != nil {
@@ -206,21 +209,20 @@ func TestTriageMCPAuthIsolationRateLimitAndProxyHost(t *testing.T) {
 		t.Fatalf("tools = %v, want %v", names, wantNames)
 	}
 
-	// Rate limit runs before auth on /mcp.
 	rlSrv := New("sync-key", filepath.Join(t.TempDir(), "rl"), WithTriageKey("maintainer-key"))
-	rlSrv.limiter = newRateLimiter(0.001, 2)
-	t.Cleanup(func() { _ = rlSrv.Close() })
+	rlSrv.limiter = newRateLimiter(0, 2)
+	t.Cleanup(func() { closeTriageResource(t, rlSrv) })
 	rlClient, rlBase := unixHTTPClient(t, rlSrv.Handler())
 
 	for i := 0; i < 2; i++ {
 		resp := doReq(t, rlClient, http.MethodPost, rlBase+"/mcp", "wrong-key", []byte(`{}`))
-		_ = resp.Body.Close()
+		closeTriageResource(t, resp.Body)
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("request %d: status = %d, want 401", i, resp.StatusCode)
 		}
 	}
 	resp := doReq(t, rlClient, http.MethodPost, rlBase+"/mcp", "wrong-key", []byte(`{}`))
-	_ = resp.Body.Close()
+	closeTriageResource(t, resp.Body)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("burst-exceeded /mcp status = %d, want 429", resp.StatusCode)
 	}
@@ -231,22 +233,21 @@ func TestTriageMCPListRankingFilterPaginationAndErrors(t *testing.T) {
 	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
 	srv := New("sync-key", dataDir, WithTriageKey("maintainer-key"))
 	srv.clk = clk
-	t.Cleanup(func() { _ = srv.Close() })
+	t.Cleanup(func() { closeTriageResource(t, srv) })
 	client, base := unixHTTPClient(t, srv.Handler())
 	session := connectTriageMCP(t, client, base, "maintainer-key", "")
 
-	// Empty inbox returns empty list (IsError: false), not an error.
 	emptyOut := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{}))
-	if len(emptyOut.Issues) != 0 || emptyOut.Count != 0 || emptyOut.Total != 0 || emptyOut.HasMore {
+	if emptyOut.Issues == nil || len(emptyOut.Issues) != 0 || emptyOut.Count != 0 || emptyOut.Total != 0 || emptyOut.HasMore {
 		t.Fatalf("empty list = %+v, want empty non-error", emptyOut)
 	}
 
-	gapID := seedAndVerifyListRanking(t, client, base, clk, session)
-	verifyListPagination(t, client, base, clk, session, gapID)
+	ids := seedAndVerifyListRanking(t, client, base, clk, session)
+	verifyListPagination(t, session, ids)
 	verifyListErrors(t, session)
 }
 
-func seedAndVerifyListRanking(t *testing.T, client *http.Client, base string, clk *clock.Fake, session *sdk.ClientSession) string {
+func seedAndVerifyListRanking(t *testing.T, client *http.Client, base string, clk *clock.Fake, session *sdk.ClientSession) map[string]string {
 	t.Helper()
 	submitIssue(t, client, base, "sync-key", syncwire.IssueOccurrence{
 		OccurrenceID: "occ-old-1", SignalType: "error", Severity: "high",
@@ -290,40 +291,36 @@ func seedAndVerifyListRanking(t *testing.T, client *http.Client, base string, cl
 		SourceRepos: []string{"proj-c"},
 	})
 
-	allBefore := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{}))
-	var gapID string
-	for _, it := range allBefore.Issues {
-		if it.Type == "gap" {
-			gapID = it.ID
-		}
+	initial := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{}))
+	ids := map[string]string{}
+	for _, it := range initial.Issues {
+		ids[it.Type] = it.ID
 	}
-	if gapID == "" {
-		t.Fatal("gap report not found in initial list")
+	seen := map[string]bool{}
+	for _, typ := range []string{"error", "quality", "friction", "gap"} {
+		id := ids[typ]
+		if id == "" || seen[id] {
+			t.Fatalf("report IDs by type = %v, want four distinct nonempty IDs", ids)
+		}
+		seen[id] = true
 	}
 	clk.Advance(time.Minute)
 	resolveRes := decodeToolResult[ResolveRecartoIssueOutput](t, callTriageTool(t, session, "resolve_recarto_issue", map[string]any{
-		"id":      gapID,
+		"id":      ids["gap"],
 		"fix_ref": "commit 1111111",
 	}))
 	if resolveRes.Outcome != "resolved" {
 		t.Fatalf("resolve gap = %+v, want resolved", resolveRes)
 	}
 
-	// Default list: open only, ranked by occurrences desc (3, 1, 1) then most recent (friction > quality).
+	// Ranked by occurrences desc (3, 1, 1), then most recent: the gap report was
+	// updated last by its resolution.
 	openRes := callTriageTool(t, session, "list_recarto_issues", map[string]any{})
 	openOut := decodeToolResult[ListRecartoIssuesOutput](t, openRes)
-	if openOut.Total != 3 || openOut.Count != 3 || openOut.HasMore {
-		t.Fatalf("openOut totals = %+v, want 3/3/false", openOut)
-	}
-	gotTypes := []string{openOut.Issues[0].Type, openOut.Issues[1].Type, openOut.Issues[2].Type}
-	if !reflect.DeepEqual(gotTypes, []string{"error", "friction", "quality"}) {
-		t.Fatalf("open order = %v, want [error friction quality]", gotTypes)
-	}
+	assertIssuePage(t, "default", openOut, []wantIssue{{ids["error"], "open"}, {ids["friction"], "open"}, {ids["quality"], "open"}}, 3, false, 0)
 	if openOut.Issues[0].Count != 3 || openOut.Issues[0].Severity != "high" || openOut.Issues[2].Severity != "" {
 		t.Fatalf("unexpected open summaries: %+v", openOut.Issues)
 	}
-
-	// Verify compact summary omits unsupplied severity and does not leak detail/repro/source_repos.
 	rawIssues := openRes.StructuredContent.(map[string]any)["issues"].([]any)
 	qualSummary := rawIssues[2].(map[string]any)
 	for _, forbidden := range []string{"severity", "detail", "repro", "source_repos"} {
@@ -331,59 +328,74 @@ func seedAndVerifyListRanking(t *testing.T, client *http.Client, base string, cl
 			t.Fatalf("compact summary leaked %q: %+v", forbidden, qualSummary)
 		}
 	}
-	return gapID
+
+	fixedOut := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{"status": "fixed"}))
+	assertIssuePage(t, "fixed", fixedOut, []wantIssue{{ids["gap"], "fixed"}}, 1, false, 0)
+	allOut := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{"status": "all"}))
+	assertIssuePage(t, "all", allOut, []wantIssue{{ids["error"], "open"}, {ids["gap"], "fixed"}, {ids["friction"], "open"}, {ids["quality"], "open"}}, 4, false, 0)
+	return ids
 }
 
-func verifyListPagination(t *testing.T, client *http.Client, base string, clk *clock.Fake, session *sdk.ClientSession, gapID string) {
-	t.Helper()
-	fixedOut := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{"status": "fixed"}))
-	if fixedOut.Total != 1 || fixedOut.Issues[0].ID != gapID || fixedOut.Issues[0].Status != "fixed" {
-		t.Fatalf("fixedOut = %+v, want single fixed gap %s", fixedOut, gapID)
-	}
-	allOut := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{"status": "all"}))
-	if allOut.Total != 4 {
-		t.Fatalf("allOut.Total = %d, want 4", allOut.Total)
-	}
+type wantIssue struct {
+	id, status string
+}
 
-	for i := 0; i < 4; i++ {
-		clk.Advance(time.Minute)
-		submitIssue(t, client, base, "sync-key", syncwire.IssueOccurrence{
-			OccurrenceID: fmt.Sprintf("occ-page-%d", i),
-			SignalType:   "friction",
-			Title:        fmt.Sprintf("distinct pagination item %d with unique wording %c%c%c", i, 'A'+i, 'K'+i, 'Q'+i),
-			Detail:       fmt.Sprintf("Unique problem description number %d affecting subsystem component %d in workspace.", i, i*17+3),
-		})
+func assertIssuePage(t *testing.T, label string, got ListRecartoIssuesOutput, want []wantIssue, total int, hasMore bool, nextOffset int) {
+	t.Helper()
+	if got.Issues == nil {
+		t.Fatalf("%s: issues is nil, want non-nil array", label)
 	}
-	seen := map[string]bool{}
-	offset := 0
-	for {
-		page := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{
-			"limit":  3,
-			"offset": offset,
-		}))
-		if page.Total != 7 {
-			t.Fatalf("page.Total = %d, want 7", page.Total)
+	if len(got.Issues) != len(want) || got.Count != len(want) {
+		t.Fatalf("%s: len(issues)=%d count=%d, want %d (%+v)", label, len(got.Issues), got.Count, len(want), got)
+	}
+	for i, w := range want {
+		if got.Issues[i].ID != w.id || got.Issues[i].Status != w.status {
+			t.Fatalf("%s: issue[%d] = %s/%s, want %s/%s", label, i, got.Issues[i].ID, got.Issues[i].Status, w.id, w.status)
 		}
-		for _, it := range page.Issues {
-			if seen[it.ID] {
-				t.Fatalf("duplicate ID %s across pages", it.ID)
+	}
+	if got.Total != total || got.HasMore != hasMore || got.NextOffset != nextOffset {
+		t.Fatalf("%s: total=%d has_more=%v next_offset=%d, want %d/%v/%d", label, got.Total, got.HasMore, got.NextOffset, total, hasMore, nextOffset)
+	}
+}
+
+func verifyListPagination(t *testing.T, session *sdk.ClientSession, ids map[string]string) {
+	t.Helper()
+	type page struct {
+		status  string
+		limit   int
+		offset  int
+		want    []wantIssue
+		total   int
+		hasMore bool
+		next    int
+	}
+	for _, chain := range [][]page{
+		{
+			{"all", 3, 0, []wantIssue{{ids["error"], "open"}, {ids["gap"], "fixed"}, {ids["friction"], "open"}}, 4, true, 3},
+			{"all", 3, 3, []wantIssue{{ids["quality"], "open"}}, 4, false, 0},
+		},
+		{
+			{"", 1, 0, []wantIssue{{ids["error"], "open"}}, 3, true, 1},
+			{"", 1, 1, []wantIssue{{ids["friction"], "open"}}, 3, true, 2},
+			{"", 1, 2, []wantIssue{{ids["quality"], "open"}}, 3, false, 0},
+		},
+		{
+			{"", 3, 100, []wantIssue{}, 3, false, 0},
+		},
+	} {
+		offset := chain[0].offset
+		for _, p := range chain {
+			if offset != p.offset {
+				t.Fatalf("continuation offset = %d, want %d", offset, p.offset)
 			}
-			seen[it.ID] = true
-		}
-		if !page.HasMore {
-			if page.NextOffset != 0 {
-				t.Fatalf("final page NextOffset = %d, want 0", page.NextOffset)
+			args := map[string]any{"limit": p.limit, "offset": offset}
+			if p.status != "" {
+				args["status"] = p.status
 			}
-			break
+			got := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", args))
+			assertIssuePage(t, fmt.Sprintf("status=%q limit=%d offset=%d", p.status, p.limit, offset), got, p.want, p.total, p.hasMore, p.next)
+			offset = got.NextOffset
 		}
-		offset = page.NextOffset
-	}
-	if len(seen) != 7 {
-		t.Fatalf("paginated count = %d, want 7", len(seen))
-	}
-	beyond := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{"offset": 100}))
-	if len(beyond.Issues) != 0 || beyond.Count != 0 || beyond.Total != 7 || beyond.HasMore {
-		t.Fatalf("beyond-end page = %+v, want empty page with total 7", beyond)
 	}
 }
 
@@ -394,13 +406,7 @@ func verifyListErrors(t *testing.T, session *sdk.ClientSession) {
 		{"limit": -1},
 		{"offset": -5},
 	} {
-		res, err := session.CallTool(context.Background(), &sdk.CallToolParams{
-			Name:      "list_recarto_issues",
-			Arguments: badArgs,
-		})
-		if err == nil && !res.IsError {
-			t.Fatalf("expected error for args %+v, got success %+v", badArgs, res.StructuredContent)
-		}
+		assertToolError(t, fmt.Sprintf("args %+v", badArgs), callTriageTool(t, session, "list_recarto_issues", badArgs))
 	}
 
 	brokenDir := filepath.Join(t.TempDir(), "broken")
@@ -411,23 +417,28 @@ func verifyListErrors(t *testing.T, session *sdk.ClientSession) {
 		t.Fatal(err)
 	}
 	brokenSrv := New("sync-key", brokenDir, WithTriageKey("maintainer-key"))
-	t.Cleanup(func() { _ = brokenSrv.Close() })
+	t.Cleanup(func() { closeTriageResource(t, brokenSrv) })
 	brokenClient, brokenBase := unixHTTPClient(t, brokenSrv.Handler())
 	brokenSession := connectTriageMCP(t, brokenClient, brokenBase, "maintainer-key", "")
-	brokenRes := callTriageTool(t, brokenSession, "list_recarto_issues", map[string]any{})
-	if !brokenRes.IsError {
-		t.Fatalf("expected IsError=true when inbox store fails to open, got %+v", brokenRes.StructuredContent)
-	}
+	assertToolError(t, "broken inbox", callTriageTool(t, brokenSession, "list_recarto_issues", map[string]any{}))
 }
 
-func TestTriageMCPGetResolveRestartAndStage1Recurrence(t *testing.T) {
+func assertToolError(t *testing.T, label string, res *sdk.CallToolResult) {
+	t.Helper()
+	if res == nil || !res.IsError {
+		t.Fatalf("%s: want tool error result, got %+v", label, res)
+	}
+	for _, c := range res.Content {
+		if txt, ok := c.(*sdk.TextContent); ok && strings.TrimSpace(txt.Text) != "" {
+			return
+		}
+	}
+	t.Fatalf("%s: tool error has no error text: %+v", label, res.Content)
+}
+
+func TestTriageMCPGetResolveRestartAndRecurrence(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
-	srv1 := New("sync-key", dataDir, WithTriageKey("maintainer-key"))
-	srv1.clk = clk
-	client1, base1 := unixHTTPClient(t, srv1.Handler())
-	session1 := connectTriageMCP(t, client1, base1, "maintainer-key", "")
-
 	occ1 := syncwire.IssueOccurrence{
 		OccurrenceID:   "occ-life-1",
 		SignalType:     "error",
@@ -440,50 +451,57 @@ func TestTriageMCPGetResolveRestartAndStage1Recurrence(t *testing.T) {
 		RecartoVersion: "1.10.0",
 		SourceRepos:    []string{"proj-b"},
 	}
-	submitIssue(t, client1, base1, "sync-key", occ1)
-	clk.Advance(time.Minute)
-	submitIssue(t, client1, base1, "sync-key", syncwire.IssueOccurrence{
-		OccurrenceID: "occ-life-2",
-		SignalType:   "error",
-		Title:        "search_content rejects valid regex anchors",
-		Detail:       "Calling search_content with ^func fails with invalid regex error.",
-		SourceRepos:  []string{"proj-a"},
-	})
-	clk.Advance(time.Minute)
-	submitIssue(t, client1, base1, "sync-key", syncwire.IssueOccurrence{
-		OccurrenceID: "occ-scratch-1",
-		SignalType:   "friction",
-		Title:        "scratch directory warning is noisy",
-		Detail:       "Running recarto status outside git prints a redundant path warning.",
-	})
+	var mainID, scratchID string
 
-	listOut := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session1, "list_recarto_issues", map[string]any{}))
-	if len(listOut.Issues) != 2 {
-		t.Fatalf("listOut len = %d, want 2", len(listOut.Issues))
-	}
-	mainID, scratchID := listOut.Issues[0].ID, listOut.Issues[1].ID
+	// The first server and session must be fully closed before the same data
+	// directory is reopened, including when an assertion fails.
+	if !t.Run("before restart", func(t *testing.T) {
+		srv1 := New("sync-key", dataDir, WithTriageKey("maintainer-key"))
+		srv1.clk = clk
+		t.Cleanup(func() { closeTriageResource(t, srv1) })
+		client1, base1 := unixHTTPClient(t, srv1.Handler())
+		session1 := connectTriageMCP(t, client1, base1, "maintainer-key", "")
 
-	verifyGetBeforeResolve(t, session1, mainID, scratchID, occ1)
+		submitIssue(t, client1, base1, "sync-key", occ1)
+		clk.Advance(time.Minute)
+		submitIssue(t, client1, base1, "sync-key", syncwire.IssueOccurrence{
+			OccurrenceID: "occ-life-2",
+			SignalType:   "error",
+			Title:        "search_content rejects valid regex anchors",
+			Detail:       "Calling search_content with ^func fails with invalid regex error.",
+			SourceRepos:  []string{"proj-a"},
+		})
+		clk.Advance(time.Minute)
+		submitIssue(t, client1, base1, "sync-key", syncwire.IssueOccurrence{
+			OccurrenceID: "occ-scratch-1",
+			SignalType:   "friction",
+			Title:        "scratch directory warning is noisy",
+			Detail:       "Running recarto status outside git prints a redundant path warning.",
+		})
 
-	clk.Advance(time.Minute)
-	resFix := decodeToolResult[ResolveRecartoIssueOutput](t, callTriageTool(t, session1, "resolve_recarto_issue", map[string]any{
-		"id":      mainID,
-		"fix_ref": "commit deadbeef",
-	}))
-	if resFix.Outcome != "resolved" || resFix.Status != "fixed" || resFix.FixRef != "commit deadbeef" {
-		t.Fatalf("resolve = %+v, want resolved with commit deadbeef", resFix)
-	}
+		listOut := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session1, "list_recarto_issues", map[string]any{}))
+		if len(listOut.Issues) != 2 {
+			t.Fatalf("listOut len = %d, want 2", len(listOut.Issues))
+		}
+		mainID, scratchID = listOut.Issues[0].ID, listOut.Issues[1].ID
 
-	if err := session1.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := srv1.Close(); err != nil {
-		t.Fatal(err)
+		verifyGetBeforeResolve(t, session1, mainID, scratchID, occ1)
+
+		clk.Advance(time.Minute)
+		resFix := decodeToolResult[ResolveRecartoIssueOutput](t, callTriageTool(t, session1, "resolve_recarto_issue", map[string]any{
+			"id":      mainID,
+			"fix_ref": "commit deadbeef",
+		}))
+		if resFix.Outcome != "resolved" || resFix.Status != "fixed" || resFix.FixRef != "commit deadbeef" {
+			t.Fatalf("resolve = %+v, want resolved with commit deadbeef", resFix)
+		}
+	}) {
+		return
 	}
 
 	srv2 := New("sync-key", dataDir, WithTriageKey("maintainer-key"))
 	srv2.clk = clk
-	t.Cleanup(func() { _ = srv2.Close() })
+	t.Cleanup(func() { closeTriageResource(t, srv2) })
 	client2, base2 := unixHTTPClient(t, srv2.Handler())
 	session2 := connectTriageMCP(t, client2, base2, "maintainer-key", "")
 
@@ -555,13 +573,11 @@ func verifyAfterRestartAndRecurrence(t *testing.T, client *http.Client, base str
 		t.Fatalf("resolve unknown = %+v, want not_found", nf)
 	}
 
-	// Stage 1 retry of already-accepted occurrence_id is a no-op.
 	submitIssue(t, client, base, "sync-key", occ1)
 	if out := decodeToolResult[ListRecartoIssuesOutput](t, callTriageTool(t, session, "list_recarto_issues", map[string]any{})); out.Total != 1 {
 		t.Fatalf("retry of accepted occurrence_id opened a new report: %+v", out)
 	}
 
-	// Fresh recurrence opens a separate new report and leaves the fixed report untouched.
 	clk.Advance(time.Minute)
 	submitIssue(t, client, base, "sync-key", syncwire.IssueOccurrence{
 		OccurrenceID: "occ-life-3-recurrence",
@@ -587,4 +603,58 @@ func verifyAfterRestartAndRecurrence(t *testing.T, client *http.Client, base str
 	if oldCheck.Issue.Status != "fixed" || oldCheck.Issue.Count != 2 || oldCheck.Issue.FixRef != "commit deadbeef" || !reflect.DeepEqual(oldCheck.Issue.SourceRepos, []string{"proj-a", "proj-b"}) {
 		t.Fatalf("fixed report mutated by recurrence: %+v", oldCheck.Issue)
 	}
+}
+
+func TestListIssuePageResolutionDuringRead(t *testing.T) {
+	ctx := context.Background()
+	srv := New("sync-key", filepath.Join(t.TempDir(), "data"), WithTriageKey("maintainer-key"))
+	srv.clk = clock.NewFake(time.UnixMilli(1_700_000_000_000))
+	t.Cleanup(func() { closeTriageResource(t, srv) })
+	inbox, err := srv.issueInbox()
+	if err != nil {
+		t.Fatal(err)
+	}
+	occ, err := inbox.eng.RecordFeedbackOccurrence(ctx, "occ-race-1", occurrenceToNewMemory(syncwire.IssueOccurrence{
+		OccurrenceID: "occ-race-1",
+		SignalType:   "error",
+		Title:        "list races with resolution",
+		Detail:       "A report resolved while a list request runs must appear once.",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Resolving after the read returned but before the caller sees the records
+	// is where a split open/fixed read would also pick up the fixed row.
+	resolved := false
+	racingList := func(ctx context.Context, f memory.ListFilter) ([]*memory.Record, error) {
+		recs, err := inbox.eng.List(ctx, f)
+		if err != nil || resolved {
+			return recs, err
+		}
+		resolved = true
+		res, err := inbox.eng.ResolveFeedbackWithResult(ctx, occ.IssueID, "commit abc123")
+		if err != nil {
+			return nil, err
+		}
+		if res.Status != memory.FeedbackResolved {
+			t.Fatalf("resolve during read = %+v, want resolved", res)
+		}
+		return recs, nil
+	}
+
+	first, err := listIssuePage(ctx, racingList, "all", 200, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIssuePage(t, "during resolution", first, []wantIssue{{occ.IssueID, "open"}}, 1, false, 0)
+	if first.Issues[0].Count != 1 {
+		t.Fatalf("count = %d, want 1", first.Issues[0].Count)
+	}
+
+	second, err := listIssuePage(ctx, inbox.eng.List, "all", 200, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIssuePage(t, "after resolution", second, []wantIssue{{occ.IssueID, "fixed"}}, 1, false, 0)
 }

@@ -241,7 +241,6 @@ func TestResolveFeedbackWithResult(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Resolve with note.
 	clk.Advance(time.Minute)
 	res1, err := eng.ResolveFeedbackWithResult(ctx, r1.IssueID, "commit abc1234")
 	if err != nil {
@@ -256,7 +255,6 @@ func TestResolveFeedbackWithResult(t *testing.T) {
 	}
 	resolvedAt := rec1.UpdatedAt
 
-	// Repeat resolution with different note and empty note must not overwrite.
 	for _, attempt := range []string{"commit ffffff", ""} {
 		clk.Advance(time.Minute)
 		rep, err := eng.ResolveFeedbackWithResult(ctx, r1.IssueID, attempt)
@@ -275,7 +273,6 @@ func TestResolveFeedbackWithResult(t *testing.T) {
 		}
 	}
 
-	// Resolve without note.
 	clk.Advance(time.Minute)
 	res2, err := eng.ResolveFeedbackWithResult(ctx, r2.IssueID, "")
 	if err != nil {
@@ -285,7 +282,6 @@ func TestResolveFeedbackWithResult(t *testing.T) {
 		t.Fatalf("res2 = %+v, want resolved with empty fix_ref", res2)
 	}
 
-	// Unknown ID and non-feedback ID both report FeedbackNotFound.
 	for _, id := range []string{"does-not-exist", learningID} {
 		nf, err := eng.ResolveFeedbackWithResult(ctx, id, "ignored")
 		if err != nil {

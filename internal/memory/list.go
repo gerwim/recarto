@@ -8,7 +8,10 @@ type ListFilter struct {
 	Kind   Kind   // "" → any kind
 	Branch string // "" → all branches; else this branch OR repo-global (NULL)
 	Status string // "" → "active"
-	Limit  int    // 0 → no limit
+	// IncludeResolved also selects resolved records in the same query, so one
+	// read sees each record in exactly one state.
+	IncludeResolved bool
+	Limit           int // 0 → no limit
 }
 
 // List returns stored records (with refs) matching f, ordered newest-updated
@@ -19,6 +22,9 @@ func (e *Engine) List(ctx context.Context, f ListFilter) ([]*Record, error) {
 		status = "active"
 	}
 	q := selectMemoriesSQL + ` WHERE status = ?`
+	if f.IncludeResolved {
+		q = selectMemoriesSQL + ` WHERE status IN (?, 'resolved')`
+	}
 	args := []any{status}
 	if f.Kind != "" {
 		q += ` AND kind = ?`

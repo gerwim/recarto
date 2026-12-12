@@ -49,16 +49,9 @@ func feedbackList(ctx context.Context, b *feedback.Bundle, w io.Writer, args []s
 		return err
 	}
 
-	recs, err := b.Engine.List(ctx, memory.ListFilter{Kind: memory.KindFeedback})
+	recs, err := b.Engine.List(ctx, memory.ListFilter{Kind: memory.KindFeedback, IncludeResolved: *all})
 	if err != nil {
 		return err
-	}
-	if *all {
-		resolved, err := b.Engine.List(ctx, memory.ListFilter{Kind: memory.KindFeedback, Status: "resolved"})
-		if err != nil {
-			return err
-		}
-		recs = append(recs, resolved...)
 	}
 	feedback.SortReports(recs)
 	if len(recs) == 0 {

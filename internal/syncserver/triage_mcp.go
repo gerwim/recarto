@@ -192,25 +192,24 @@ func (s *Server) listRecartoIssues(ctx context.Context, in ListRecartoIssuesInpu
 		return ListRecartoIssuesOutput{}, err
 	}
 
-	var recs []*memory.Record
-	if status == "open" || status == "all" {
-		open, err := inbox.eng.List(ctx, memory.ListFilter{Kind: memory.KindFeedback, Status: "active"})
-		if err != nil {
-			return ListRecartoIssuesOutput{}, err
-		}
-		recs = append(recs, open...)
+	return listIssuePage(ctx, inbox.eng.List, status, limit, in.Offset)
+}
+
+// listIssuePage selects reports with a single list call so every response
+// reflects one consistent set of unique reports.
+func listIssuePage(ctx context.Context, list func(context.Context, memory.ListFilter) ([]*memory.Record, error), status string, limit, offset int) (ListRecartoIssuesOutput, error) {
+	f := memory.ListFilter{Kind: memory.KindFeedback, Status: "active", IncludeResolved: status == "all"}
+	if status == "fixed" {
+		f.Status = "resolved"
 	}
-	if status == "fixed" || status == "all" {
-		fixed, err := inbox.eng.List(ctx, memory.ListFilter{Kind: memory.KindFeedback, Status: "resolved"})
-		if err != nil {
-			return ListRecartoIssuesOutput{}, err
-		}
-		recs = append(recs, fixed...)
+	recs, err := list(ctx, f)
+	if err != nil {
+		return ListRecartoIssuesOutput{}, err
 	}
 
 	feedback.SortReports(recs)
 	total := len(recs)
-	start := min(in.Offset, total)
+	start := min(offset, total)
 	end := min(start+limit, total)
 	page := recs[start:end]
 
