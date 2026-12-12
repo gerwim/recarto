@@ -8,6 +8,7 @@ package unixhttptest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -31,7 +32,8 @@ func Serve(t testing.TB, handler http.Handler) string {
 		t.Fatal(err)
 	}
 	srv := &http.Server{Handler: handler}
-	go func() { _ = srv.Serve(ln) }()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
 
 	host := fmt.Sprintf("unix-%d", nextHost.Add(1))
 	unixRT := &http.Transport{
@@ -50,7 +52,13 @@ func Serve(t testing.TB, handler http.Handler) string {
 	t.Cleanup(func() {
 		http.DefaultTransport = prev
 		unixRT.CloseIdleConnections()
-		_ = srv.Close() // shutdown at test end; a close error cannot affect the result
+		if err := srv.Close(); err != nil {
+			t.Error(err)
+		}
+		// Close makes Serve return ErrServerClosed; anything else is a real failure.
+		if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("unix socket server: %v", err)
+		}
 	})
 	return "http://" + host
 }

@@ -47,7 +47,6 @@ func newFakeIssueServer(t *testing.T) *fakeIssueServer {
 	return f
 }
 
-// syncer returns an IssueSyncer delivering to f.
 func (f *fakeIssueServer) syncer(t *testing.T) *IssueSyncer {
 	t.Helper()
 	s, ok := NewIssueSyncer(Config{URL: f.url, Key: "k", Timeout: 5 * time.Second})

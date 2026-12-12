@@ -341,16 +341,15 @@ func TestOccurrenceOptionalFieldsMatchFeedbackOptionalKeys(t *testing.T) {
 		SourceRepoID: "id", SourceRepoName: "name", RecartoVersion: "v1",
 	}
 	fields := occurrenceOptionalFields(occ)
-	if len(fields) != len(memory.FeedbackOptionalKeys) {
-		t.Fatalf("occurrenceOptionalFields has %d keys, memory.FeedbackOptionalKeys has %d", len(fields), len(memory.FeedbackOptionalKeys))
-	}
-	extra := occurrenceToNewMemory(occ).Extra
 	for _, k := range memory.FeedbackOptionalKeys {
 		if fields[k] == "" {
-			t.Errorf("key %q has no occurrence field", k)
+			t.Errorf("FeedbackOptionalKeys has %q, but no occurrence field maps to it", k)
 		}
-		if extra[k] != fields[k] {
-			t.Errorf("Extra[%q] = %v, want %q", k, extra[k], fields[k])
+	}
+	extra := occurrenceToNewMemory(occ).Extra
+	for k, v := range fields {
+		if extra[k] != v {
+			t.Errorf("Extra[%q] = %v, want %q: the field is missing from memory.FeedbackOptionalKeys", k, extra[k], v)
 		}
 	}
 }

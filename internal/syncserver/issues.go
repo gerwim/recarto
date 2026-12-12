@@ -110,8 +110,6 @@ func (s *Server) handlePostIssue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, syncwire.SubmitIssueResponse{Accepted: true})
 }
 
-// occurrenceOptionalFields maps each of memory.FeedbackOptionalKeys to its
-// value in occ.
 func occurrenceOptionalFields(occ syncwire.IssueOccurrence) map[string]string {
 	return map[string]string{
 		"severity":         occ.Severity,
