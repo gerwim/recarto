@@ -18,17 +18,33 @@ func authEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
 }
 
-// requireKey wraps next with static-bearer-token auth. A missing/incorrect
-// token gets 401 before next ever runs (in particular, before any per-repo
-// store is opened).
-func (s *Server) requireKey(next http.HandlerFunc) http.HandlerFunc {
+// requireBearer wraps next with static-bearer-token auth against expected.
+// A missing or mismatched token gets 401 before next ever runs.
+func requireBearer(expected string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		h := r.Header.Get("Authorization")
 		token, ok := strings.CutPrefix(h, bearerPrefix)
-		if !ok || !authEqual(token, s.key) {
+		if !ok || !authEqual(token, expected) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next(w, r)
 	}
+}
+
+// requireKey wraps next with static-bearer-token auth for ordinary sync and
+// issue-reporting clients.
+func (s *Server) requireKey(next http.HandlerFunc) http.HandlerFunc {
+	return requireBearer(s.key, next)
+}
+
+// triageEnabled reports whether remote issue triage has a non-blank maintainer
+// key distinct from the ordinary sync key.
+func (s *Server) triageEnabled() bool {
+	return strings.TrimSpace(s.triageKey) != "" && !authEqual(s.triageKey, s.key)
+}
+
+// requireTriageKey wraps next with maintainer bearer-token auth for /mcp.
+func (s *Server) requireTriageKey(next http.HandlerFunc) http.HandlerFunc {
+	return requireBearer(s.triageKey, next)
 }

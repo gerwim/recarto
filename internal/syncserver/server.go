@@ -55,23 +55,46 @@ const (
 // Server holds the static auth key, the data directory root, and a lazily
 // populated, mutex-guarded cache of per-repo-key stores.
 type Server struct {
-	key     string
-	dataDir string
-	clk     clock.Clock
-	limiter *rateLimiter
+	key       string
+	triageKey string
+	dataDir   string
+	clk       clock.Clock
+	limiter   *rateLimiter
 
 	mu     sync.Mutex
 	stores map[string]*repoStore
 	inbox  *issueInbox
 }
 
+// Option configures optional Server behavior.
+type Option func(*Server)
+
+// WithTriageKey configures the distinct maintainer bearer token used to
+// authenticate remote issue triage requests on /mcp.
+func WithTriageKey(key string) Option {
+	return func(s *Server) {
+		s.triageKey = key
+	}
+}
+
 // New returns a Server. key must be non-empty (callers must refuse to start
 // otherwise — see cli.ServerCmd). dataDir is created on first use.
-func New(key, dataDir string) *Server {
-	return &Server{
+func New(key, dataDir string, opts ...Option) *Server {
+	s := &Server{
 		key: key, dataDir: dataDir, clk: clock.Real{}, stores: map[string]*repoStore{},
 		limiter: newRateLimiter(defaultRateLimit, defaultRateBurst),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// TriageEnabled reports whether remote issue triage on /mcp is active.
+func (s *Server) TriageEnabled() bool {
+	return s.triageEnabled()
 }
 
 // Handler builds the routed, authenticated HTTP handler. Middleware order
@@ -85,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/repos/{key}/changes", s.rateLimit(s.requireKey(withGzipResponse(s.handlePostChanges))))
 	mux.HandleFunc("POST /v1/import", s.rateLimit(s.requireKey(s.handleImport)))
 	mux.HandleFunc("POST /v1/issues", s.rateLimit(s.requireKey(withGzipResponse(s.handlePostIssue))))
+	mux.HandleFunc("/mcp", s.rateLimit(s.triageRoute()))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
 }

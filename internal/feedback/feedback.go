@@ -7,6 +7,8 @@ package feedback
 import (
 	"errors"
 	"os"
+	"sort"
+	"strings"
 
 	"github.com/gerwim/recarto/internal/cache"
 	"github.com/gerwim/recarto/internal/clock"
@@ -33,6 +35,69 @@ func ValidSignalType(s string) bool {
 	default:
 		return false
 	}
+}
+
+// SortReports ranks feedback reports by occurrences (ReinforcementCount) desc,
+// then most recent (UpdatedAt) desc, then ID asc for deterministic paging.
+func SortReports(recs []*memory.Record) {
+	sort.SliceStable(recs, func(i, j int) bool {
+		if recs[i].ReinforcementCount != recs[j].ReinforcementCount {
+			return recs[i].ReinforcementCount > recs[j].ReinforcementCount
+		}
+		if recs[i].UpdatedAt != recs[j].UpdatedAt {
+			return recs[i].UpdatedAt > recs[j].UpdatedAt
+		}
+		return recs[i].ID < recs[j].ID
+	})
+}
+
+// SourceRepos returns sorted, deduplicated repo names from repo: tag refs.
+// Always returns a non-nil slice ([]string{} when none).
+func SourceRepos(r *memory.Record) []string {
+	repos := []string{}
+	if r == nil {
+		return repos
+	}
+	seen := make(map[string]bool)
+	for _, ref := range r.Refs {
+		if ref.Type != memory.RefTag || !strings.HasPrefix(ref.Value, RepoRefPrefix) {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(ref.Value, RepoRefPrefix))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		repos = append(repos, name)
+	}
+	sort.Strings(repos)
+	return repos
+}
+
+// ReportDetail returns Extra["detail"] when non-empty, otherwise r.Body with a
+// leading "<Title>\n\n" prefix stripped when present.
+func ReportDetail(r *memory.Record) string {
+	if r == nil {
+		return ""
+	}
+	if d := ExtraString(r, "detail"); d != "" {
+		return d
+	}
+	if r.Title != "" {
+		if stripped, ok := strings.CutPrefix(r.Body, r.Title+"\n\n"); ok {
+			return stripped
+		}
+	}
+	return r.Body
+}
+
+// ExtraString returns string value r.Extra[key] or "" if absent/non-string.
+func ExtraString(r *memory.Record, key string) string {
+	if r == nil || r.Extra == nil {
+		return ""
+	}
+	v, _ := r.Extra[key].(string)
+	return v
 }
 
 // Bundle is an open feedback store and its memory engine. Close it when done.

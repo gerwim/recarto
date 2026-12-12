@@ -165,13 +165,27 @@ func backfillFeedbackExtra(existingJSON string, incoming map[string]any) (string
 	return out, true, err
 }
 
-// ResolveFeedback marks an active feedback report resolved (active→resolved),
-// optionally recording a resolution note in Extra. It mirrors CompleteTodo for the
-// feedback kind: safe to call repeatedly, returning (false, nil) when no active
-// feedback with that id exists. The row is dropped from the lexical index so a
-// resolved report stops surfacing as a recall candidate.
-func (e *Engine) ResolveFeedback(ctx context.Context, id, note string) (bool, error) {
-	var done bool
+// FeedbackResolveStatus classifies the outcome of resolving a feedback report.
+type FeedbackResolveStatus string
+
+const (
+	FeedbackResolved     FeedbackResolveStatus = "resolved"
+	FeedbackAlreadyFixed FeedbackResolveStatus = "already_fixed"
+	FeedbackNotFound     FeedbackResolveStatus = "not_found"
+)
+
+// FeedbackResolveResult is the atomic outcome of ResolveFeedbackWithResult.
+type FeedbackResolveResult struct {
+	Status FeedbackResolveStatus
+	FixRef string // newly recorded note on FeedbackResolved; preserved existing note on FeedbackAlreadyFixed
+}
+
+// ResolveFeedbackWithResult atomically marks an active feedback report resolved
+// (active→resolved), optionally recording a resolution note in Extra. If the
+// report is already resolved, it preserves the existing resolution_note and
+// updated_at and reports FeedbackAlreadyFixed.
+func (e *Engine) ResolveFeedbackWithResult(ctx context.Context, id, note string) (FeedbackResolveResult, error) {
+	var out FeedbackResolveResult
 	now := e.clk.Now().UnixMilli()
 	err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		var res sql.Result
@@ -196,14 +210,54 @@ func (e *Engine) ResolveFeedback(ctx context.Context, id, note string) (bool, er
 		if err != nil {
 			return err
 		}
-		if n == 0 {
+		if n > 0 {
+			if err := e.lex.Delete(ctx, c, id); err != nil {
+				return err
+			}
+			if err := e.markDirty(ctx, c, id, now); err != nil {
+				return err
+			}
+			out = FeedbackResolveResult{Status: FeedbackResolved, FixRef: note}
 			return nil
 		}
-		done = true
-		if err := e.lex.Delete(ctx, c, id); err != nil {
+
+		var status, extraRaw string
+		err = c.QueryRowContext(ctx,
+			`SELECT status, extra FROM memories WHERE id=? AND kind='feedback'`, id).Scan(&status, &extraRaw)
+		if errors.Is(err, sql.ErrNoRows) {
+			out = FeedbackResolveResult{Status: FeedbackNotFound}
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		return e.markDirty(ctx, c, id, now)
+		if status != "resolved" {
+			out = FeedbackResolveResult{Status: FeedbackNotFound}
+			return nil
+		}
+		var existingNote string
+		if extraRaw != "" {
+			var extra map[string]any
+			if err := json.Unmarshal([]byte(extraRaw), &extra); err != nil {
+				return err
+			}
+			existingNote, _ = extra["resolution_note"].(string)
+		}
+		out = FeedbackResolveResult{Status: FeedbackAlreadyFixed, FixRef: existingNote}
+		return nil
 	})
-	return done, err
+	return out, err
+}
+
+// ResolveFeedback marks an active feedback report resolved (active→resolved),
+// optionally recording a resolution note in Extra. It mirrors CompleteTodo for the
+// feedback kind: safe to call repeatedly, returning (false, nil) when no active
+// feedback with that id exists. The row is dropped from the lexical index so a
+// resolved report stops surfacing as a recall candidate.
+func (e *Engine) ResolveFeedback(ctx context.Context, id, note string) (bool, error) {
+	res, err := e.ResolveFeedbackWithResult(ctx, id, note)
+	if err != nil {
+		return false, err
+	}
+	return res.Status == FeedbackResolved, nil
 }
