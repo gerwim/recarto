@@ -478,7 +478,7 @@ func TestMigrationV32IssueTablesAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen after rollback to 31: %v", err)
 	}
-	defer st2.Close()
+	t.Cleanup(func() { _ = st2.Close() })
 
 	var v, outboxCount, occCount int
 	if err := st2.DB.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {

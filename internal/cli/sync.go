@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -84,11 +85,15 @@ func Sync(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 		n, err := a.IssueSync.FlushPending(ctx)
 		if err != nil {
 			if n > 0 {
-				fmt.Fprintf(w, "issues push: %d delivered\n", n)
+				if _, werr := fmt.Fprintf(w, "issues push: %d delivered\n", n); werr != nil {
+					return errors.Join(fmt.Errorf("issues push: %w", err), werr)
+				}
 			}
 			return fmt.Errorf("issues push: %w", err)
 		}
-		fmt.Fprintf(w, "issues push: ok (%d delivered)\n", n)
+		if _, err := fmt.Fprintf(w, "issues push: ok (%d delivered)\n", n); err != nil {
+			return err
+		}
 	}
 	return nil
 }

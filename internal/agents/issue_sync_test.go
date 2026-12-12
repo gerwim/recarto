@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -14,11 +13,12 @@ import (
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/feedback"
 	"github.com/gerwim/recarto/internal/syncwire"
+	"github.com/gerwim/recarto/internal/unixhttptest"
 )
 
 func TestHooksFlushPendingIssuesPushOnly(t *testing.T) {
 	var postCount, otherCount atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvURL := unixhttptest.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/issues" && r.Method == http.MethodPost {
 			postCount.Add(1)
 			w.Header().Set("Content-Type", "application/json")
@@ -28,11 +28,10 @@ func TestHooksFlushPendingIssuesPushOnly(t *testing.T) {
 		otherCount.Add(1)
 		http.NotFound(w, r)
 	}))
-	t.Cleanup(srv.Close)
 
 	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
 	t.Setenv("RECARTO_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
-	t.Setenv("RECARTO_SYNC_URL", srv.URL)
+	t.Setenv("RECARTO_SYNC_URL", srvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "k")
 	t.Setenv("RECARTO_WORKSPACE", "")
 	t.Setenv("RECARTO_REPOS", "")
@@ -53,7 +52,7 @@ func TestHooksFlushPendingIssuesPushOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = b.Close() }()
-		if err := b.EnqueueDelivery(ctx, srv.URL, syncwire.IssueOccurrence{
+		if err := b.EnqueueDelivery(ctx, srvURL, syncwire.IssueOccurrence{
 			OccurrenceID: id, SignalType: "error", Title: "hook retry", Detail: "detail", ReportedAt: 100,
 		}); err != nil {
 			t.Fatal(err)

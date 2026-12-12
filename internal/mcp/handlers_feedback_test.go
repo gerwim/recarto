@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/gerwim/recarto/internal/remotesync"
 	"github.com/gerwim/recarto/internal/store"
 	"github.com/gerwim/recarto/internal/syncserver"
+	"github.com/gerwim/recarto/internal/unixhttptest"
 	"github.com/gerwim/recarto/internal/version"
 )
 
@@ -117,9 +117,7 @@ func startSyncServer(t *testing.T, key string) (string, string) {
 	dataDir := filepath.Join(t.TempDir(), "sync-data")
 	srv := syncserver.New(key, dataDir)
 	t.Cleanup(func() { _ = srv.Close() })
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-	return ts.URL, dataDir
+	return unixhttptest.Serve(t, srv.Handler()), dataDir
 }
 
 func TestReportRecartoIssueImmediateDeliveryAndVMDiscard(t *testing.T) {
@@ -291,7 +289,7 @@ func TestReportRecartoIssueUnconfirmedBoundedWaitAndRejection(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvURL := unixhttptest.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch mode.Load() {
 		case 0:
 			http.Error(w, "boom", http.StatusInternalServerError)
@@ -311,12 +309,11 @@ func TestReportRecartoIssueUnconfirmedBoundedWaitAndRejection(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
 		}
 	}))
-	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
 
 	a := newTestApp(t, "main")
 	t.Setenv("RECARTO_CACHE_DIR", cacheDir)
-	t.Setenv("RECARTO_SYNC_URL", srv.URL)
+	t.Setenv("RECARTO_SYNC_URL", srvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "k")
 
 	// 1. Server 500 -> saved locally, unconfirmed, queued in outbox.
@@ -371,7 +368,7 @@ func TestReportRecartoIssueUnconfirmedBoundedWaitAndRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = b.Close() })
-	pending, err := b.PendingDeliveries(context.Background(), srv.URL)
+	pending, err := b.PendingDeliveries(context.Background(), srvURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,11 +386,10 @@ func TestReportRecartoIssueSwitchesNoBackfillRecurrenceAndSecrets(t *testing.T) 
 	var hits atomic.Int32
 	srvURL, dataDir := startSyncServer(t, "sync-key")
 	// Wrap hit-counting check via a separate server for the switch-off phase.
-	noHitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	noHitSrvURL := unixhttptest.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		http.Error(w, "should not be called", http.StatusInternalServerError)
 	}))
-	t.Cleanup(noHitSrv.Close)
 
 	a := newTestApp(t, "main")
 	a.Git.RepoName = "old-repo"
@@ -403,7 +399,7 @@ func TestReportRecartoIssueSwitchesNoBackfillRecurrenceAndSecrets(t *testing.T) 
 
 	// 1. issue-reports=false rejects reporting with zero HTTP calls.
 	a.Features = features.Set{features.IssueReports: false, features.Sync: true}
-	t.Setenv("RECARTO_SYNC_URL", noHitSrv.URL)
+	t.Setenv("RECARTO_SYNC_URL", noHitSrvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "sync-key")
 	if _, err := reportRecartoIssue(ctx, a, ReportRecartoIssueInput{
 		SignalType: "error", Title: "disabled", Detail: "disabled detail",

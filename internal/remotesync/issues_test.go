@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -32,7 +31,8 @@ func decodeIssueReq(r *http.Request) (syncwire.IssueOccurrence, error) {
 }
 
 type fakeIssueServer struct {
-	srv        *httptest.Server
+	url        string
+	transport  http.RoundTripper
 	mu         sync.Mutex
 	statusByID map[string]int
 	blockCh    chan struct{}
@@ -42,9 +42,20 @@ type fakeIssueServer struct {
 func newFakeIssueServer(t *testing.T) *fakeIssueServer {
 	t.Helper()
 	f := &fakeIssueServer{statusByID: map[string]int{}}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
-	t.Cleanup(f.srv.Close)
+	f.url = "http://issues.test"
+	f.transport = unixHTTPClient(t, http.HandlerFunc(f.handle)).Transport
 	return f
+}
+
+// syncer returns an IssueSyncer delivering to f.
+func (f *fakeIssueServer) syncer(t *testing.T) *IssueSyncer {
+	t.Helper()
+	s, ok := NewIssueSyncer(Config{URL: f.url, Key: "k", Timeout: 5 * time.Second})
+	if !ok {
+		t.Fatal("expected IssueSyncer to be enabled")
+	}
+	s.client.HTTP.Transport = f.transport
+	return s
 }
 
 func (f *fakeIssueServer) setStatus(id string, code int) {
@@ -103,14 +114,11 @@ func TestIssueSyncerDeliverDeadlineTimeoutAndRejection(t *testing.T) {
 	b := openTestFeedbackBundle(t)
 	fs := newFakeIssueServer(t)
 
-	syncer, ok := NewIssueSyncer(Config{URL: fs.srv.URL, Key: "k", Timeout: 5 * time.Second})
-	if !ok {
-		t.Fatal("expected IssueSyncer to be enabled")
-	}
+	syncer := fs.syncer(t)
 
 	// Verify Deliver sets a request context deadline even for context.Background().
 	var sawClientDeadline bool
-	baseRT := http.DefaultTransport
+	baseRT := fs.transport
 	syncer.client.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if _, hasDeadline := req.Context().Deadline(); hasDeadline {
 			sawClientDeadline = true
@@ -125,7 +133,7 @@ func TestIssueSyncerDeliverDeadlineTimeoutAndRejection(t *testing.T) {
 	if !sawClientDeadline {
 		t.Fatal("Deliver did not set a context deadline on outbound request for context.Background()")
 	}
-	syncer.client.HTTP.Transport = nil
+	syncer.client.HTTP.Transport = baseRT
 
 	// Channel-triggered deadline timeout leaves occurrence queued and unconfirmed.
 	fs.mu.Lock()
@@ -162,7 +170,7 @@ func TestIssueSyncerDeliverDeadlineTimeoutAndRejection(t *testing.T) {
 		t.Fatalf("422 Deliver = (%v, %v), want (false, permanent rejection)", delivered, err)
 	}
 
-	rem, err := b.PendingDeliveries(ctx, fs.srv.URL)
+	rem, err := b.PendingDeliveries(ctx, fs.url)
 	if err != nil || len(rem) != 1 || rem[0].OccurrenceID != "occ-timeout" {
 		t.Fatalf("pending = %+v (err=%v), want only [occ-timeout]", rem, err)
 	}
@@ -173,17 +181,14 @@ func TestIssueSyncerHeadOfLineRejectionAndDestinationGuard(t *testing.T) {
 	b := openTestFeedbackBundle(t)
 	fs := newFakeIssueServer(t)
 
-	syncer, ok := NewIssueSyncer(Config{URL: fs.srv.URL, Key: "k", Timeout: 5 * time.Second})
-	if !ok {
-		t.Fatal("expected IssueSyncer to be enabled")
-	}
+	syncer := fs.syncer(t)
 
 	// Head-of-line 422 is dropped and surfaced while valid items behind it deliver.
 	for _, occ := range []syncwire.IssueOccurrence{
 		{OccurrenceID: "occ-head-422", SignalType: "error", Title: "bad-head", Detail: "d", ReportedAt: 50},
 		{OccurrenceID: "occ-tail-ok", SignalType: "gap", Title: "good-tail", Detail: "d", ReportedAt: 200},
 	} {
-		if err := b.EnqueueDelivery(ctx, fs.srv.URL, occ); err != nil {
+		if err := b.EnqueueDelivery(ctx, fs.url, occ); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -193,7 +198,7 @@ func TestIssueSyncerHeadOfLineRejectionAndDestinationGuard(t *testing.T) {
 	if n != 1 || !IsPermanentRejection(ferr) {
 		t.Fatalf("FlushPending = (%d, %v), want (1, permanent rejection)", n, ferr)
 	}
-	if rem, err := b.PendingDeliveries(ctx, fs.srv.URL); err != nil || len(rem) != 0 {
+	if rem, err := b.PendingDeliveries(ctx, fs.url); err != nil || len(rem) != 0 {
 		t.Fatalf("remaining after head-of-line flush = %+v (err=%v), want empty", rem, err)
 	}
 
@@ -202,7 +207,7 @@ func TestIssueSyncerHeadOfLineRejectionAndDestinationGuard(t *testing.T) {
 		{OccurrenceID: "occ-500-a", SignalType: "error", Title: "a", Detail: "d", ReportedAt: 300},
 		{OccurrenceID: "occ-500-b", SignalType: "error", Title: "b", Detail: "d", ReportedAt: 301},
 	} {
-		if err := b.EnqueueDelivery(ctx, fs.srv.URL, occ); err != nil {
+		if err := b.EnqueueDelivery(ctx, fs.url, occ); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -212,16 +217,15 @@ func TestIssueSyncerHeadOfLineRejectionAndDestinationGuard(t *testing.T) {
 		t.Fatalf("500 FlushPending = (%d, %v), want (0, transient err)", n, ferr)
 	}
 
-	// Same-destination guard: another URL must not send or drop items queued for fs.srv.URL.
+	// Same-destination guard: another URL must not send or drop items queued for fs.url.
 	var otherHits int
-	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	otherClient := unixHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		otherHits++
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(syncwire.SubmitIssueResponse{Accepted: true})
 	}))
-	t.Cleanup(otherSrv.Close)
-
-	otherSyncer, _ := NewIssueSyncer(Config{URL: otherSrv.URL, Key: "k"})
+	otherSyncer, _ := NewIssueSyncer(Config{URL: "http://other.test", Key: "k"})
+	otherSyncer.client.HTTP.Transport = otherClient.Transport
 	if n, ferr := otherSyncer.FlushPending(ctx); n != 0 || ferr != nil || otherHits != 0 {
 		t.Fatalf("other destination flush = (%d, %v, hits=%d), want (0, nil, 0)", n, ferr, otherHits)
 	}

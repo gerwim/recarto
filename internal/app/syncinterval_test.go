@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -14,6 +13,7 @@ import (
 	"github.com/gerwim/recarto/internal/feedback"
 	"github.com/gerwim/recarto/internal/remotesync"
 	"github.com/gerwim/recarto/internal/syncwire"
+	"github.com/gerwim/recarto/internal/unixhttptest"
 )
 
 // TestSyncIntervalNonGitWorkspaceOnly covers the 1.2.0 crash state: sync fully
@@ -71,7 +71,7 @@ func TestSyncIntervalUnconfigured(t *testing.T) {
 
 func TestSyncAllFlushesPendingIssuesInNonGitScratchDir(t *testing.T) {
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvURL := unixhttptest.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/issues" && r.Method == http.MethodPost {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
@@ -80,11 +80,10 @@ func TestSyncAllFlushesPendingIssuesInNonGitScratchDir(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	}))
-	t.Cleanup(srv.Close)
 
 	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
 	t.Setenv("RECARTO_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
-	t.Setenv("RECARTO_SYNC_URL", srv.URL)
+	t.Setenv("RECARTO_SYNC_URL", srvURL)
 	t.Setenv("RECARTO_SYNC_KEY", "k")
 	t.Setenv("RECARTO_SYNC_INTERVAL", "77")
 	t.Setenv("RECARTO_WORKSPACE", "")
@@ -95,7 +94,7 @@ func TestSyncAllFlushesPendingIssuesInNonGitScratchDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.EnqueueDelivery(context.Background(), srv.URL, syncwire.IssueOccurrence{
+	if err := b.EnqueueDelivery(context.Background(), srvURL, syncwire.IssueOccurrence{
 		OccurrenceID: "occ-app-1", SignalType: "error", Title: "t", Detail: "d", ReportedAt: 100,
 	}); err != nil {
 		t.Fatal(err)
