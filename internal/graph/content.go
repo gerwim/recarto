@@ -25,6 +25,9 @@ type ContentMatch struct {
 	Kind   string // kind of the enclosing definition (method, class, …)
 }
 
+// IsTest covers test files and inline tests identified by the index.
+func (m ContentMatch) IsTest() bool { return m.isTest || isTestPath(m.Path) }
+
 // ContentSearchOpts tunes a content search.
 type ContentSearchOpts struct {
 	Regex      bool   // treat pattern as a regular expression (default: literal substring)
@@ -164,19 +167,9 @@ func (e *Engine) contentPaths(ctx context.Context, worktree, language string) ([
 		}
 		return paths, nil
 	}
-	var listed map[string]bool
-	if hasGitDir(worktree) {
-		names, err := lsFiles(ctx, worktree, "")
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, &ListError{Err: err}
-		}
-		listed = make(map[string]bool, len(names))
-		for _, p := range names {
-			listed[p] = true
-		}
+	listed, err := liveGitPaths(ctx, worktree)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := e.st.DB.QueryContext(ctx, `SELECT path FROM files WHERE worktree=? AND language=? ORDER BY path`, worktree, language)
 	if err != nil {
@@ -194,6 +187,26 @@ func (e *Engine) contentPaths(ctx context.Context, worktree, language string) ([
 		}
 	}
 	return paths, rows.Err()
+}
+
+// liveGitPaths checks indexed candidates against Git's current ignore
+// rules. A nil set means the worktree is outside Git.
+func liveGitPaths(ctx context.Context, worktree string, paths ...string) (map[string]bool, error) {
+	if !hasGitDir(worktree) {
+		return nil, nil
+	}
+	names, err := lsFiles(ctx, worktree, "", paths...)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &ListError{Err: err}
+	}
+	listed := make(map[string]bool, len(names))
+	for _, p := range names {
+		listed[p] = true
+	}
+	return listed, nil
 }
 
 // listSearchableFiles enumerates every file grep should scan in worktree. When

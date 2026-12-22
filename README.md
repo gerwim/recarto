@@ -33,7 +33,8 @@ per host; see [Shell searches and file views](#shell-searches-and-file-views).
   fix), surfaced just-in-time when you read or edit the related file.
 - **Task context** — `get_task_context` combines matching locations, recent
   changes, related test code and memories. Set `include_snippet=true` to include
-  the first unambiguous definition if it fits. See [Working within a token budget](#working-within-a-token-budget).
+  the first unambiguous definition if it fits. For a behavior question, try
+  [source passages](#trying-source-passages) with `evidence="passages_v1"`.
 - **Impact** — `analyze_impact` follows incoming references up to four hops,
   separates test code from other uses and reports confidence for each path.
 - **Code graph** — `search_graph` / `get_code_snippet` / `trace_call_path` /
@@ -68,7 +69,10 @@ start and lexical hooks skip the extra pass.
 - Set `RECARTO_RECALL_FLOOR=0` to disable the memory relevance floor.
 
 Long-running MCP servers reuse one snapshot of first-pass embeddings per store
-(up to 16,384 notes). Each request checks for edits from other processes.
+(up to 16,384 vectors). Larger stores still search every active note. They
+keep the bounded snapshot and load the remaining vectors on each lookup.
+The revision check and remaining reads use the same SQLite snapshot, so
+edits from other processes invalidate cached results.
 Restarting a server reuses the embeddings saved in SQLite. The cache holds
 only note vectors. Query vectors live for one request. Code search has a
 separate in-memory cache for up to 256 encoded symbol descriptions.
@@ -292,6 +296,8 @@ the relevant definition, tests and a previous fix in a single call. Use
 `search_graph` for a ranked list of definitions with signatures.
 
 ```sh
+recarto graph context 'How do refunds work?'
+recarto graph context refunds --overview
 recarto graph context 'Where do we retry a failed payment?' --include-snippet
 recarto graph context 'Which classes implement IPaymentGateway?'
 recarto graph context 'Who calls Payment.Retry?'
@@ -299,6 +305,14 @@ recarto graph context 'What does Payment.Retry call?'
 recarto graph search 'Which function removes expired reservations?'
 recarto graph search --lang=rust 'Worker::run'
 ```
+
+For an experimental overview, pass `{"task":"refunds","overview":true}` to
+`get_task_context` or ask `How do refunds work?`. Recarto looks for the
+main declaration, shared operations and code that calls them. It fits
+up to five locations first. When the index links them, `calls` points
+to the actual call sites. To check a missing step, pass the row's `caller`
+as `symbol` and `path` as `file` to `get_code_snippet`. A specific question
+like `How do refunds work after a timeout?` keeps the timeout in the search.
 
 An exact name takes priority, including qualified names such as `Worker.run`.
 If a task names a source file, Recarto can rank definitions inside it. When
@@ -336,6 +350,48 @@ body. The following MCP arguments give `search_graph` two candidate names.
 ```json
 {"query":"How do we convert an address to coordinates?","candidate_symbols":["Geocode","AddressLookup"],"limit":4}
 ```
+
+Treat suggestions as guesses. For a prose question, ask for at least two
+results so Recarto has room for both the independent lead and a suggestion.
+`match="candidate"` identifies a suggested name outside the independent lead. For a known
+name, look it up directly. Add a separate sentence like `Exclude tests.`
+to leave out recognized test definitions.
+
+### Trying source passages
+
+Use this opt-in when an answer depends on source, such as a guard in one
+method and the exception raised by another. With Python Requests indexed,
+try these arguments to `get_task_context`.
+
+```json
+{"task":"Why does `Response.ok` return false for a 404 and which exception is caught?","evidence":"passages_v1","token_budget":550}
+```
+
+The same lookup works from a shell.
+
+```sh
+recarto graph context 'Why does `Response.ok` return false for a 404 and which exception is caught?' --evidence=passages_v1
+```
+
+- Read `symbols[].snippet` as a complete definition. An `excerpt` contains
+  a smaller block. Cite `path` and `start_line` through `end_line` for that
+  block. `line` locates the declaration. To check omitted branches, pass
+  the row's `ref` as `symbol` to `get_code_snippet`.
+- For a unique named subject Recarto can include a second definition.
+  `calls` gives the indexed call site when it fits. `relation="same_owner"`
+  only means the definitions share a parent. Check the code before
+  inferring a runtime connection.
+- For a location question with one quoted message, check `matches`.
+  This scan has time, file and byte limits. Use `search_content` directly
+  when you already know the literal or need a wider search.
+- Check `truncated` and `notes`. You may get only locations when the
+  source can't be verified or the budget is tight. Narrow an ambiguous
+  name first. Overviews, explicit test requests and relationship questions
+  keep their existing formats. History describes earlier decisions and
+  fixes. Verify current behavior in the source.
+
+Omit `include_snippet` when requesting passages. The default stays
+location-first.
 
 ## Working within a token budget
 
@@ -610,6 +666,10 @@ The counters are cumulative for the local store.
 - `memories_recalled` counts delivered memories. `recall_misses` counts requests
   with no delivered memory. Neither measures whether the advice was correct.
 - `recall_tokens_injected` estimates the text delivered by memory recall.
+  The local ledger also groups displays by channel and field, for example
+  `recall_task_cause` for a bug cause in task context. Display counts don't
+  affect trust or eviction. A requested recall can refresh last use.
+  A suggestion in task context or session startup leaves last use alone.
 - `reads` and `repeated_reads_blocked` track reads and duplicate notices.
 - `graph_index_runs` counts indexing runs. `graph_queries` tracks graph lookups.
 - `graph_tokens_saved` estimates how much source text was omitted when an agent

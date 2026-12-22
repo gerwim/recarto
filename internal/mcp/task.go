@@ -16,8 +16,10 @@ import (
 )
 
 type TaskContextInput struct {
-	IncludeSnippet bool   `json:"include_snippet,omitempty" jsonschema:"include the top definition's body if unambiguous and it fits"`
-	Task           string `json:"task" jsonschema:"short task, optionally naming symbols or files"`
+	Evidence       string `json:"evidence,omitempty" jsonschema:"passages_v1 for behavior. Omit include_snippet."`
+	Overview       bool   `json:"overview,omitempty" jsonschema:"map a feature and its calls"`
+	IncludeSnippet bool   `json:"include_snippet,omitempty" jsonschema:"whole top definition if unique and it fits"`
+	Task           string `json:"task" jsonschema:"question, symbol or file"`
 	TokenBudget    int    `json:"token_budget,omitempty"`
 	Repo           string `json:"repo,omitempty"`
 }
@@ -34,6 +36,9 @@ type TaskSymbol struct {
 	Ref       string `json:"ref,omitempty"`
 	Signature string `json:"signature,omitempty"`
 	Snippet   string `json:"snippet,omitempty"`
+	Excerpt   string `json:"excerpt,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
 }
 
 type TaskTest struct {
@@ -46,24 +51,27 @@ type TaskTest struct {
 }
 
 type TaskMemory struct {
-	Repo    string      `json:"repo,omitempty"`
-	Scope   string      `json:"scope,omitempty"`
-	ID      string      `json:"id"`
-	Kind    memory.Kind `json:"kind"`
-	Title   string      `json:"title,omitempty"`
-	Fix     string      `json:"fix,omitempty"`
-	Excerpt string      `json:"excerpt,omitempty"`
-	Caveat  string      `json:"caveat,omitempty"`
+	Repo      string      `json:"repo,omitempty"`
+	Scope     string      `json:"scope,omitempty"`
+	ID        string      `json:"id"`
+	Kind      memory.Kind `json:"kind"`
+	Title     string      `json:"title,omitempty"`
+	Fix       string      `json:"fix,omitempty"`
+	RootCause string      `json:"root_cause,omitempty"`
+	For       string      `json:"for,omitempty"`
+	Excerpt   string      `json:"excerpt,omitempty"`
+	Caveat    string      `json:"caveat,omitempty"`
 }
 
 type TaskContextOutput struct {
-	Symbols    []TaskSymbol `json:"symbols,omitempty"`
-	Tests      []TaskTest   `json:"tests,omitempty"`
-	Calls      []TaskCall   `json:"calls,omitempty"`
-	Memories   []TaskMemory `json:"memories,omitempty"`
-	Notes      []string     `json:"notes,omitempty"`
-	Truncated  bool         `json:"truncated"`
-	BudgetUsed int          `json:"budget_used"`
+	Symbols    []TaskSymbol   `json:"symbols,omitempty"`
+	Matches    []ContentMatch `json:"matches,omitempty"`
+	Tests      []TaskTest     `json:"tests,omitempty"`
+	Calls      []TaskCall     `json:"calls,omitempty"`
+	Memories   []TaskMemory   `json:"memories,omitempty"`
+	Notes      []string       `json:"notes,omitempty"`
+	Truncated  bool           `json:"truncated"`
+	BudgetUsed int            `json:"budget_used"`
 }
 
 const (
@@ -198,6 +206,10 @@ func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []task
 		appendWithin(&out.Notes, note, out, &out.BudgetUsed, budget)
 		return graph.SnippetUsage{}
 	}
+	if match.repo.fresh.State != graph.Fresh {
+		out.Truncated = true
+		return graph.SnippetUsage{}
+	}
 	rc, hit := match.repo.rc, match.hit
 	body, _, err := rc.Graph.ReadSnippet(ctx, rc.Git.Worktree, hit.Path, hit.Ref())
 	if err == nil && body.Found && len(body.Snippet) <= ledger.ByteLimit(budget) {
@@ -215,40 +227,87 @@ func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []task
 // Share one budget across complete rows, giving direct answers first priority.
 func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskContextOutput, error) {
 	var out TaskContextOutput
-	task := strings.TrimSpace(in.Task)
-	if task == "" || len(task) > 2048 {
+	in.Task = strings.TrimSpace(in.Task)
+	if in.Task == "" || len(in.Task) > 2048 {
 		return out, fmt.Errorf("describe the task in 1 to 2048 bytes")
 	}
-	if secretfilter.CheckText("task", task) != nil {
+	if secretfilter.CheckText("task", in.Task) != nil {
 		return out, fmt.Errorf("remove credentials from the task description")
 	}
 	budget, err := tokenBudget(in.TokenBudget, 550)
 	if err != nil {
 		return out, err
 	}
+	policy, enabled := passagePolicies[in.Evidence]
+	if in.Evidence != "" && (!enabled || in.IncludeSnippet) {
+		return out, fmt.Errorf("use evidence passages_v1 without include_snippet")
+	}
 	rs, err := contextRepos(ctx, a, in.Repo)
 	if err != nil {
 		return out, err
 	}
 	out.Notes = contextNotes(rs)
-	clues := graph.ParseTask(task)
-	matches, err := taskMatches(ctx, rs, task, clues)
+	request := planTask(in, enabled)
+	if request.literal != "" {
+		return request.literalContext(ctx, a, rs, out, budget)
+	}
+	clues := request.clues
+	search := in
+	search.Task = request.code
+	matches, err := taskMatches(ctx, rs, search, clues)
 	if err != nil {
 		return out, err
+	}
+	if (enabled || clues.ExcludeTests) && len(clues.Files) > 0 {
+		matches = slices.DeleteFunc(matches, func(m taskMatch) bool { return !slices.Contains(clues.Files, m.hit.Path) })
 	}
 	more := len(matches) > taskSymbolLimit
+	if enabled && passageRequest(matches, clues) {
+		out.Truncated = more
+		plan := passagePlan{taskRequest: request, repos: rs, policy: policy, budget: budget}
+		return plan.assemble(ctx, a, out, matches)
+	}
+	scope := matches
 	matches = matches[:min(len(matches), taskSymbolLimit)]
-	notes, incomplete, err := taskMemories(ctx, a, rs, matches, task, clues.Names, clues.Files)
+	if !enabled || len(scope) == 0 || scope[0].source != namedTask {
+		scope = matches
+	}
+	notes, incomplete, err := taskMemories(ctx, a, rs, scope, in, clues)
 	if err != nil {
 		return out, err
+	}
+	if enabled && len(matches) > 0 && (matches[0].ambiguous || matches[0].source == fileOutline || clues.Definition && clues.WantsTests) {
+		// Preserve the narrowing instructions and requested test evidence.
+		in.IncludeSnippet = true
 	}
 	symbols, partial := taskLocations(ctx, a, matches)
-	evidence, err := relatedCode(ctx, matches, clues)
-	if err != nil {
-		return out, err
+	var evidence taskEvidence
+	if hasOverview(matches) {
+		// Reserve space for the definitions first. Keep a prefix so the
+		// snippet and any connecting calls refer to visible definitions.
+		for _, symbol := range symbols {
+			if !appendWithin(&out.Symbols, symbol, &out, &out.BudgetUsed, budget) {
+				more = true
+				break
+			}
+		}
+		matches = matches[:len(out.Symbols)]
+		symbols = nil
+		evidence = overviewEvidence(matches, clues)
+	} else {
+		evidence, err = relatedCode(ctx, matches, clues)
+		if err != nil {
+			return out, err
+		}
+	}
+	if enabled && len(matches) == 0 && (clues.Definition || len(notes) == 0) && evidence.note == "" {
+		evidence.note = "No supported match in the index."
+		if len(clues.Files) > 0 {
+			evidence.note = "No matching definition in the named files."
+		}
 	}
 	out.Truncated = more || incomplete || partial || evidence.more || len(notes) > taskMemoryLimit
-	var delivered []scopedResult
+	delivered := memoryPage{}
 	var usage graph.SnippetUsage
 	for i := 0; i < taskSymbolLimit; i++ {
 		if i < len(symbols) {
@@ -256,9 +315,7 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 		}
 		out.addTaskCalls(evidence, i, budget)
 		if i < len(notes) && i < taskMemoryLimit {
-			if kept, ok := out.addTaskMemory(notes[i], task, budget); ok {
-				delivered = append(delivered, kept)
-			}
+			out.addTaskMemory(notes[i], request, scope, budget, delivered)
 		}
 		if i < len(evidence.tests) && !appendWithin(&out.Tests, evidence.tests[i], &out, &out.BudgetUsed, budget) {
 			out.Truncated = true
@@ -271,10 +328,15 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 			}
 		}
 	}
+	return out.finish(ctx, budget, delivered, usage)
+}
+
+// Record only the evidence that survived the final wire budget.
+func (out TaskContextOutput) finish(ctx context.Context, budget int, delivered memoryPage, usage ...graph.SnippetUsage) (TaskContextOutput, error) {
 	if measureBudget(&out, &out.BudgetUsed) > budget {
 		return TaskContextOutput{}, fmt.Errorf("raise token_budget to fit index status")
 	}
-	noteDelivered(ctx, delivered)
-	graph.RecordSnippets(ctx, usage)
+	delivered.account(ctx, memory.TaskDisplay)
+	graph.RecordSnippets(ctx, usage...)
 	return out, nil
 }

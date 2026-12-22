@@ -3,8 +3,11 @@ package graph
 import (
 	"context"
 	"math"
+	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Lexical fusion tuning. The exact (unicode61) primary pass carries full weight;
@@ -18,16 +21,6 @@ const (
 	synonymWeight = 0.4
 	trigramWeight = 0.25
 	triMinTermLen = 4
-)
-
-// Candidate-symbol fusion weights. When the LLM supplies candidate_symbols (the
-// identifier names it expects), an exact name/qualified-name match is the highest
-// possible signal — the model's guess landing precisely — so it outranks every
-// lexical pass; an identifier-split match on the guesses ranks just above plain
-// natural-language lexical hits.
-const (
-	candidateExactWeight = 2.0
-	candidateSplitWeight = 1.2
 )
 
 // vecReserveNum/vecReserveDen reserve a minority share of the result page for the
@@ -56,6 +49,7 @@ type SearchResult struct {
 	fileHash      string
 	origin        matchOrigin
 	isTest        bool
+	overview      *overviewLinks
 	Name          string
 	QualifiedName string
 	Kind          string
@@ -67,7 +61,7 @@ type SearchResult struct {
 	// Direct type questions distinguish resolved links from a base
 	// spelling without an indexed target.
 	Relation string // extends or implements
-	Match    string // name, methods, pointer_methods, or empty for a resolved edge
+	Match    string // candidate guess or type evidence (name, methods, pointer_methods)
 }
 
 // NameOnly reports a hierarchy match with no known base definition.
@@ -95,16 +89,36 @@ func (e *Engine) Search(ctx context.Context, worktree, query, kind, lang string,
 	return e.SearchGuided(ctx, worktree, query, nil, kind, lang, limit)
 }
 
-// SearchGuided is Search with optional candidate_symbols: the identifier names an
-// LLM expects to exist for the concept in query. They drive two high-priority
-// lexical passes — exact name/qualified-name equality, then identifier-split FTS —
-// fused ABOVE the natural-language passes, so a concept query the agent annotated
-// with the right names surfaces those symbols even when the prose shares no tokens
-// with them. With no candidates the behaviour is identical to Search.
+// SearchGuided combines the original query with optional names suggested
+// by the caller. A guess can introduce a result without replacing the rest
+// of the independent ranking with variations of the same name.
 func (e *Engine) SearchGuided(ctx context.Context, worktree, query string, candidateSymbols []string, kind, lang string, limit int) ([]SearchResult, error) {
 	if limit <= 0 {
 		limit = DefaultSearchLimit
 	}
+	request := terms.ParseRequest(query)
+	if !request.ExcludeTests {
+		return e.searchGuided(ctx, worktree, query, candidateSymbols, kind, lang, limit)
+	}
+	// The scope applies equally to exact names, document matches,
+	// suggestions and optional vector results. Overfetch one bounded
+	// page so a test guess cannot claim the only slot.
+	n := min(limit, math.MaxInt/3)
+	hits, err := e.searchGuided(ctx, worktree, request.Text, candidateSymbols, kind, lang, n+min(n, DefaultSearchLimit))
+	hits = slices.DeleteFunc(hits, SearchResult.IsTest)
+	return hits[:min(limit, len(hits))], err
+}
+
+// Filter applies the task scope to a source's own result slice before
+// it competes with results from other repositories.
+func (h TaskHints) Filter(hits []SearchResult) []SearchResult {
+	if h.ExcludeTests {
+		return slices.DeleteFunc(hits, SearchResult.IsTest)
+	}
+	return hits
+}
+
+func (e *Engine) searchGuided(ctx context.Context, worktree, query string, candidateSymbols []string, kind, lang string, limit int) ([]SearchResult, error) {
 	// A MATCH on a common word can visit every matching row when a filter
 	// excludes the entire corpus. Rule out missing languages before any pass.
 	if lang != "" {
@@ -149,24 +163,15 @@ func (e *Engine) SearchGuided(ctx context.Context, worktree, query string, candi
 	}
 	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
 
-	// Candidate symbols are a stronger, agent-supplied signal than the dormant
-	// vector tier, so when they are present they replace it: the candidate path
-	// fuses its own passes with the lexical tier and returns, intentionally
-	// skipping the embedder branch below.
-	if len(candidateSymbols) > 0 {
-		if len(literal) > 0 {
-			lex = dedupBySymbol(append(literal, lex...), limit*3)
-		}
-		return e.mergeCandidates(ctx, worktree, candidateSymbols, lex, kind, lang, limit, concept.intent)
-	}
-
+	// Suggested names must not supply a different type relationship or
+	// override the requested declaration.
 	if concept.hints.TypeQuestion() || len(lex) > 0 && lex[0].DefinitionMatch() {
 		return lex, nil
 	}
 	if !prose {
 		lex = concept.intent.order(lex, nil)
 	}
-	if e.emb != nil {
+	if e.emb != nil && len(candidateSymbols) == 0 {
 		// Optional vector tier (set only under -tags ORT). Best-effort.
 		vec, verr := e.vectorPass(ctx, worktree, query, kind, lang, limit*3)
 		if verr != nil {
@@ -180,7 +185,11 @@ func (e *Engine) SearchGuided(ctx context.Context, worktree, query string, candi
 	if len(literal) > 0 {
 		lex = demoteNamespaces(append(literal, lex...))
 	}
-	return dedupBySymbol(lex, limit), nil
+	base := dedupBySymbol(lex, limit)
+	if len(candidateSymbols) == 0 {
+		return base, nil
+	}
+	return e.mergeCandidates(ctx, worktree, candidateSymbols, base, kind, lang, limit, concept)
 }
 
 // A change description can name the exact definition while discussing
@@ -206,6 +215,9 @@ func (e *Engine) searchDescription(ctx context.Context, worktree string, q conce
 		}
 		return dedupBySymbol(hits, limit), nil
 	}
+	if overview, ok := q.overviewPlan(worktree, false); ok {
+		return e.overviewSearch(ctx, worktree, overview, kind, lang, limit)
+	}
 	if len(hints.Names) == 0 {
 		return e.conceptSearch(ctx, worktree, q, kind, lang, limit)
 	}
@@ -224,40 +236,6 @@ func (e *Engine) searchDescription(ctx context.Context, worktree string, q conce
 	}
 	hits := q.intent.order(append(anchors, ranked...), nil)
 	return dedupBySymbol(hits, limit*3), nil
-}
-
-// mergeCandidates fuses the candidate exact-name and identifier-split passes above
-// the natural-language lexical list, then dedups by name. The exact pass leads
-// (its hits are the agent's guesses landing precisely), the split pass ranks above
-// plain lexical, and lexical backfills the remaining page.
-func (e *Engine) mergeCandidates(ctx context.Context, worktree string, candidates []string, lex []SearchResult, kind, lang string, limit int, intent searchIntent) ([]SearchResult, error) {
-	fetch := limit * 3
-	exact, err := e.lookup(ctx, worktree, nameLookup{
-		names: candidates, suffixes: true, fold: true, kind: kind, lang: lang,
-	}, fetch)
-	if err != nil {
-		return nil, err
-	}
-	var split []SearchResult
-	if terms := baseTerms(strings.Join(candidates, " ")); len(terms) > 0 {
-		split, err = e.ftsPass(ctx, "nodes_fts", orMatch(terms), worktree, kind, lang, fetch)
-		if err != nil {
-			return nil, err
-		}
-	}
-	fused := fuseResults(
-		rankedList{weight: candidateExactWeight, results: exact},
-		rankedList{weight: candidateSplitWeight, results: split},
-		rankedList{weight: exactWeight, results: lex},
-	)
-	// Sink generated-file matches below hand-written ones, but never demote a
-	// symbol whose name is one of the agent's exact candidate guesses — that
-	// precise landing is the strongest signal we have, generated or not.
-	protect := make(map[string]bool, len(exact))
-	for _, hit := range exact {
-		protect[strings.ToLower(hit.Name)] = true
-	}
-	return dedupBySymbol(intent.order(fused, protect), limit), nil
 }
 
 // mergeHybrid fuses the lexical and vector tiers with a reserved tail. Lexical

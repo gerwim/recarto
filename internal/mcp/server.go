@@ -70,9 +70,9 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 			})
 	}
 	if f.On(features.GraphTools) {
-		taskDesc := "Get definitions, changes, tests, direct calls or type relationships"
+		taskDesc := "Get definitions, changes, tests, calls, type links or feature maps"
 		if f.On(features.MemoryTools) {
-			taskDesc += ", plus relevant memories and bug fixes"
+			taskDesc += ", plus memories and fixes"
 		}
 		addTool(s, sv, get, "get_task_context", taskDesc+". Default 550 tokens.", GetTaskContext)
 		addTool(s, sv, get, "analyze_impact",

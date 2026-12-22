@@ -40,7 +40,8 @@ func (e *Engine) TaskSymbols(ctx context.Context, worktree string, hints TaskHin
 		return nil, nil
 	}
 	if hints.TypeQuestion() {
-		return e.typeMatches(ctx, worktree, hints, "", "", limit, false)
+		hits, err := e.typeMatches(ctx, worktree, hints, "", "", limit, false)
+		return hints.Filter(hits), err
 	}
 	hits, named, err := e.taskDeclarations(ctx, worktree, hints, "", "")
 	if err != nil {
@@ -52,12 +53,48 @@ func (e *Engine) TaskSymbols(ctx context.Context, worktree string, hints TaskHin
 	return hits[:min(limit, len(hits))], nil
 }
 
+// TaskSubjects preserves all explicitly requested names for the evidence
+// join. Retain up to two declarations per name from an oversized set so
+// ambiguity is visible without letting one overload family crowd out the
+// rest. A file-only result retains the normal outline behavior.
+func (e *Engine) TaskSubjects(ctx context.Context, worktree string, hints TaskHints, limit int) ([]SearchResult, error) {
+	if len(hints.Names) < 2 || hints.TypeQuestion() || limit <= 0 {
+		return e.TaskSymbols(ctx, worktree, hints, limit)
+	}
+	hits, named, err := e.taskDeclarations(ctx, worktree, hints, "", "")
+	if err != nil {
+		return nil, err
+	}
+	if !named {
+		return dedupBySymbol(hits, limit), nil
+	}
+	if len(hits) <= max(limit, 2*len(hints.Names)) {
+		return hits, nil
+	}
+	counts := make([]int, len(hints.Names))
+	out := hits[:0]
+	for _, hit := range hits {
+		keep := false
+		for i, name := range hints.Names {
+			if counts[i] < 2 && hit.MatchesName(name) {
+				counts[i]++
+				keep = true
+			}
+		}
+		if keep {
+			out = append(out, hit)
+		}
+	}
+	return out, nil
+}
+
 // taskDeclarations resolves a stated target before any page limit. Return
 // file-only rows separately so search never presents them as name matches.
 func (e *Engine) taskDeclarations(ctx context.Context, worktree string, h TaskHints, kind, lang string) ([]SearchResult, bool, error) {
 	hits, err := e.declarationMatches(ctx, worktree, nameLookup{
 		names: h.Names, files: h.Files, suffixes: true, kind: kind, lang: lang,
 	})
+	hits = h.Filter(hits)
 	if err != nil || len(hits) == 0 || !slices.ContainsFunc(h.Names, hits[0].MatchesName) {
 		return hits, false, err
 	}

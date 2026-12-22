@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"slices"
 
 	"github.com/gerwim/recarto/internal/graph"
 )
@@ -41,6 +42,9 @@ func relatedCode(ctx context.Context, matches []taskMatch, hints graph.TaskHints
 		return taskEvidence{}, nil
 	}
 	if hints.Direction == "" {
+		if hints.ExcludeTests {
+			return taskEvidence{}, nil
+		}
 		tests, more := taskTests(ctx, matches)
 		return taskEvidence{tests: tests, more: more}, nil
 	}
@@ -75,6 +79,52 @@ func relatedCode(ctx context.Context, matches []taskMatch, hints graph.TaskHints
 		out.calls = append(out.calls, call)
 	}
 	return out, nil
+}
+
+func hasOverview(matches []taskMatch) bool {
+	return slices.ContainsFunc(matches, func(m taskMatch) bool { return m.hit.OverviewMatch() })
+}
+
+// Show the direct links that explain the selection, and at most one
+// test of an operation. Expanding indirect impacts of a central type can
+// produce hundreds of unrelated test suggestions.
+func overviewEvidence(matches []taskMatch, hints graph.TaskHints) taskEvidence {
+	var out taskEvidence
+	for _, m := range matches {
+		rc := m.repo.rc
+		for _, target := range matches {
+			if rc != target.repo.rc {
+				continue
+			}
+			line, confidence, ok := m.hit.OverviewCallTo(target.hit)
+			if !ok {
+				continue
+			}
+			if len(out.calls) == taskCallLimit {
+				out.more = true
+				break
+			}
+			out.calls = append(out.calls, TaskCall{
+				Repo: m.repo.label, Caller: m.hit.QualifiedName, Callee: target.hit.QualifiedName,
+				Path: m.hit.Path, Line: line, Confidence: confidence,
+			})
+		}
+		if hints.ExcludeTests {
+			continue
+		}
+		t, count := m.hit.OverviewTest()
+		if count == 0 {
+			continue
+		}
+		if len(out.tests) != 0 {
+			out.more = true
+			continue
+		}
+		out.more = out.more || count > 1
+		out.tests = append(out.tests, TaskTest{Repo: m.repo.label, Path: t.Path, Line: t.CallLine,
+			Symbol: t.QualifiedName, For: m.hit.QualifiedName, Confidence: t.Confidence})
+	}
+	return out
 }
 
 func (out *TaskContextOutput) addTaskCalls(links taskEvidence, i, budget int) {

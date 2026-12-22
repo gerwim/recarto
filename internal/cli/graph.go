@@ -79,9 +79,9 @@ func Graph(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 // own freshness checks run against the selected repositories.
 func graphContext(ctx context.Context, a *app.App, w io.Writer, sub string, args []string) error {
 	var words []string
-	var repo string
+	var repo, evidence string
 	var budget, depth int
-	var includeSnippet bool
+	var includeSnippet, overview bool
 	for _, arg := range args {
 		flag, value, _ := strings.Cut(arg, "=")
 		if !strings.HasPrefix(flag, "--") {
@@ -89,11 +89,20 @@ func graphContext(ctx context.Context, a *app.App, w io.Writer, sub string, args
 			continue
 		}
 		switch flag {
-		case "--include-snippet":
+		case "--include-snippet", "--overview":
 			if sub != "context" || arg != flag {
 				return fmt.Errorf("graph %s: invalid %s", sub, arg)
 			}
-			includeSnippet = true
+			if flag == "--overview" {
+				overview = true
+			} else {
+				includeSnippet = true
+			}
+		case "--evidence":
+			if sub != "context" || value == "" {
+				return fmt.Errorf("graph %s: invalid %s", sub, arg)
+			}
+			evidence = value
 		case "--repo":
 			if value == "" {
 				return fmt.Errorf("graph %s: --repo needs a selector", sub)
@@ -117,7 +126,10 @@ func graphContext(ctx context.Context, a *app.App, w io.Writer, sub string, args
 	var result any
 	var err error
 	if sub == "context" {
-		result, err = mcp.GetTaskContext(ctx, a, mcp.TaskContextInput{Task: text, Repo: repo, TokenBudget: budget, IncludeSnippet: includeSnippet})
+		result, err = mcp.GetTaskContext(ctx, a, mcp.TaskContextInput{
+			Task: text, Repo: repo, TokenBudget: budget,
+			Evidence: evidence, IncludeSnippet: includeSnippet, Overview: overview,
+		})
 	} else {
 		result, err = mcp.AnalyzeImpact(ctx, a, mcp.AnalyzeImpactInput{Symbol: text, Repo: repo, TokenBudget: budget, Depth: depth})
 	}
@@ -621,7 +633,7 @@ var valueFlags = map[string]bool{
 	"--symbol": true, "--kind": true, "--lang": true, "--limit": true,
 	"--glob": true, "--max-per-file": true, "--name": true, "--path": true,
 	"--edge": true, "--edge-dir": true, "--offset": true,
-	"--token-budget": true, "--depth": true, "--repo": true,
+	"--token-budget": true, "--depth": true, "--repo": true, "--evidence": true,
 }
 
 // coalesceValueFlags rewrites "--flag value" → "--flag=value" for known value
@@ -684,7 +696,9 @@ const graphUsage = `recarto graph <sub> — query the code graph
 
   languages                         list --lang IDs and recognized file names
   context <task…>                   matching code, changes, tests and memories as JSON
+      --overview                    treat the task as a feature name
       --include-snippet             include the first definition if it fits
+      --evidence=passages_v1        select source passages (omit --include-snippet)
   impact <symbol> [--depth=1..4]    likely callers and tests as JSON
       --token-budget=<n> --repo=<r>  optional for context and impact
   search <terms…> [flags]           concept/identifier search (ranked)

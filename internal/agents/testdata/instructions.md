@@ -4,8 +4,8 @@ This repo uses **Recarto** for memory that persists across sessions and a code g
 
 Use the `recarto` MCP server. Load its tools on demand. Skip lookups when the context already answers the question.
 
-- For code and tests, use `get_task_context` once. Set `include_snippet=true` for the first body. It returns symbols, changes and likely tests, plus related memories and bugs.
-- Find definitions with `search_graph` and optional `candidate_symbols`. Read individual bodies with `get_code_snippet`. Use `get_file_outline` for structure or `search_content` for text.
+- Start with `get_task_context` for symbols, calls, changes and tests, plus related memories and bugs. Set `include_snippet=true` for one body.
+- For a feature, pass its name as `task` with `overview=true`. Check gaps with `get_code_snippet`. Find symbols via `search_graph` (optional `candidate_symbols`), structure via `get_file_outline` and text via `search_content`.
 - Check callers and tests with `analyze_impact`. Verify uncertain links with `find_references` or `trace_call_path`.
 - Use `find_implementations` for subtypes, `find_annotated` for attributes, `query_graph` for filters, `get_architecture` for modules and `get_graph_delta` for changes.
 - Use `recall_memory`, `search_bugs` or `list_memory` for deeper history. Use `get_memory` only for missing details. Verify stale notes with `rate_memory`. Remove errors with `forget_memory`.

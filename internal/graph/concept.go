@@ -68,7 +68,7 @@ func (e *Engine) SearchInFiles(ctx context.Context, worktree, task string, files
 }
 
 func (e *Engine) conceptHits(ctx context.Context, worktree string, q conceptQuery, kind, lang string, limit int) ([]conceptHit, error) {
-	return e.textHits(ctx, worktree, textQuery{
+	return textHits(ctx, e.st.DB, worktree, textQuery{
 		table: "nodes_fts_stem", match: conceptMatch(q.words), describe: true, files: q.files,
 	}, kind, lang, max(limit, conceptWindow))
 }

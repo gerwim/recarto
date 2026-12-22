@@ -39,3 +39,30 @@ func TestFocusPreservesSpecificClues(t *testing.T) {
 		}
 	}
 }
+
+func TestFocusKeepsTheLiteralAndDropsSecondaryInstructions(t *testing.T) {
+	const prompt = "When does the client give up after 5 retries?"
+	const guidance = " Also include the earlier decision about this code."
+	if got := Focus(prompt + guidance); got != prompt {
+		t.Errorf("dropped a constraint or mixed retrieval instructions into code: %q", got)
+	}
+	for _, s := range []string{"Only inspect api/transport.go.", "Do not change Handler.Send.", "Where is the retry count initialized?"} {
+		if got := Focus(prompt + " " + s); !strings.Contains(got, s) {
+			t.Errorf("dropped %q from %q", s, got)
+		}
+	}
+}
+
+func TestFocusRemovesOnlyAFramingLead(t *testing.T) {
+	const q = "Where does the HTTP client decide to retry?"
+	for _, lead := range []string{"Quick question: ", "In particular, ", "Please help, ", "For this project, "} {
+		if got := Focus(lead + q); got != q {
+			t.Errorf("%q: got %q", lead, got)
+		}
+	}
+	for _, lead := range []string{"For PostgreSQL, ", "In production, ", "Without retries, ", "In v1.2, ", "After a timeout: ", "In api/client.go, ", "Exclude tests, "} {
+		if got := Focus(lead + q); got != lead+q {
+			t.Errorf("lost qualifier %q in %q", lead, got)
+		}
+	}
+}

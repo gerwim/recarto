@@ -54,9 +54,6 @@ func evictionScore(c candidate, epoch, nowMs int64) float64 {
 	if c.noiseCount >= 2 && c.upvoteCount == 0 {
 		score *= 0.25
 	}
-	if (c.kind == KindLearning || c.kind == KindTodo) && !c.pinned && c.recallCount >= 20 && c.upvoteCount == 0 {
-		score *= 0.50
-	}
 	return score
 }
 
@@ -69,7 +66,7 @@ type candidate struct {
 	reinforcement        int
 	confidence           float64
 	pinned               bool
-	recallCount          int
+	recallCount          int // Preserve display counts through merges only.
 	upvoteCount          int
 	noiseCount           int
 	lastVerifiedAt       int64

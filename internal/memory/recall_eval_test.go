@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gerwim/recarto/internal/clock"
-	"github.com/gerwim/recarto/internal/embedding"
 	"github.com/gerwim/recarto/internal/embedding/minilm"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
@@ -88,7 +87,12 @@ func TestRecallQualityGate(t *testing.T) {
 	t.Setenv("RECARTO_SEMANTIC", "1")
 	fixture := readRecallFixture(t)
 	st := newTestStore(t)
-	eng := New(st, ledger.New(st), clock.NewFake(time.UnixMilli(1_790_000_000_000)))
+	// Every arm sees the same imported records and starts with cold
+	// in-process caches. Ranked leaves the store's trust inputs intact.
+	newEngine := func() *Engine {
+		return New(st, ledger.New(st), clock.NewFake(time.UnixMilli(1_790_000_000_000)))
+	}
+	eng := newEngine()
 	importRecallFixture(t, eng, fixture.Memories)
 	var count int
 	if err := st.DB.QueryRow(`SELECT count(*) FROM memories`).Scan(&count); err != nil {
@@ -115,22 +119,38 @@ func TestRecallQualityGate(t *testing.T) {
 		t.Errorf("unrelated empty = %d/%d, want at least 38", hybrid.unrelatedEmpty, len(fixture.Unrelated))
 	}
 
-	if minilm.Default() != nil && (hybrid.paraphrase.rAt5 < 0.81 || hybrid.paraphrase.hitAt5 < 0.92) {
-		t.Errorf("contextual reranking quality regressed: %+v", hybrid.paraphrase)
+	if minilm.Default() != nil {
+		p := hybrid.paraphrase
+		if p.rAt5 < 0.81 || p.hitAt5 < 0.92 || p.pinRAt5 < 0.81 || p.pinHitAt5 < 0.92 {
+			t.Errorf("contextual reranking quality regressed: %+v", p)
+		}
 	}
 
-	eng.SetEmbedder(nil)
-	lexicalOnly := evaluateCategory(t, eng, fixture.Related, "paraphrase")
+	static := newEngine()
+	static.contextual = false
+	staticOnly := evaluateCategory(t, static, fixture.Related, "paraphrase")
+	t.Logf("static paraphrase R@5=%.3f, Hit@5=%.3f", staticOnly.rAt5, staticOnly.hitAt5)
+	lexical := newEngine()
+	lexical.SetEmbedder(nil)
+	lexicalOnly := evaluateCategory(t, lexical, fixture.Related, "paraphrase")
 	t.Logf("lexical-only paraphrase: R@5=%.3f Hit@5=%.3f", lexicalOnly.rAt5, lexicalOnly.hitAt5)
 	if hybrid.paraphrase.rAt5-lexicalOnly.rAt5 < 0.08 {
 		t.Errorf("semantic lift = %.3f, want >= 0.08", hybrid.paraphrase.rAt5-lexicalOnly.rAt5)
 	}
 
-	eng.SetEmbedder(embedding.Default())
-	eng.floor = false
-	floorOff := evaluateFixture(t, eng, fixture)
+	unfiltered := newEngine()
+	unfiltered.floor = false
+	floorOff := evaluateFixture(t, unfiltered, fixture)
 	t.Logf("hybrid floor off: paraphrase R@5=%.3f Hit@5=%.3f; unrelated empty=%d/%d",
 		floorOff.paraphrase.rAt5, floorOff.paraphrase.hitAt5, floorOff.unrelatedEmpty, len(fixture.Unrelated))
+	t.Logf("pin-first paraphrase R@5=%.3f, Hit@5=%.3f, floor-off R@5=%.3f",
+		hybrid.paraphrase.pinRAt5, hybrid.paraphrase.pinHitAt5, floorOff.paraphrase.pinRAt5)
+	if err := st.DB.QueryRow(`SELECT sum(recall_count) FROM memories`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Errorf("quality evaluation changed recall counts by %d", count)
+	}
 	if floorOff.unrelatedEmpty != 0 {
 		t.Errorf("floor-off unrelated empty = %d, want 0", floorOff.unrelatedEmpty)
 	}
@@ -145,8 +165,9 @@ type fixtureMetrics struct {
 }
 
 type queryMetrics struct {
-	rAt5, hitAt5 float64
-	queries      int
+	rAt5, hitAt5       float64
+	pinRAt5, pinHitAt5 float64
+	queries            int
 }
 
 func evaluateFixture(t testing.TB, e *Engine, fixture recallFixture) fixtureMetrics {
@@ -165,50 +186,58 @@ func evaluateCategory(t testing.TB, e *Engine, queries []recallFixtureQuery, cat
 		if query.Set != category {
 			continue
 		}
-		set, err := e.Recall(context.Background(), RecallQuery{TaskHint: query.Q, Branch: "master", Limit: 50, TokenBudget: 1 << 30})
+		rows, err := e.Ranked(t.Context(), RecallQuery{TaskHint: query.Q, Branch: "master", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
-		sort.Slice(set.Results, func(i, j int) bool {
-			if set.Results[i].Score != set.Results[j].Score {
-				return set.Results[i].Score > set.Results[j].Score
-			}
-			return set.Results[i].Record.ID < set.Results[j].Record.ID
-		})
+		// Record both the pin-first ranking an agent sees and the
+		// underlying score order used by the historical quality gate.
 		relevant := make(map[string]bool, len(query.Rel))
 		for _, id := range query.Rel {
 			relevant[id] = true
 		}
-		found := 0
-		for i := 0; i < min(5, len(set.Results)); i++ {
-			if relevant[set.Results[i].Record.ID] {
-				found++
+		recall, hit := qualityAtFive(rows, relevant)
+		metrics.pinRAt5 += recall
+		metrics.pinHitAt5 += hit
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].Score != rows[j].Score {
+				return rows[i].Score > rows[j].Score
 			}
-		}
-		if len(relevant) > 0 {
-			metrics.rAt5 += float64(found) / float64(len(relevant))
-		}
-		if found > 0 {
-			metrics.hitAt5++
-		}
+			return rows[i].Record.ID < rows[j].Record.ID
+		})
+		recall, hit = qualityAtFive(rows, relevant)
+		metrics.rAt5 += recall
+		metrics.hitAt5 += hit
 		metrics.queries++
 	}
-	if metrics.queries > 0 {
-		metrics.rAt5 /= float64(metrics.queries)
-		metrics.hitAt5 /= float64(metrics.queries)
+	if n := float64(metrics.queries); n > 0 {
+		metrics.rAt5 /= n
+		metrics.hitAt5 /= n
+		metrics.pinRAt5 /= n
+		metrics.pinHitAt5 /= n
 	}
 	return metrics
+}
+
+func qualityAtFive(rows []RecallResult, relevant map[string]bool) (recall, hit float64) {
+	for _, r := range rows[:min(5, len(rows))] {
+		if relevant[r.Record.ID] {
+			recall += 1 / float64(len(relevant))
+			hit = 1
+		}
+	}
+	return recall, hit
 }
 
 func countUnrelatedEmpty(t testing.TB, e *Engine, queries []string) int {
 	t.Helper()
 	count := 0
 	for _, query := range queries {
-		set, err := e.Recall(context.Background(), RecallQuery{TaskHint: query, Branch: "master", Limit: 50, TokenBudget: 1 << 30})
+		rows, err := e.Ranked(t.Context(), RecallQuery{TaskHint: query, Branch: "master", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(set.Results) == 0 {
+		if len(rows) == 0 {
 			count++
 		}
 	}

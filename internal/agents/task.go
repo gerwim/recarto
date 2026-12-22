@@ -23,22 +23,30 @@ const (
 
 // HasTaskClues lets adapters skip opening any stores for routine messages.
 func HasTaskClues(prompt string) bool {
+	_, ok := promptClues(prompt)
+	return ok
+}
+
+func promptClues(prompt string) (graph.TaskHints, bool) {
 	if prompt == "" || len(prompt) > maxPromptBytes || strings.HasPrefix(strings.TrimSpace(prompt), "/") {
-		return false
+		return graph.TaskHints{}, false
 	}
 	clues := graph.ParseTask(prompt)
-	return len(clues.Names)+len(clues.Files) > 0 && secretfilter.CheckText("prompt", prompt) == nil
+	return clues, len(clues.Names)+len(clues.Files) > 0 && secretfilter.CheckText("prompt", prompt) == nil
 }
 
 func handleTaskContext(ctx context.Context, a *app.App, ev Event) (Result, error) {
-	if !Wanted(KindTaskContext, a.Features) || !HasTaskClues(ev.Prompt) {
+	if !Wanted(KindTaskContext, a.Features) {
+		return Result{}, nil
+	}
+	clues, ok := promptClues(ev.Prompt)
+	if !ok {
 		return Result{}, nil
 	}
 	// A prompt must never queue behind indexing, trigger a refresh or run a
 	// worktree sweep. A missing hint is preferable to delaying the user.
 	ctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()
-	clues := graph.ParseTask(ev.Prompt)
 	repos := a.AllRepos()
 	var hits []hintHit
 	for _, rc := range repos {

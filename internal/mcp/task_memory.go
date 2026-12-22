@@ -1,17 +1,17 @@
 package mcp
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
+	"github.com/gerwim/recarto/internal/graph"
 	"github.com/gerwim/recarto/internal/memory"
 )
 
-func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []taskMatch, task string, names, files []string) ([]scopedResult, bool, error) {
+func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []taskMatch, in TaskContextInput, clues graph.TaskHints) ([]scopedResult, bool, error) {
 	if !a.Features.On(features.MemoryTools) {
 		return nil, false, nil
 	}
@@ -23,16 +23,31 @@ func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []tas
 		// A graph hit can identify a stored reference. Adding its terms
 		// to the actual question can also make unrelated notes look relevant.
 		q := memory.RecallQuery{
-			TaskHint: task, Files: slices.Clone(files), Symbols: slices.Clone(names),
+			TaskHint: in.Task, Files: slices.Clone(clues.Files), Symbols: slices.Clone(clues.Names),
 			Limit: taskMemoryLimit + 1, NoRefExpansion: true,
-			AcceptRefs: taskRefFilter(rc, matches),
+		}
+		if in.Evidence != "" || clues.ExcludeTests || len(matches) > 0 && matches[0].source == namedTask {
+			q.AcceptRefs = taskRefFilter(rc, matches, clues, in.Evidence != "")
+		}
+		if in.Evidence != "" && len(matches) > 0 {
+			// A resolved name in another store must not authorize a local
+			// note. Rebuild the structural query from scoped matches only.
+			q.Files, q.Symbols = nil, nil
 		}
 		for _, m := range matches {
-			if m.source == fileOutline || m.hit.NodeID == "" || rc != nil && m.repo.rc != rc {
+			if m.hit.NodeID == "" || rc != nil && m.repo.rc != rc {
 				continue
 			}
 			if !slices.Contains(q.Files, m.hit.Path) {
 				q.Files = append(q.Files, m.hit.Path)
+			}
+			if m.source == fileOutline {
+				continue
+			}
+			for _, name := range clues.Names {
+				if m.hit.MatchesName(name) && !slices.Contains(q.Symbols, name) {
+					q.Symbols = append(q.Symbols, name)
+				}
 			}
 			for _, name := range []string{m.hit.Name, m.hit.QualifiedName} {
 				if name != "" && !slices.Contains(q.Symbols, name) {
@@ -45,33 +60,51 @@ func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []tas
 	return focusTaskMemories(ranked), partial, err
 }
 
-// If a task identifies a definition, a note with both file and symbol
-// anchors must agree with the same definition in this store. Notes with
-// only one kind of anchor still apply at their recorded scope.
-func taskRefFilter(rc *app.RepoContext, matches []taskMatch) func([]memory.Ref) bool {
-	if len(matches) == 0 || matches[0].source != namedTask {
-		return nil
-	}
+// A joint anchor must agree with one definition, never a file from
+// one hit and a symbol from another. In passage mode a single anchor
+// must also agree with the selected scope, even after a strong text hit.
+func taskRefFilter(rc *app.RepoContext, matches []taskMatch, clues graph.TaskHints, strict bool) func([]memory.Ref) bool {
 	return func(refs []memory.Ref) bool {
 		file := slices.ContainsFunc(refs, func(r memory.Ref) bool { return r.Type == memory.RefFile })
 		symbol := slices.ContainsFunc(refs, func(r memory.Ref) bool { return r.Type == memory.RefSymbol })
-		if !file || !symbol {
+		if clues.ExcludeTests && file && !slices.ContainsFunc(refs, func(r memory.Ref) bool {
+			return r.Type == memory.RefFile && !graph.IsTestPath(r.Value)
+		}) {
+			return false
+		}
+		if !file && !symbol || !strict && (!file || !symbol) {
+			return true
+		}
+		if strict && file && len(clues.Files) != 0 && !slices.ContainsFunc(refs, func(r memory.Ref) bool {
+			return r.Type == memory.RefFile && slices.Contains(clues.Files, r.Value)
+		}) {
+			return false
+		}
+		if len(matches) == 0 {
+			// A historical name can outlive its index entry. A symbol
+			// alone cannot establish that it was in a requested file.
+			if len(clues.Files) > 0 && !file {
+				return false
+			}
+			if symbol && (clues.Definition || clues.Direction != "") {
+				return slices.ContainsFunc(refs, func(r memory.Ref) bool {
+					return r.Type == memory.RefSymbol && slices.Contains(clues.Names, r.Value)
+				})
+			}
 			return true
 		}
 		for _, m := range matches {
 			if rc != nil && m.repo.rc != rc {
 				continue
 			}
-			var pathMatch, nameMatch bool
-			for _, r := range refs {
-				switch r.Type {
-				case memory.RefFile:
-					pathMatch = pathMatch || r.Value == m.hit.Path
-				case memory.RefSymbol:
-					nameMatch = nameMatch || m.hit.MatchesName(r.Value)
+			pathMatch, nameMatch := referenceMatch(refs, m.hit)
+			if m.source == fileOutline {
+				if pathMatch {
+					return true
 				}
+				continue
 			}
-			if pathMatch && nameMatch {
+			if (!file || pathMatch) && (!symbol || nameMatch) {
 				return true
 			}
 		}
@@ -93,32 +126,97 @@ func focusTaskMemories(ranked []scopedResult) []scopedResult {
 	})
 }
 
-func taskMemory(r scopedResult, task string) TaskMemory {
+func referenceMatch(refs []memory.Ref, h graph.SearchResult) (file, symbol bool) {
+	for _, r := range refs {
+		switch r.Type {
+		case memory.RefFile:
+			file = file || r.Value == h.Path
+		case memory.RefSymbol:
+			symbol = symbol || h.MatchesName(r.Value)
+		}
+	}
+	return file, symbol
+}
+
+// Label a verified association when two pieces of code share the page.
+// Don't invent a one-to-one pairing from a flat set of references.
+func memorySubject(r scopedResult, scope []taskMatch) string {
+	if len(scope) < 2 || r.Signals["structural"] == 0 {
+		return ""
+	}
+	var name string
+	refs := r.Record.Refs
+	hasFile := slices.ContainsFunc(refs, func(ref memory.Ref) bool { return ref.Type == memory.RefFile })
+	for _, m := range scope {
+		if r.scope != scopeWorkspace && m.repo.rc.Engine != r.engine {
+			continue
+		}
+		file, symbol := referenceMatch(refs, m.hit)
+		if !symbol || hasFile && !file {
+			continue
+		}
+		if name != "" {
+			return ""
+		}
+		name = m.hit.QualifiedName
+	}
+	return name
+}
+
+func taskMemory(r scopedResult, request taskRequest) TaskMemory {
 	record := r.Record
+	task := request.in.Task
 	item := TaskMemory{ID: record.ID, Kind: record.Kind, Repo: r.repo, Scope: r.scope, Caveat: r.Caveat(), Title: record.Title}
-	// The error is already in the title. Surface the recorded fix directly
-	// instead of repeating the error in an excerpt that looks incomplete.
-	if fix, ok := record.Extra["fix"].(string); record.Kind == memory.KindBug && ok && strings.TrimSpace(fix) != "" {
-		item.Fix = taskExcerpt(fix, task)
-	} else if cause, _ := record.Extra["root_cause"].(string); record.Kind == memory.KindBug && strings.TrimSpace(cause) != "" {
-		item.Excerpt = taskExcerpt(cause, task)
-	} else if body := strings.TrimSpace(record.Body); body != record.Title {
+	if record.Kind == memory.KindBug {
+		cause, _ := record.Extra["root_cause"].(string)
+		fix, _ := record.Extra["fix"].(string)
+		if request.cause && strings.TrimSpace(cause) != "" {
+			item.RootCause = taskExcerpt(cause, task)
+		}
+		if strings.TrimSpace(fix) != "" && (item.RootCause == "" || request.fix) {
+			item.Fix = taskExcerpt(fix, task)
+		}
+		if item.RootCause != "" || item.Fix != "" {
+			return item
+		}
+		if strings.TrimSpace(cause) != "" {
+			item.Excerpt = taskExcerpt(cause, task)
+			return item
+		}
+	}
+	if body := strings.TrimSpace(record.Body); body != record.Title {
 		item.Excerpt = taskExcerpt(body, task)
 	}
 	return item
 }
 
-func (out *TaskContextOutput) addTaskMemory(r scopedResult, task string, budget int) (scopedResult, bool) {
-	item := taskMemory(r, task)
+func (out *TaskContextOutput) addTaskMemory(r scopedResult, request taskRequest, scope []taskMatch, budget int, page memoryPage) {
+	item := taskMemory(r, request)
+	if request.in.Evidence != "" {
+		item.For = memorySubject(r, scope)
+	}
 	if !appendWithin(&out.Memories, item, out, &out.BudgetUsed, budget) {
 		out.Truncated = true
-		item.Excerpt, item.Fix = "", ""
+		item.Excerpt, item.Fix, item.RootCause = "", "", ""
 		if item.Title == "" || !appendWithin(&out.Memories, item, out, &out.BudgetUsed, budget) {
-			return scopedResult{}, false
+			return
 		}
 	}
-	record := *r.Record
-	record.Body = cmp.Or(item.Fix, item.Excerpt)
-	r.Record = &record
-	return r, true
+	page[r.engine] = append(page[r.engine], item.display())
+}
+
+func (item TaskMemory) display() memory.Display {
+	field := memory.ShownTitle
+	switch {
+	case item.RootCause != "" && item.Fix != "":
+		field = memory.ShownCauseAndFix
+	case item.RootCause != "":
+		field = memory.ShownCause
+	case item.Fix != "":
+		field = memory.ShownFix
+	case item.Excerpt != "":
+		field = memory.ShownExcerpt
+	}
+	body := strings.TrimSpace(item.RootCause + " " + item.Fix + " " + item.Excerpt)
+	return memory.NewDisplay(item.ID, field, item.Title, body)
 }

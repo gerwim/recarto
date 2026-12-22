@@ -624,7 +624,9 @@ func TestRankedKeepsEveryPinAndStampsNothing(t *testing.T) {
 	if n := recalled(); n != 0 {
 		t.Fatalf("Ranked counted %d recalls", n)
 	}
-	e.NoteRecalled(ctx, got[:1])
+	if err := e.NoteDisplayed(ctx, SessionDisplay, fullDisplays(got[:1])); err != nil {
+		t.Fatal(err)
+	}
 	if n := recalled(); n != 1 {
 		t.Fatalf("NoteRecalled counted %d recalls, want 1", n)
 	}
@@ -663,21 +665,18 @@ func TestTrustFactorRanking(t *testing.T) {
 		t.Fatalf("noise penalty out of bounds: nFresh=%v nMax=%v", nFresh, nMax)
 	}
 
-	// Ignored-impression drag (-8%) applies to non-pinned learning/decision with recall_count >= 15 and upvote_count == 0,
-	// and does NOT apply to preference, do_not_repeat, or pinned rows.
-	dragLearn := trustFactor(&Record{Kind: KindLearning, RecallCount: 15})
-	dragDec := trustFactor(&Record{Kind: KindDecision, RecallCount: 20})
-	if dragLearn != 0.92 || dragDec != 0.92 {
-		t.Fatalf("ignored drag = %v / %v, want 0.92", dragLearn, dragDec)
-	}
-	for _, exempt := range []*Record{
-		{Kind: KindPreference, RecallCount: 20},
-		{Kind: KindDoNotRepeat, RecallCount: 20},
-		{Kind: KindLearning, Pinned: true, RecallCount: 20},
-		{Kind: KindLearning, RecallCount: 20, UpvoteCount: 1},
+	// Display counts include passive suggestions and cannot be interpreted as votes.
+	for _, r := range []Record{
+		{Kind: KindLearning},
+		{Kind: KindDecision},
+		{Kind: KindTodo, NoiseCount: 2},
+		{Kind: KindPreference, NoiseCount: 3, UpvoteCount: 2},
+		{Kind: KindDoNotRepeat, Pinned: true, NoiseCount: 1, ActiveDisputeCount: 1},
 	} {
-		if got := trustFactor(exempt); got < 1.0 {
-			t.Fatalf("exempt record %+v got penalized: %v", exempt, got)
+		before := trustFactor(&r)
+		r.RecallCount = 100
+		if after := trustFactor(&r); after != before {
+			t.Errorf("%s trust changed from %g to %g without feedback", r.Kind, before, after)
 		}
 	}
 

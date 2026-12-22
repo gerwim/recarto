@@ -49,3 +49,15 @@ func TestByteLimitBoundsUnescapedText(t *testing.T) {
 		}
 	}
 }
+
+func TestCapacityMatchesRoundedBudget(t *testing.T) {
+	for n := 0; n <= 1200; n++ {
+		size := Capacity(n)
+		if EstimateTokensCeil(strings.Repeat("x", size)) > n || EstimateTokensCeil(strings.Repeat("x", size+1)) <= n {
+			t.Fatalf("capacity at %d: %d bytes", n, size)
+		}
+	}
+	if Capacity(math.MaxInt) != math.MaxInt || Capacity(-1) != 0 {
+		t.Error("capacity overflow")
+	}
+}

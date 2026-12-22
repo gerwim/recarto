@@ -128,6 +128,25 @@ func ambiguousHeader(tree *sitter.Tree, src []byte) bool {
 var errParseLimit = errors.New("tree-sitter exceeded the parse limit")
 
 func parse(id string, src []byte, ranges []sitter.Range) (*sitter.Tree, error) {
+	// Error recovery can stop advancing after EOF without ever requesting
+	// more input. Bound native parser work separately from read retries.
+	// Allow one second plus about eight seconds per MiB, up to 30 seconds.
+	// go-tree-sitter v0.25 leaks the handle for a non-nil ParseOptions
+	// callback. Use its native timeout until the binding releases that handle.
+	budget := min(uint64(30_000_000), 1_000_000+8*uint64(len(src)))
+	return parseLimited(id, src, ranges, budget)
+}
+
+// ParseFragment makes one best-effort attempt to parse a source range on
+// the interactive path. Skip indexing recovery passes and cap the native
+// parser time. The caller owns a non-nil tree.
+func ParseFragment(id string, src []byte) *sitter.Tree {
+	const maxMicros = 15_000
+	tree, _ := parseLimited(id, parserBytes(src), nil, maxMicros)
+	return tree
+}
+
+func parseLimited(id string, src []byte, ranges []sitter.Range, budget uint64) (*sitter.Tree, error) {
 	lang := Lookup(id)
 	if lang == nil {
 		return nil, fmt.Errorf("parse: unsupported language %q", id)
@@ -142,12 +161,6 @@ func parse(id string, src []byte, ranges []sitter.Range) (*sitter.Tree, error) {
 			return nil, fmt.Errorf("parse: set %s source ranges: %w", id, err)
 		}
 	}
-	// Error recovery can stop advancing after EOF without ever requesting
-	// more input. Bound native parser work separately from read retries.
-	// Allow one second plus about eight seconds per MiB, up to 30 seconds.
-	// go-tree-sitter v0.25 leaks the handle for a non-nil ParseOptions
-	// callback. Use its native timeout until the binding releases that handle.
-	budget := min(uint64(30_000_000), 1_000_000+8*uint64(len(src)))
 	p.SetTimeoutMicros(budget) //nolint:staticcheck // See binding lifetime above.
 	// The Go binding copies and retains each returned chunk in C until
 	// parsing finishes. A lexer seeking backwards can otherwise copy the

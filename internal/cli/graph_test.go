@@ -794,13 +794,16 @@ func TestGraphCallersMarksTestCallers(t *testing.T) {
 func TestGraphTaskAndImpact(t *testing.T) {
 	a := newTestApp(t, "main")
 	a.Git.Worktree = t.TempDir()
-	writeRepoFile(t, a.Git.Worktree, "billing.go", "package shop\nfunc GetPrice() {}\nfunc Calculate() { GetPrice() }\n")
+	writeRepoFile(t, a.Git.Worktree, "billing.go", "package shop\ntype Price int\nfunc GetPrice() {}\nfunc Calculate() { GetPrice() }\n")
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
 		{[]string{"context", "Fix", "GetPrice", "--token-budget", "180"}, "GetPrice"},
+		{[]string{"context", "Price", "--overview"}, "GetPrice"},
 		{[]string{"context", "GetPrice", "--include-snippet"}, "func GetPrice()"},
+		{[]string{"context", "GetPrice", "--evidence", "passages_v1"}, "func GetPrice()"},
+		{[]string{"context", "GetPrice", "--evidence=passages_v1"}, "func GetPrice()"},
 		{[]string{"impact", "GetPrice", "--depth=1", "--token-budget", "180"}, "Calculate"},
 	} {
 		var out bytes.Buffer
@@ -811,7 +814,15 @@ func TestGraphTaskAndImpact(t *testing.T) {
 			t.Fatalf("%v: %s", tc.args, out.String())
 		}
 	}
-	for _, args := range [][]string{{"context"}, {"impact", "X", "--depth", "5"}, {"impact", "X", "--token-budget=zero"}, {"context", "X", "--depth=2"}, {"impact", "X", "--include-snippet"}} {
+	for _, args := range [][]string{
+		{"context"}, {"impact", "X", "--depth", "5"},
+		{"impact", "X", "--token-budget=zero"}, {"context", "X", "--depth=2"},
+		{"impact", "X", "--include-snippet"}, {"impact", "Price", "--overview"},
+		{"context", "Price", "--overview=yes"},
+		{"impact", "X", "--evidence=passages_v1"}, {"context", "Price", "--evidence"},
+		{"context", "Price", "--evidence=unknown"},
+		{"context", "Price", "--evidence=passages_v1", "--include-snippet"},
+	} {
 		if err := Graph(context.Background(), a, &bytes.Buffer{}, args); err == nil {
 			t.Errorf("accepted %v", args)
 		}

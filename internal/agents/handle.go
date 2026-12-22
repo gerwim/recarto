@@ -444,14 +444,14 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		if a.Workspace != nil {
 			wsBudget = budget / 3
 			repoBudget = budget - wsBudget
-			if wsSet, err := a.Workspace.Engine.Recall(skip, memory.RecallQuery{
+			if wsSet, err := a.Workspace.Engine.Preview(skip, memory.RecallQuery{
 				Baseline:    true,
 				TokenBudget: wsBudget,
 			}); err == nil {
 				wsResults = wsSet.Results
 			}
 		}
-		set, err := rc.Engine.Recall(skip, memory.RecallQuery{
+		set, err := rc.Engine.Preview(skip, memory.RecallQuery{
 			Branch:      rc.Git.Branch,
 			Worktree:    rc.Git.Worktree,
 			Baseline:    true,
@@ -482,7 +482,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		wsName = a.Workspace.Name
 	}
 	if resumed {
-		return resumeContext(ctx, a, scope, results, s.header, wsName, wsResults, repoBudget, wsBudget, f.On(features.MemoryTools))
+		return resumeContext(ctx, skip, a, rc, scope, results, s.header, wsName, wsResults, repoBudget, wsBudget, f.On(features.MemoryTools))
 	}
 	// Orientation map + recent bugs are best-effort tiers; failure omits the tier.
 	var bugs []*memory.Record
@@ -496,7 +496,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 	// just-in-time read/edit hooks won't re-inject a guardrail/bug/todo the agent can
 	// already see here. Memories dropped under budget stay unmarked and still surface
 	// when their code is touched.
-	markSurfaced(ctx, a, scope, emitted)
+	emitted.record(ctx, skip, a, scope, rc)
 	// A lost write only costs the next resume a full block, and the next start
 	// may list a change of this block again; it never hides one.
 	_ = recordBlock(ctx, a, scope, s.marks, reads)
@@ -657,24 +657,24 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 // resumeContext returns, rendered as the block renders them, the memories the
 // full block would show now that scope's conversation has not been shown, and
 // marks them shown. No context when there are none.
-func resumeContext(ctx context.Context, a *app.App, scope string, results []memory.RecallResult,
+func resumeContext(ctx, skip context.Context, a *app.App, rc *app.RepoContext, scope string, results []memory.RecallResult,
 	header, wsName string, wsResults []memory.RecallResult, repoBudget, wsBudget int, memoryTools bool) (Result, error) {
 	// A memory the block drops for its budget stays out on a resume too, as it
 	// did at startup; otherwise every resume would inject it.
 	_, inBlock := formatMemories(results, nil, repoBudget, memoryTools)
-	results = slices.DeleteFunc(results, func(r memory.RecallResult) bool { return !slices.Contains(inBlock, r.Record.ID) })
+	results = slices.DeleteFunc(results, func(r memory.RecallResult) bool { return !inBlock.contains(r.Record.ID) })
 	results, err := unshown(ctx, a, scope, results)
 	if err != nil {
 		return Result{}, err
 	}
 	_, wsInBlock := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
-	wsResults = slices.DeleteFunc(wsResults, func(r memory.RecallResult) bool { return !slices.Contains(wsInBlock, r.Record.ID) })
+	wsResults = slices.DeleteFunc(wsResults, func(r memory.RecallResult) bool { return !wsInBlock.contains(r.Record.ID) })
 	wsResults, err = unshown(ctx, a, scope, wsResults)
 	if err != nil {
 		return Result{}, err
 	}
 	out, emitted := formatResumeContext(header, results, wsName, wsResults, repoBudget, wsBudget, memoryTools)
-	markSurfaced(ctx, a, scope, emitted)
+	emitted.record(ctx, skip, a, scope, rc)
 	return Result{Context: out}, nil
 }
 

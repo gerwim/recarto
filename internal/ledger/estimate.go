@@ -35,6 +35,20 @@ func EstimateTokensCeil(s string) int {
 	return int(math.Ceil(float64(len(s)) / charsPerToken))
 }
 
+// Capacity returns the largest encoded byte count whose rounded-up
+// token estimate fits. Use it when comparing alternative representations
+// with known JSON sizes. The final result is still measured after encoding.
+func Capacity(tokens int) int {
+	if tokens <= 0 {
+		return 0
+	}
+	n := math.Floor(float64(tokens) * charsPerToken)
+	if n >= float64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(n)
+}
+
 // ByteLimit is a conservative upper bound for text that can fit a token
 // budget before JSON escaping. Final admission still uses the encoded size.
 func ByteLimit(tokens int) int {

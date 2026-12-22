@@ -114,7 +114,11 @@ func expandQueryTerms(q string) []string {
 // rarely matches every term against one symbol, so AND returned "(no matches)";
 // with OR, partial matches surface and bm25 ranks the fullest match first. An
 // empty term set yields a query that matches nothing.
-func orMatch(terms []string) string {
+func orMatch(terms []string) string { return joinMatch(terms, " OR ") }
+
+// joinMatch treats each term as literal text. Only the search pass
+// supplies the operator, never the incoming query.
+func joinMatch(terms []string, operator string) string {
 	if len(terms) == 0 {
 		return `""`
 	}
@@ -122,7 +126,7 @@ func orMatch(terms []string) string {
 	for i, t := range terms {
 		quoted[i] = `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
 	}
-	return strings.Join(quoted, " OR ")
+	return strings.Join(quoted, operator)
 }
 
 // minLen returns the terms whose length is at least n. The FTS5 trigram

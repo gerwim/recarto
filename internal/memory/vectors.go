@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/memtext"
@@ -12,8 +14,8 @@ import (
 )
 
 // Keep one immutable snapshot per engine. The bundled 256-dimensional
-// model uses at most 16 MiB of vector data here. Larger stores can still
-// search every note, without retaining their vectors between requests.
+// model uses at most 16 MiB of vector data here. Larger stores read the
+// remaining IDs from the same revision on each lookup.
 const maxCachedVectors = 16 * 1024
 
 type vectorSnapshot struct {
@@ -21,6 +23,22 @@ type vectorSnapshot struct {
 	model    string
 	kind     Kind
 	vectors  map[string][]float32
+	through  string // last cached ID, empty when the snapshot covers every vector
+}
+
+// A stable prefix lets SQLite seek past cached notes. Copy only the map
+// entries retained by the engine, sharing the immutable vector data.
+func (s *vectorSnapshot) retain(vectors map[string][]float32) {
+	if len(vectors) <= maxCachedVectors {
+		s.vectors = vectors
+		return
+	}
+	ids := slices.Sorted(maps.Keys(vectors))
+	s.through = ids[maxCachedVectors-1]
+	s.vectors = make(map[string][]float32, maxCachedVectors)
+	for _, id := range ids[:maxCachedVectors] {
+		s.vectors[id] = vectors[id]
+	}
 }
 
 type vectorSource struct {
@@ -46,26 +64,47 @@ func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]flo
 	return e.loadMemoryVectors(ctx, kind, true)
 }
 
-// A revision read before the scan also protects against edits made during
-// the scan. A snapshot built across such an edit will be stale on arrival
-// and cannot satisfy a later request. Read-only clustering never fills the
-// persistent table or publishes a snapshot.
+// Read the revision and any uncached rows in a single snapshot. Release
+// the transaction before embedding or backfilling. A concurrent edit then
+// prevents reuse of these vectors on the next lookup.
 func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool) (map[string][]float32, error) {
-	model := e.emb.ID()
-	var revision int64
-	if persist {
-		err := e.st.DB.QueryRowContext(ctx, `SELECT revision FROM memory_vector_state WHERE id=1`).Scan(&revision)
-		if err != nil {
-			return nil, err
+	next := vectorSnapshot{model: e.emb.ID(), kind: kind}
+	var cached *vectorSnapshot
+	var batch *vectorBatch
+	err := e.st.ReadTx(ctx, func(db store.Conn) error {
+		if persist {
+			err := db.QueryRowContext(ctx, `SELECT revision FROM memory_vector_state WHERE id=1`).Scan(&next.revision)
+			if err != nil {
+				return err
+			}
+			if s := e.vectors.Load(); s != nil && s.revision == next.revision && s.kind == kind && s.model == next.model {
+				cached = s
+				if s.through == "" {
+					return nil
+				}
+			}
 		}
-		if s := e.vectors.Load(); s != nil && s.revision == revision && s.kind == kind && s.model == model {
-			return s.vectors, nil
+		after := ""
+		if cached != nil {
+			after = cached.through
 		}
-	}
-
-	vectors, stale, err := e.scanVectors(ctx, kind, model)
+		var err error
+		batch, err = scanVectors(ctx, db, kind, next.model, after)
+		return err
+	})
 	if err != nil {
 		return nil, err
+	}
+	if batch == nil {
+		return cached.vectors, nil
+	}
+	vectors, stale := batch.ready, batch.stale
+	if cached != nil {
+		// Never append a request's tail to a shared snapshot.
+		combined := make(map[string][]float32, len(vectors)+len(cached.vectors))
+		maps.Copy(combined, cached.vectors)
+		maps.Copy(combined, vectors)
+		vectors = combined
 	}
 	for _, item := range stale {
 		if err := ctx.Err(); err != nil {
@@ -81,14 +120,13 @@ func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool)
 	if len(stale) > 0 {
 		// A temporary write failure should neither block this query nor
 		// prevent the next one from retrying the backfill.
-		if err := e.persistVectors(ctx, model, stale, vectors); err != nil {
+		if err := e.persistVectors(ctx, next.model, stale, vectors); err != nil {
 			return vectors, nil
 		}
 	}
-	if len(vectors) <= maxCachedVectors {
-		e.vectors.Store(&vectorSnapshot{revision: revision, model: model, kind: kind, vectors: vectors})
-	} else {
-		e.vectors.Store(nil)
+	if cached == nil {
+		next.retain(vectors)
+		e.vectors.Store(&next)
 	}
 	return vectors, nil
 }
@@ -96,7 +134,7 @@ func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool)
 // Load title and body only when the stored vector cannot be reused. A
 // zero-length blob records a document the model could not embed. Decode
 // the driver's raw bytes before advancing to the next row.
-func (e *Engine) scanVectors(ctx context.Context, kind Kind, model string) (map[string][]float32, []vectorSource, error) {
+func scanVectors(ctx context.Context, db store.Conn, kind Kind, model, after string) (*vectorBatch, error) {
 	query := `SELECT m.id,m.updated_at,v.vec,
               CASE WHEN v.memory_id IS NULL THEN m.title END,
               CASE WHEN v.memory_id IS NULL THEN m.body END,
@@ -104,22 +142,31 @@ func (e *Engine) scanVectors(ctx context.Context, kind Kind, model string) (map[
         FROM memories AS m LEFT JOIN memory_vectors AS v
           ON v.memory_id=m.id AND v.model=? AND v.source_at=m.updated_at
              AND length(v.vec)%4=0
-        WHERE m.status='active'`
+        WHERE `
 	args := []any{model}
+	status, category := "m.status='active'", "m.kind=?"
+	if after != "" {
+		// Prefer a range seek on the ID. Otherwise the planner can
+		// visit every cached note via the status or kind index.
+		query += `m.id>? AND `
+		args = append(args, after)
+		status, category = "likely("+status+")", "likely("+category+")"
+	}
+	query += status
 	if kind != "" {
-		query += ` AND m.kind=?`
+		query += " AND " + category
 		args = append(args, kind)
 	}
-	rows, err := e.st.DB.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	set := newVectorBatch()
 	if err := set.scan(rows); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return set.ready, set.stale, nil
+	return set, nil
 }
 
 type vectorBatch struct {

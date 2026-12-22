@@ -493,17 +493,17 @@ func TestStampRecalledPassiveAndNoisyHygiene(t *testing.T) {
 	}
 
 	// Baseline recall (SessionStart) does not refresh last_used_epoch for either.
-	if err := e.stampRecalled(ctx, []RecallResult{
+	if err := e.NoteDisplayed(ctx, SessionDisplay, fullDisplays([]RecallResult{
 		{Record: &Record{ID: noisyID}},
 		{Record: &Record{ID: cleanID}},
-	}, false); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	// Non-baseline recall refreshes cleanID, but NOT unverified noisyID.
-	if err := e.stampRecalled(ctx, []RecallResult{
+	if err := e.NoteDisplayed(ctx, LookupDisplay, fullDisplays([]RecallResult{
 		{Record: &Record{ID: noisyID}},
 		{Record: &Record{ID: cleanID}},
-	}, true); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -523,7 +523,53 @@ func TestStampRecalledPassiveAndNoisyHygiene(t *testing.T) {
 	}
 }
 
-func TestEvictToBudgetPenalizesNoisyAndHighImpression(t *testing.T) {
+func TestPassiveDisplaysLeaveRankingAndEvictionUnchanged(t *testing.T) {
+	ctx := t.Context()
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(10_000_000)))
+	add := func(body string, confidence float64) string {
+		t.Helper()
+		id, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Body: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.st.DB.Exec(`UPDATE memories SET confidence=? WHERE id=?`, confidence, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	shown := add("SQLite checkpoint scheduling avoids writer starvation", 1)
+	other := add("Formatting Markdown tables with aligned pipes", 0.75)
+	read := func() RecallResult {
+		t.Helper()
+		rs, err := e.Ranked(ctx, RecallQuery{TaskHint: "SQLite checkpoint", LexicalOnly: true})
+		if err != nil || len(rs) != 1 || rs[0].Record.ID != shown {
+			t.Fatalf("ranking: %+v, %v", rs, err)
+		}
+		return rs[0]
+	}
+	initial := read()
+	for range 25 {
+		if err := e.NoteDisplayed(ctx, SessionDisplay, fullDisplays([]RecallResult{initial})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := read()
+	if current.Record.RecallCount != 25 || current.Score != initial.Score {
+		t.Errorf("count %d, score %g, want 25 and %g", current.Record.RecallCount, current.Score, initial.Score)
+	}
+	live, err := e.LiveTokens(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, err := evictTest(ctx, e, 1, live-1, false); err != nil || n != 1 {
+		t.Fatalf("evicted %d, want one: %v", n, err)
+	}
+	if r, err := e.GetByID(ctx, other); err != nil || r.Status != "archived" {
+		t.Errorf("expected lower-confidence item to be archived: %+v, %v", r, err)
+	}
+}
+
+func TestEvictToBudgetPenalizesExplicitNoise(t *testing.T) {
 	ctx := context.Background()
 	clk := clock.NewFake(time.UnixMilli(10_000_000))
 	e := newTestEngine(t, clk)

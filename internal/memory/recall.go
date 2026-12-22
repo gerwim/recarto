@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/ledger"
-	"github.com/gerwim/recarto/internal/store"
 	"github.com/gerwim/recarto/internal/terms"
 )
 
@@ -137,6 +136,21 @@ type RecallResultSet struct {
 // Recall combines FTS5 BM25 and semantic ranks with structural references,
 // applying a calibrated relevance floor before adding pins and baseline seeds.
 func (e *Engine) Recall(ctx context.Context, q RecallQuery) (RecallResultSet, error) {
+	set, err := e.Preview(ctx, q)
+	if err != nil {
+		return RecallResultSet{}, err
+	}
+	channel := LookupDisplay
+	if q.Baseline {
+		channel = SessionDisplay
+	}
+	_ = e.NoteDisplayed(ctx, channel, fullDisplays(set.Results))
+	return set, nil
+}
+
+// Preview selects the same page as Recall without stamping it. Callers
+// applying another budget or formatting pass account for the final page.
+func (e *Engine) Preview(ctx context.Context, q RecallQuery) (RecallResultSet, error) {
 	scored, limit, err := e.scored(ctx, q)
 	if err != nil {
 		return RecallResultSet{}, err
@@ -147,13 +161,8 @@ func (e *Engine) Recall(ctx context.Context, q RecallQuery) (RecallResultSet, er
 	}
 	out, used, truncated := selectWithinBudget(scored, budget, limit)
 	if len(out) == 0 {
-		// A recall that surfaces nothing above threshold — whether no candidates
-		// matched or the budget excluded them all — is a miss. This counter is the
-		// evidence that justifies (or not) the deferred embeddings path (§9.2/§10).
-		_ = e.led.Incr(ctx, "lifetime", "recall_misses", 1)
 		return RecallResultSet{}, nil
 	}
-	_ = e.stampRecalled(ctx, out, !q.Baseline)
 	return RecallResultSet{Results: out, TokensUsed: used, Truncated: truncated}, nil
 }
 
@@ -168,53 +177,6 @@ func (e *Engine) Ranked(ctx context.Context, q RecallQuery) ([]RecallResult, err
 	}
 	out, _, _ := selectWithinBudget(scored, math.MaxInt, limit)
 	return out, nil
-}
-
-// NoteQueryResults accounts for an explicit lookup after its final budget and
-// cross-store selection. Only memories actually returned refresh their age.
-func (e *Engine) NoteQueryResults(ctx context.Context, rs []RecallResult) {
-	if len(rs) == 0 {
-		_ = e.led.Incr(ctx, "lifetime", "recall_misses", 1)
-		return
-	}
-	_ = e.stampRecalled(ctx, rs, true)
-}
-
-// NoteRecalled counts rs as recalled and stamps recall_count without refreshing
-// last_used_epoch (used by passive SessionStart / baseline callers).
-func (e *Engine) NoteRecalled(ctx context.Context, rs []RecallResult) {
-	_ = e.stampRecalled(ctx, rs, false)
-}
-
-// Record usage and accounting for one delivered page together. Passive
-// suggestions and repeatedly noisy memories do not refresh their age.
-func (e *Engine) stampRecalled(ctx context.Context, rs []RecallResult, refreshEpoch bool) error {
-	if len(rs) == 0 {
-		return nil
-	}
-	used := 0
-	ids := make([]string, len(rs))
-	for i, r := range rs {
-		used += r.Record.estimatedTokens()
-		ids[i] = r.Record.ID
-	}
-	return e.st.WriteTx(ctx, func(c store.Conn) error {
-		epoch, err := getMetaInt(ctx, c, metaActivityEpoch, 1)
-		if err != nil {
-			return err
-		}
-		if err := execIn(ctx, c, `UPDATE memories
-     SET last_used_epoch=CASE WHEN ?=1 AND NOT (noise_count>=2 AND upvote_count=0)
-                             THEN ? ELSE last_used_epoch END,
-         recall_count=recall_count+1
-     WHERE id IN (%s)`, ids, refreshEpoch, epoch); err != nil {
-			return err
-		}
-		if err := ledger.IncrIn(ctx, c, "lifetime", "memories_recalled", int64(len(rs))); err != nil {
-			return err
-		}
-		return ledger.IncrIn(ctx, c, "lifetime", "recall_tokens_injected", int64(used))
-	})
 }
 
 type textRank struct{ lexical, semantic float64 }
@@ -381,6 +343,7 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 	return RecallResult{Record: r, Score: score, Signals: sig, DanglingRefs: dangling, DriftedRefs: drifted}, nil
 }
 
+// RecallCount includes passive displays. Only explicit feedback changes trust.
 func trustFactor(r *Record) float64 {
 	if r == nil {
 		return 1.0
@@ -390,12 +353,8 @@ func trustFactor(r *Record) float64 {
 		f *= 1.0 + 0.20*math.Min(1.0, math.Log1p(float64(r.UpvoteCount))/math.Log(11))
 	}
 	if r.NoiseCount > 0 {
-		denom := max(3, max(r.RecallCount, r.NoiseCount+r.UpvoteCount))
+		denom := max(3, r.NoiseCount+r.UpvoteCount)
 		f *= 1.0 - 0.15*math.Min(1.0, float64(r.NoiseCount)/float64(denom))
-	}
-	if !r.Pinned && r.UpvoteCount == 0 && r.RecallCount >= 15 &&
-		(r.Kind == KindLearning || r.Kind == KindDecision) {
-		f *= 0.92
 	}
 	if r.ActiveDisputeCount > 0 {
 		f *= 0.35

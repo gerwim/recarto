@@ -80,6 +80,17 @@ mod tests {
 	if err != nil || len(hits) != 1 || hits[0].QualifiedName != "cancel_booking" || ValueTier(hits[0]) != 0 {
 		t.Errorf("implementation: %+v, %v", hits, err)
 	}
+	for _, limit := range []int{1, 5} {
+		hits, err = e.SearchGuided(ctx, wt, "cancel booking. Exclude tests.", []string{"tests.cancel_booking_works"}, "", "", limit)
+		if err != nil || len(hits) == 0 || hits[0].QualifiedName != "cancel_booking" {
+			t.Fatalf("scope lost to suggestion: %+v, %v", hits, err)
+		}
+		for _, h := range hits {
+			if h.IsTest() {
+				t.Errorf("returned excluded inline test: %+v", h)
+			}
+		}
+	}
 	refs, _, err := e.References(ctx, wt, "cancel_booking", 1)
 	if err != nil || len(refs) != 1 || !refs[0].IsTest {
 		t.Errorf("references: %+v, %v", refs, err)

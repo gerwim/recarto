@@ -41,7 +41,18 @@ func sameInflection(a, b string) bool {
 	if len(a) < 3 || len(b) < 3 || a[:2] != b[:2] {
 		return false
 	}
+	// Both "policy" and "cookie" take plurals ending in "ies". Check
+	// the simple plural first, before reducing "ies" to "y".
+	if (strings.HasSuffix(a, "ies") && a[:len(a)-1] == b) ||
+		(strings.HasSuffix(b, "ies") && b[:len(b)-1] == a) {
+		return true
+	}
 	x, y := inflectionRoot(a), inflectionRoot(b)
+	// A singular noun can itself look inflected. Removing the plural
+	// ending from "strings" finds "string", which would stem to "str".
+	if x == b || y == a {
+		return true
+	}
 	// Keep "rat" and "rate" distinct. Allow a dropped silent e
 	// when the longer spelling actually has a suffix (save / saving).
 	return x == y || x != a && x == strings.TrimSuffix(y, "e") || y != b && y == strings.TrimSuffix(x, "e")
@@ -74,4 +85,11 @@ func conceptMatch(words []string) string {
 		pairs = append(pairs, words[i-1]+words[i])
 	}
 	return original + " OR name: (" + orMatch(pairs) + ")"
+}
+
+// MatchesTerm applies the lexical rules used for ranking code to a pair
+// of lowercase words. This intentionally excludes embedding similarity.
+func MatchesTerm(term, word string) bool {
+	q := queryWord{text: term, aliases: codeAliases(term)}
+	return q.match(word, nil) > 0
 }

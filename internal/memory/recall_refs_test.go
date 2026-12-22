@@ -179,7 +179,7 @@ func TestRecallUsageAndLedgerCommitAcrossBatches(t *testing.T) {
    BEGIN SELECT RAISE(FAIL,'accounting interrupted'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.stampRecalled(ctx, rs, true); err == nil {
+	if err := e.NoteDisplayed(ctx, LookupDisplay, fullDisplays(rs)); err == nil {
 		t.Fatal("expected accounting failure")
 	}
 	for _, want := range []int64{0, count} {
@@ -187,7 +187,9 @@ func TestRecallUsageAndLedgerCommitAcrossBatches(t *testing.T) {
 			if _, err := e.st.DB.Exec(`DROP TRIGGER stop_usage`); err != nil {
 				t.Fatal(err)
 			}
-			e.NoteQueryResults(ctx, rs)
+			if err := e.NoteDisplayed(ctx, LookupDisplay, fullDisplays(rs)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		var hits int64
 		if err := e.st.DB.QueryRow(`SELECT sum(recall_count) FROM memories`).Scan(&hits); err != nil || hits != want {

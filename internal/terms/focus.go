@@ -30,14 +30,15 @@ const (
 	question
 )
 
-// Focus keeps the wording of a request while dropping instructions about
-// the response. This keeps long introductions from exhausting a bounded
-// query. Retain less specific background unless there is a direct question.
-// A single sentence and requests without a clear topic always survive.
+// Focus keeps topic sentences and the original wording of the question.
+// Callers still parse explicit scope and output constraints from the raw
+// request. A single ordinary sentence and requests without a clear topic
+// survive unchanged.
 func Focus(text string) string {
-	if !strings.ContainsAny(strings.TrimRight(text, ".?!"), ".?!\n") {
+	if !strings.ContainsAny(strings.TrimRight(text, ".?!"), ".?!\n,:") {
 		return text
 	}
+	edited := false
 	var parts []string
 	var roles []sentenceRole
 	minimum := supporting
@@ -48,8 +49,13 @@ func Focus(text string) string {
 		if s == "" {
 			return
 		}
+		if q := trimQuestionLead(s); q != s {
+			s, edited = q, true
+		}
 		role := classifySentence(s)
-		if role == question {
+		// Code names, acronyms and numbers classify as topics before
+		// we examine their first word. They can still be questions.
+		if role == question || role == topic && strings.HasSuffix(s, "?") {
 			minimum = topic
 		}
 		parts = append(parts, s)
@@ -74,10 +80,40 @@ func Focus(text string) string {
 			keep = append(keep, parts[i])
 		}
 	}
-	if len(keep) == 0 || len(keep) == len(parts) {
+	if len(keep) == 0 || !edited && len(keep) == len(parts) {
 		return text
 	}
 	return strings.Join(keep, " ")
+}
+
+// A question can start after a comma or colon. Only trim a lead-in
+// consisting entirely of framing words. Named subjects, conditions and
+// paths in the prefix remain part of the evidence request.
+func trimQuestionLead(s string) string {
+	for i, r := range s {
+		if r != ',' && r != ':' {
+			continue
+		}
+		tail := strings.TrimSpace(s[i+1:])
+		end := strings.IndexFunc(tail, unicode.IsSpace)
+		if end < 0 || !questionWord(strings.ToLower(tail[:end])) {
+			continue
+		}
+		if classifySentence(s[:i]) == framing {
+			return tail
+		}
+		// A longer prefix would contain the same substantive words.
+		break
+	}
+	return s
+}
+
+func questionWord(first string) bool {
+	switch first {
+	case "how", "what", "when", "where", "which", "who", "why":
+		return true
+	}
+	return false
 }
 
 func classifySentence(s string) sentenceRole {
@@ -103,12 +139,11 @@ func classifySentence(s string) sentenceRole {
 	if content == 0 {
 		return framing
 	}
-	switch first {
-	case "how", "what", "when", "where", "which", "who", "why":
+	if questionWord(first) {
 		if content+guidance >= 2 {
 			return question
 		}
-	default:
+	} else {
 		// Be conservative about short instructions containing a new
 		// subject. Keep a clause led by a specific name or action.
 		if content <= guidance*2 && (framingWords[first] || IsPromptWord(first) || first == "i") {

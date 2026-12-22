@@ -76,13 +76,12 @@ func rankedIn(ctx context.Context, a *app.App, repos []*app.RepoContext, query f
 	return merged, partial, nil
 }
 
-func noteDelivered(ctx context.Context, delivered []scopedResult) {
-	byStore := make(map[*memory.Engine][]memory.RecallResult)
-	for _, item := range delivered {
-		byStore[item.engine] = append(byStore[item.engine], item.RecallResult)
-	}
-	for eng, rs := range byStore {
-		eng.NoteQueryResults(ctx, rs)
+// Keep each displayed field with its originating store until the page fits.
+type memoryPage map[*memory.Engine][]memory.Display
+
+func (page memoryPage) account(ctx context.Context, channel memory.DisplayChannel) {
+	for eng, displays := range page {
+		_ = eng.NoteDisplayed(ctx, channel, displays)
 	}
 }
 
@@ -102,7 +101,7 @@ func recallMemory(ctx context.Context, a *app.App, in RecallMemoryInput) (Recall
 		return RecallMemoryOutput{}, err
 	}
 	out := RecallMemoryOutput{Memories: []MemoryView{}, Truncated: partial}
-	var delivered []scopedResult
+	delivered := memoryPage{}
 	for _, r := range merged {
 		if in.Limit > 0 && out.Count >= in.Limit {
 			out.Truncated = true
@@ -133,19 +132,18 @@ func recallMemory(ctx context.Context, a *app.App, in RecallMemoryInput) (Recall
 				continue
 			}
 		}
-		if out.Memories[out.Count-1].BodyTruncated {
-			// The ledger counts only the fragment shown in this response.
-			record := *r.Record
-			record.Body = out.Memories[out.Count-1].Body
-			r.Record = &record
+		shown := out.Memories[out.Count-1]
+		field := memory.ShownBody
+		if shown.BodyTruncated {
+			field = memory.ShownExcerpt
 		}
-		delivered = append(delivered, r)
+		delivered[r.engine] = append(delivered[r.engine], memory.NewDisplay(shown.ID, field, shown.Title, shown.Body))
 	}
 	measureBudget(&out, &out.BudgetUsed)
 	if len(delivered) == 0 {
-		a.Engine.NoteQueryResults(ctx, nil)
+		_ = a.Engine.NoteDisplayed(ctx, memory.LookupDisplay, nil)
 	} else {
-		noteDelivered(ctx, delivered)
+		delivered.account(ctx, memory.LookupDisplay)
 	}
 	return out, nil
 }

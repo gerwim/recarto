@@ -10,10 +10,10 @@ import (
 )
 
 type callQuery struct {
-	testsOnly           bool
-	worktree, direction string
-	minConfidence       float64
-	limit               int
+	testsOnly, excludeTests bool
+	worktree, direction     string
+	minConfidence           float64
+	limit                   int
 }
 
 // Keep the table constrained by the input IDs first. Without CROSS JOIN a
@@ -81,6 +81,9 @@ func (q callQuery) neighbors(ctx context.Context, db store.Conn, ids []string, v
 				&n.IsTest, &conf, &n.Resolution, &recv); err != nil {
 				return err
 			}
+			if q.excludeTests && (n.IsTest || isTestPath(n.Path)) {
+				continue
+			}
 			if visited[n.NodeID] || seen[n.NodeID] {
 				continue
 			}
@@ -112,7 +115,7 @@ func (e *Engine) DirectCalls(ctx context.Context, worktree string, hit SearchRes
 	if hit.Ref() == "" || (hints.Direction != "callers" && hints.Direction != "callees") || limit <= 0 {
 		return nil, false, fmt.Errorf("direct calls need a definition, direction and positive limit")
 	}
-	q := callQuery{worktree: worktree, direction: hints.Direction, testsOnly: hints.WantsTests, minConfidence: .4, limit: limit}
+	q := callQuery{worktree: worktree, direction: hints.Direction, testsOnly: hints.WantsTests, excludeTests: hints.ExcludeTests, minConfidence: .4, limit: limit}
 	var nodes []CallNode
 	var more bool
 	err := e.st.ReadTx(ctx, func(db store.Conn) error {

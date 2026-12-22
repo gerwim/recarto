@@ -21,6 +21,7 @@ type TaskHints struct {
 	Names, Files []string
 	Direction    string
 	WantsTests   bool
+	ExcludeTests bool
 	Definition   bool
 	Kind         string
 	Relation     string
@@ -29,10 +30,20 @@ type TaskHints struct {
 // ParseTask recognizes ordinary names in precise questions like "Who calls
 // flush?" or "Where is flush defined?" while leaving free prose for ranking.
 func ParseTask(text string) TaskHints {
+	return ParseTaskRequest(terms.ParseRequest(text))
+}
+
+// ParseTaskRequest also accepts a request after removing a quoted diagnostic
+// from its prose. Words inside the diagnostic must not become subject names.
+func ParseTaskRequest(req terms.Request) TaskHints {
+	text := req.Text
 	names, files := mentionedSymbols(text)
-	h := TaskHints{Names: names, Files: files}
+	h := TaskHints{Names: names, Files: files, ExcludeTests: req.ExcludeTests}
 	if len(names) <= 1 && !h.callQuestion(text) && !h.hierarchyQuestion(text) {
 		h.definitionQuestion(text)
+	}
+	if h.ExcludeTests {
+		h.WantsTests = false
 	}
 	return h
 }
@@ -109,4 +120,19 @@ func mixedCase(word string) bool {
 		lower = lower || unicode.IsLower(r)
 	}
 	return false
+}
+
+// WithoutSubjects removes resolved identifiers from a question using
+// the same token boundaries as ParseTask. A short name such as Get must
+// not erase part of a different identifier such as GetCounts.
+func WithoutSubjects(text string, names []string) string {
+	if len(names) == 0 {
+		return text
+	}
+	return taskWord.ReplaceAllStringFunc(text, func(token string) string {
+		if slices.Contains(names, canonicalSymbol(strings.TrimRight(token, "."))) {
+			return " "
+		}
+		return token
+	})
 }

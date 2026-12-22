@@ -15,7 +15,7 @@ func serverInstructions(f features.Set) string {
 	}
 	b.WriteString("Use the `recarto` MCP server for missing context.")
 	if f.On(features.GraphTools) {
-		b.WriteString(" For a combined lookup use `get_task_context`. Use `search_graph` for definitions or `get_code_snippet` for just a body.")
+		b.WriteString(" Start with `get_task_context` (`overview=true` for a feature). Check gaps via `search_graph` or `get_code_snippet`.")
 	}
 	if f.On(features.MemoryTools) {
 		b.WriteString(" Use `recall_memory` for history, `record_memory` for durable lessons, `rate_memory` for corrections.")

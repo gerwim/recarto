@@ -123,3 +123,18 @@ func TestTaskTypeHintShowsOnlyResolvedResults(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskHookRespectsTestExclusion(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := t.Context()
+	for path, declaration := range map[string]string{"queue.go": "SubmitJob", "queue_test.go": "TestSubmitJob"} {
+		src := []byte("package jobs\nfunc " + declaration + "() {}\n")
+		if err := a.Graph.ReindexFileIncremental(ctx, a.Git.Worktree, path, src, 2, int64(len(src))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := Handle(ctx, a, Event{Kind: KindTaskContext, Prompt: "Review SubmitJob and TestSubmitJob. Exclude tests."})
+	if err != nil || !strings.Contains(got.Context, "SubmitJob") || strings.Contains(got.Context, "TestSubmitJob") {
+		t.Errorf("scope: %q, %v", got.Context, err)
+	}
+}
