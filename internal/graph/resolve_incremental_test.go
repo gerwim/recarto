@@ -29,14 +29,14 @@ func resolveSignature(t *testing.T, e *Engine, wt string) string {
 	// Offsets rather than ids keep two independent indexes comparable.
 	queries := []string{`
 SELECT 'NODE', f.path, n.kind, n.qualified_name, n.parent_name, n.signature, n.dispatch,
-       n.start_byte, n.end_byte, n.start_line, n.end_line, n.local_start_byte, n.local_end_byte
+       n.start_byte, n.end_byte, n.start_line, n.end_line, n.local_start_byte, n.local_end_byte, n.min_args, n.param_count, n.variadic, n.parameters,n.is_private,n.result_type,n.awaited_type
   FROM nodes n JOIN files f ON f.id = n.file_id
  WHERE f.worktree = ?`, `
-SELECT 'BIND', f.path, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
+SELECT 'BIND', f.path, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte, tb.rooted,tb.member_owner
   FROM type_bindings tb JOIN files f ON f.id = tb.file_id
  WHERE f.worktree = ?`, `
 SELECT 'EDGE', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte, -1),
-       e.kind, e.dst_name, e.dst_recv, e.line, e.start_byte, e.syntax,
+       e.kind, e.dst_name, e.dst_recv, e.line, e.start_byte, e.syntax, e.rooted, e.arg_count,
        COALESCE(df.path, '·'), COALESCE(dn.qualified_name, '·'), COALESCE(dn.start_byte, -1)
   FROM edges e
   JOIN files sf ON sf.id = e.file_id
@@ -44,8 +44,21 @@ SELECT 'EDGE', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte,
   LEFT JOIN nodes dn ON dn.id = e.dst_node_id
   LEFT JOIN files df ON df.id = dn.file_id
  WHERE sf.worktree = ?`, `
+SELECT 'RESULT',sf.path,e.start_byte,p.start_byte,r.type_name,r.rooted,r.awaited
+ FROM call_results r JOIN edges e ON e.id=r.edge_id JOIN files sf ON sf.id=e.file_id
+ JOIN edges p ON p.id=r.producer_id
+ WHERE sf.worktree=?`, `
+SELECT 'ACCESS',sf.path,e.start_byte,r.receiver,r.member
+ FROM member_receivers r JOIN edges e ON e.id=r.edge_id JOIN files sf ON sf.id=e.file_id
+ WHERE sf.worktree=?`, `
+SELECT 'ARG', sf.path, e.start_byte, p.start_byte, a.position, a.name, a.elements
+  FROM call_arguments a
+  JOIN edges e ON e.id = a.edge_id
+  JOIN edges p ON p.id = a.parent_id
+  JOIN files sf ON sf.id = e.file_id
+ WHERE sf.worktree = ?`, `
 SELECT 'CAND', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte, -1),
-       e.kind, e.dst_name, e.dst_recv, e.line, e.start_byte, e.syntax,
+       e.kind, e.dst_name, e.dst_recv, e.line, e.start_byte, e.syntax, e.rooted, e.arg_count,
        cf.path, cn.qualified_name, cn.start_byte,
        printf('%.4f', ec.confidence), ec.method
   FROM edge_candidates ec
@@ -376,9 +389,8 @@ func TestFixtureResolutionParity(t *testing.T) {
 
 // TestResolveIncrementalWritesOnlyChangedRows: a scoped resolve derives each
 // affected edge's candidates afresh but writes only the difference. Adding an
-// overload to Y moves the name M into scope; X.M's call re-resolves to the same
-// candidate and must cost no write, while the previously unresolved z.M gains
-// one.
+// applicable overload to Y moves M into scope. X.M's call re-resolves to the
+// same candidate and must cost no write. The untyped z.M gains one candidate.
 func TestResolveIncrementalWritesOnlyChangedRows(t *testing.T) {
 	ctx := context.Background()
 	wt := t.TempDir()
@@ -408,9 +420,22 @@ func TestResolveIncrementalWritesOnlyChangedRows(t *testing.T) {
 		}
 	}
 
-	writeBumped(t, wt, "y.cs", "class Y { public void M() {} public void M(int i) {} }\n")
-	if err := e.Reconcile(ctx, wt, FSSource{Root: wt}); err != nil {
-		t.Fatal(err)
+	// A required extra parameter cannot match either zero-argument call.
+	// Making it optional adds exactly one possible target to z.M.
+	for _, param := range []string{"int i", "int i=1"} {
+		writeBumped(t, wt, "y.cs", "class Y { public void M() {} public void M("+param+") {} }\n")
+		if err := e.Reconcile(ctx, wt, FSSource{Root: wt}); err != nil {
+			t.Fatal(err)
+		}
+		if param == "int i" {
+			var n int
+			if err := e.st.DB.QueryRow("SELECT count(*) FROM write_log").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Fatalf("inapplicable overload caused %d candidate writes", n)
+			}
+		}
 	}
 
 	rows, err := e.st.DB.Query(`SELECT verb, recv FROM write_log ORDER BY rowid`)

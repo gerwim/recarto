@@ -115,6 +115,7 @@ func newAgedStore(t *testing.T) *agedStore {
 			sources[wt].set(fmt.Sprintf("p%d/f.go", i), goFile(i, 0))
 		}
 	}
+	sources[wtA].set("Orders.cs", "record Order() { public void Save() {} } record Request(Order Value); class App { Order Lookup() => new(); void Run(){ var x = new Request(new()); x.Value.Save(); var o = Lookup(); o.Save(); } }")
 	sources[wtA].set("solo/solo.go", "package solo\nfunc Zanzibar() {}\nfunc Keep() {}\n")
 	tokens := map[string]string{wtA: "a0", wtB: ""}
 	for _, wt := range []string{wtA, wtB} {
@@ -326,8 +327,8 @@ func assertOrdinaryOpenDoesNotReindex(t *testing.T, st *store.Store) {
 	if err := reopened.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 39 {
-		t.Fatalf("reopened user_version = %d, want 39", version)
+	if version != 45 {
+		t.Fatalf("reopened user_version = %d, want 45", version)
 	}
 	if after := graphStateSnapshot(t, reopened.DB); !slices.Equal(after, before) {
 		t.Fatalf("ordinary open changed indexed graph state:\n got: %v\nwant: %v", after, before)
@@ -376,7 +377,7 @@ func seedMemoryRecords(t *testing.T, st *store.Store) (*memory.Engine, []memoryT
 func assertWipePreservedState(t *testing.T, st *store.Store) map[string][]string {
 	t.Helper()
 	for _, table := range []string{
-		"files", "nodes", "edges", "edge_candidates", "type_bindings", "node_fts_rows",
+		"files", "nodes", "edges", "edge_candidates", "call_arguments", "member_receivers", "call_results", "type_bindings", "node_fts_rows",
 		"nodes_fts", "nodes_fts_stem", "nodes_fts_tri",
 	} {
 		if count := rowCount(t, st.DB, table); count == 0 {
@@ -426,7 +427,7 @@ func assertWipeEmptiedCodeGraph(t *testing.T, st, baseline *store.Store, preciou
 			}
 		}
 	}
-	for _, table := range []string{"files", "nodes", "edges", "edge_candidates", "type_bindings", "node_fts_rows"} {
+	for _, table := range []string{"files", "nodes", "edges", "edge_candidates", "call_arguments", "member_receivers", "call_results", "type_bindings", "node_fts_rows"} {
 		if count := rowCount(t, st.DB, table); count != 0 {
 			t.Errorf("%s rows after wipe = %d, want 0", table, count)
 		}
@@ -476,13 +477,32 @@ func TestGraphWipeMigrationEmptiesTheCodeGraph(t *testing.T) {
 	assertMemoryRecordsRecall(t, mem, records, ids)
 }
 
+// Undo newer additions in reverse migration order. Reopening a simulated
+// older store must produce the same schema as a fresh store.
+const revertToV39 = `
+	DROP TABLE call_results;
+	ALTER TABLE nodes DROP COLUMN result_type;
+	ALTER TABLE nodes DROP COLUMN awaited_type;
+	DROP TABLE member_receivers;
+	DROP INDEX idx_member_types;
+	ALTER TABLE type_bindings DROP COLUMN member_owner;
+	ALTER TABLE nodes DROP COLUMN is_private;
+	DROP TABLE call_arguments;
+	ALTER TABLE nodes DROP COLUMN parameters;
+	ALTER TABLE nodes DROP COLUMN min_args;
+	ALTER TABLE nodes DROP COLUMN param_count;
+	ALTER TABLE nodes DROP COLUMN variadic;
+	ALTER TABLE edges DROP COLUMN arg_count;
+	ALTER TABLE edges DROP COLUMN rooted;
+	ALTER TABLE type_bindings DROP COLUMN rooted;`
+
 // Exercise the real upgrade with two indexed worktrees. A worktree whose
 // token did not change must still discover newly supported files once.
 func TestV33RebuildsDerivedGraphAndPreservesMemories(t *testing.T) {
 	aged := newAgedStore(t)
 	mem, records, ids := seedMemoryRecords(t, aged.st)
 	before := assertWipePreservedState(t, aged.st)
-	if _, err := aged.st.DB.Exec(`
+	if _, err := aged.st.DB.Exec(revertToV39 + `
 		DROP INDEX idx_nodes_local;
 		ALTER TABLE nodes DROP COLUMN is_test;
 		ALTER TABLE nodes DROP COLUMN dispatch;
@@ -520,7 +540,9 @@ func TestV39RebuildsTestMarkersWithoutLosingMemories(t *testing.T) {
 	aged := newAgedStore(t)
 	mem, records, ids := seedMemoryRecords(t, aged.st)
 	before := assertWipePreservedState(t, aged.st)
-	if _, err := aged.st.DB.Exec("ALTER TABLE nodes DROP COLUMN is_test; PRAGMA user_version=38;"); err != nil {
+	if _, err := aged.st.DB.Exec(revertToV39 + `
+		ALTER TABLE nodes DROP COLUMN is_test;
+		PRAGMA user_version=38;`); err != nil {
 		t.Fatal(err)
 	}
 	upgraded := openGraphTestStore(t, aged.st.Path())
@@ -531,9 +553,18 @@ func TestV39RebuildsTestMarkersWithoutLosingMemories(t *testing.T) {
 	assertWipeEmptiedCodeGraph(t, upgraded.st, fresh.st, before)
 	assertMemoryRecordsRecall(t, mem, records, ids)
 	aged.sources[wtA].set("lib.rs", "#[test] fn check_inventory() {}")
+	aged.sources[wtA].set("Alias.cs", "extern alias V1; class App { void Run(V1::Service s) { global::Job.Start(); } }")
 	reconcile(t, upgraded.e, wtA, aged.sources[wtA], aged.tokens[wtA])
 	if got := rowsOf(t, upgraded.st.DB, "SELECT name FROM nodes WHERE name='check_inventory' AND is_test=1"); len(got) != 1 {
 		t.Errorf("new test marker: %v", got)
+	}
+	for _, query := range []string{
+		"SELECT dst_name FROM edges WHERE rooted=1 AND dst_name='Start'",
+		"SELECT type_name FROM type_bindings WHERE rooted=1 AND type_name='Service'",
+	} {
+		if got := rowsOf(t, upgraded.st.DB, query); len(got) != 1 {
+			t.Errorf("%s returned %v, want one row", query, got)
+		}
 	}
 	assertOrdinaryOpenDoesNotReindex(t, upgraded.st)
 }

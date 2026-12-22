@@ -70,7 +70,8 @@ start and lexical hooks skip the extra pass.
 Long-running MCP servers reuse one snapshot of first-pass embeddings per store
 (up to 16,384 notes). Each request checks for edits from other processes.
 Restarting a server reuses the embeddings saved in SQLite. The cache holds
-only note vectors. Query vectors live for one request.
+only note vectors. Query vectors live for one request. Code search has a
+separate in-memory cache for up to 256 encoded symbol descriptions.
 
 ## Install
 
@@ -168,6 +169,12 @@ recarto update --yes           # skip prompts (always installs the latest)
 `update` makes no changes under `--check`/`--list`. If the binary lives on a
 read-only path (e.g. `/usr/local/bin`), re-run with the privileges needed to replace
 it. Development builds (non-release versions) are always offered the latest release.
+
+When upgrading from schema 33 to 45, Recarto rebuilds the derived code graph
+on the next index and refreshes cached memory embeddings on demand. Stored
+memories and graph change history survive the upgrade. For a large checkout,
+run `recarto index` once before starting the agent to cover the rebuild.
+Use the same Recarto version for all clients sharing the store.
 
 ### Releasing
 
@@ -315,11 +322,12 @@ a specific type by `ref`. A response with `match=name` has an unresolved base.
 For Go, `match=methods` means `T` implements the interface and
 `match=pointer_methods` means it requires `*T`. See the [language coverage limits](docs/languages.md).
 
-For behavior questions, Recarto searches names, declarations, paths and nearby
-documentation. It ranks candidates by how well they cover the request and
-how closely their meaning matches it. This runs locally and adds no
-per-symbol vector index. Only an explicit search uses your question for
-ranking. Prompt hooks use code-shaped names and paths.
+For behavior questions, Recarto searches names, declarations, paths and
+nearby documentation. BM25 finds candidates. Recarto scores how much of
+the question each one covers, including common abbreviations and compound
+names. For longer questions it also compares up to 12 short symbol descriptions
+with the question using MiniLM. This runs locally without a persistent
+per-symbol vector index. Prompt hooks use code-shaped names and paths.
 
 If the vocabulary differs too much, a search can miss relevant code. Try
 the names you expect, or use `search_content` for a string in a function
@@ -865,6 +873,21 @@ A pending end is recorded before its time is taken, so journal pruning in the re
 
 A file in the cache's `pending-ends` folder that cannot be read is ignored, and removed once it is older than the background run's 30-minute limit. On Windows, a file there whose permissions forbid Recarto to read it stays until you delete it.
 
+## Sharing active project memories in Git
+
+`recarto snapshot export` writes all **active** project memories to
+`.recarto/memory.jsonl`. Review the file before committing it. It can include
+author, branch, code references and bug details. It omits local recall
+activity and derived search indexes. The CLI writes a temporary file and
+replaces the previous snapshot only after a successful write.
+
+`recarto snapshot import` merges the file into the current store in one
+transaction. With `team-snapshot` enabled, session start also tries to merge a
+changed snapshot and skips unchanged content. Snapshot and sync imports
+assume a trusted source and bypass the write-time secret filter. Disable
+`team-snapshot` before working with untrusted snapshots. A snapshot directory
+or file reached through a symlink is rejected.
+
 ## Sharing memory across machines (HTTP sync)
 
 Recarto's store is per-machine: working the same repo from a laptop, a desktop, and an
@@ -1058,13 +1081,16 @@ Keep `RECARTO_SERVER_TRIAGE_KEY` only in the Recarto project configuration. Neve
 
 ### Seed the server from an existing local history
 
-Ordinary sync (above) only ever ships a store's **outbox** — writes made after sync was
-configured. If you've been using Recarto on one machine for a long time before setting up
-a server, that pre-existing history never automatically travels: the outbox never saw it.
-`recarto export` is the one-shot bulk migration path for that case — it reads every
-per-repo store under the cache dir directly (every status, including archived/done/
-superseded rows, not just what recall currently surfaces; plus the global feedback store,
-under a fixed key), never the code graph, and writes it all to one portable archive.
+Ordinary sync sends queued local changes and deletions. Use `recarto export`
+to seed a new server with a complete collection, including history that has
+already left the outbox. The archive covers every per-repo store in the
+cache, including archived, done and superseded records, plus the global
+feedback store under its own key. It omits code graphs.
+
+The exporter finishes the archive before replacing an existing file.
+Import validates the complete archive before applying it in batches. A
+storage failure can leave earlier batches committed. Retry the same archive
+after resolving the error.
 
 Export and upload in one step:
 

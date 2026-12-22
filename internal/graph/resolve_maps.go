@@ -14,23 +14,26 @@ type memberKey struct{ parent, name string }
 
 // One record per declaration. The secondary indexes share these pointers.
 type resolveNode struct {
+	private                     bool
 	id, fileID, qn              string
 	kind, dispatch              string
 	parentID                    string
 	start, localStart, localEnd int64
+	callParameters
 }
 
 // A full resolve needs each call for receiver lookup, name fallback and
 // target selection. Keep the previous target until the last pass so an
 // unchanged winner never causes a write to either edges or idx_edges_dst.
 type callSite struct {
+	argCount         int
 	id, fileID       string
 	start            int64
 	dstName, dstRecv string
 	rowID            int64
 	previous         string
 	syntax           string
-	bound            bool
+	bound, rooted    bool
 	source           *resolveNode
 	winner           *denormWinner
 }
@@ -38,27 +41,29 @@ type callSite struct {
 // Only the worktree being resolved participates. calls preserves scan order
 // for the write-back pass. edges indexes the same records for SQL RETURNING.
 type resolveMaps struct {
-	files     map[string]fileInfo
-	nodes     map[string]*resolveNode
-	edges     map[string]*callSite
-	calls     []*callSite
-	callable  map[string][]*resolveNode
-	types     map[string][]*resolveNode
-	members   map[memberKey][]*resolveNode
-	locals    map[fileName][]*resolveNode
-	pyClasses map[fileName]bool
+	files        map[string]fileInfo
+	nodes        map[string]*resolveNode
+	edges        map[string]*callSite
+	calls        []*callSite
+	callable     map[string][]*resolveNode
+	types        map[string][]*resolveNode
+	members      map[memberKey][]*resolveNode
+	locals       map[fileName][]*resolveNode
+	pyClasses    map[fileName]bool
+	privateNames map[string]bool
 }
 
 func buildResolveMaps(ctx context.Context, c store.Conn, worktree string) (*resolveMaps, error) {
 	m := &resolveMaps{
-		files:     make(map[string]fileInfo),
-		nodes:     make(map[string]*resolveNode),
-		edges:     make(map[string]*callSite),
-		callable:  make(map[string][]*resolveNode),
-		types:     make(map[string][]*resolveNode),
-		members:   make(map[memberKey][]*resolveNode),
-		locals:    make(map[fileName][]*resolveNode),
-		pyClasses: make(map[fileName]bool),
+		files:        make(map[string]fileInfo),
+		nodes:        make(map[string]*resolveNode),
+		edges:        make(map[string]*callSite),
+		callable:     make(map[string][]*resolveNode),
+		types:        make(map[string][]*resolveNode),
+		members:      make(map[memberKey][]*resolveNode),
+		locals:       make(map[fileName][]*resolveNode),
+		pyClasses:    make(map[fileName]bool),
+		privateNames: make(map[string]bool),
 	}
 	if err := scan(ctx, c, `SELECT id, path, language FROM files WHERE worktree = ?`, func(rows *sql.Rows) error {
 		var f fileInfo
@@ -72,7 +77,7 @@ func buildResolveMaps(ctx context.Context, c store.Conn, worktree string) (*reso
 	}
 	if err := scan(ctx, c, `
 SELECT n.id, n.file_id, n.start_byte, n.name, n.kind, n.dispatch,
-       n.local_start_byte, n.local_end_byte, n.qualified_name,
+       n.local_start_byte, n.local_end_byte, n.min_args, n.param_count,n.variadic, n.is_private, n.qualified_name,
        coalesce((SELECT pc.src_node_id FROM edges pc
                   WHERE pc.dst_node_id=n.id AND pc.kind='contains'), '')
   FROM nodes n JOIN files f ON f.id = n.file_id
@@ -80,7 +85,7 @@ SELECT n.id, n.file_id, n.start_byte, n.name, n.kind, n.dispatch,
 		n := new(resolveNode)
 		var name string
 		if err := rows.Scan(&n.id, &n.fileID, &n.start, &name, &n.kind, &n.dispatch,
-			&n.localStart, &n.localEnd, &n.qn, &n.parentID); err != nil {
+			&n.localStart, &n.localEnd, &n.minArgs, &n.paramCount, &n.variadic, &n.private, &n.qn, &n.parentID); err != nil {
 			return err
 		}
 		m.indexNode(name, n)
@@ -91,12 +96,12 @@ SELECT n.id, n.file_id, n.start_byte, n.name, n.kind, n.dispatch,
 	var sourceID string
 	if err := scan(ctx, c, `
 SELECT ed.id, ed.rowid, ed.file_id, ed.start_byte, ed.dst_name,
-       ed.dst_recv, ed.syntax, coalesce(ed.dst_node_id,''),
-       CASE WHEN ed.dst_recv IN ('','this') THEN coalesce(ed.src_node_id,'') ELSE '' END
+       ed.dst_recv, ed.syntax, ed.rooted, ed.arg_count, coalesce(ed.dst_node_id,''),
+       CASE WHEN ed.dst_recv IN ('','this') OR f.language='csharp' THEN coalesce(ed.src_node_id,'') ELSE '' END
   FROM edges ed JOIN files f ON f.id = ed.file_id
  WHERE f.worktree = ? AND ed.kind = 'calls'`, func(rows *sql.Rows) error {
 		e := new(callSite)
-		if err := rows.Scan(&e.id, &e.rowID, &e.fileID, &e.start, &e.dstName, &e.dstRecv, &e.syntax, &e.previous, &sourceID); err != nil {
+		if err := rows.Scan(&e.id, &e.rowID, &e.fileID, &e.start, &e.dstName, &e.dstRecv, &e.syntax, &e.rooted, &e.argCount, &e.previous, &sourceID); err != nil {
 			return err
 		}
 		// Share one copy of each file id across all its calls.
@@ -125,6 +130,9 @@ func (m *resolveMaps) indexNode(name string, n *resolveNode) {
 	switch n.kind {
 	case "method", "constructor", "function":
 		m.callable[name] = append(m.callable[name], n)
+		if n.private {
+			m.privateNames[name] = true
+		}
 	case "class", "record", "struct":
 		m.types[name] = append(m.types[name], n)
 		if file.lang == "python" && n.kind == "class" {

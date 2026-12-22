@@ -163,16 +163,16 @@ func TestResolveBenchProfile(t *testing.T) {
 			return 0, resolveLocalAndSelf(ctx, c, m)
 		})
 		step("S2 typed (shared)", func() (int64, error) {
-			return 0, foldStrategy(ctx, c, m, stratTypedReceiverShared+returningCandidates, wt)
+			return 0, foldStrategy(ctx, c, m, stratTypedReceiver+returningCandidates, wt)
 		})
 		step("S2b inherited", func() (int64, error) {
-			return 0, foldStrategy(ctx, c, m, stratInheritedShared+returningCandidates, wt, wt)
+			return 0, foldStrategy(ctx, c, m, stratInherited+returningCandidates, wt)
 		})
 		step("S3 static", func() (int64, error) {
 			return 0, resolveStatic(ctx, c, m)
 		})
 		step("S4 iface (shared)", func() (int64, error) {
-			return 0, foldStrategy(ctx, c, m, stratInterfaceShared+returningCandidates, wt)
+			return 0, foldStrategy(ctx, c, m, stratInterface+returningCandidates, wt)
 		})
 		step("S5 name", func() (int64, error) { return 0, resolveNameFallback(ctx, c, m) })
 		step("S6 ctor", func() (int64, error) { return 0, resolveImplicitConstructors(ctx, c, m) })

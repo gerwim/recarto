@@ -74,8 +74,15 @@ UPDATE edges SET dst_node_id=t.target FROM targets t
 // These expressions use internal column names. A dotted type must match an
 // exact, case-sensitive suffix on a segment boundary. SQL LIKE would treat
 // underscores as wildcards and fold ASCII case in otherwise distinct names.
-func qualifiedSuffixSQL(column, suffix string) string {
-	return `substr('.' || ` + column + `, -length('.' || ` + suffix + `)) = '.' || ` + suffix
+func qualifiedNameSQL(column, path, rooted string) string {
+	return `(` + column + ` = ` + path + ` OR (` + rooted + ` = 0 AND
+	          substr('.' || ` + column + `, -length('.' || ` + path + `)) = '.' || ` + path + `))`
+}
+
+// A construction or base reference can start at the namespace root and
+// name a type without a namespace. Avoid adding a leading dot in that case.
+func qualifiedTypeSQL(column, edge, name string) string {
+	return qualifiedNameSQL(column, "coalesce(nullif("+edge+".dst_recv,'') || '.', '') || "+name, edge+".rooted")
 }
 
 // SQLite has no reverse search. Trim every non-dot character that occurs
@@ -125,8 +132,7 @@ var nonCallTarget = `
           WHEN 'kotlin' THEN n.kind IN ('interface','class')
           WHEN 'scala' THEN n.kind IN ('interface','class')
           ELSE 1 END)
-     AND (ef.language <> 'csharp' OR edges.kind NOT IN ('extends','annotates') OR edges.dst_recv = ''
-          OR ` + qualifiedSuffixSQL("n.qualified_name", "edges.dst_recv || '.' || n.name") + `)
+     AND (ef.language <> 'csharp' OR edges.kind NOT IN ('extends','annotates') OR ` + qualifiedTypeSQL("n.qualified_name", "edges", "n.name") + `)
      AND NOT (ef.language = 'python' AND (edges.kind = 'imports' OR (edges.kind = 'extends' AND n.kind <> 'class')))
    ORDER BY
      CASE WHEN ef.language='csharp' AND edges.kind='annotates' AND n.name <> edges.dst_name THEN 0 ELSE 1 END,

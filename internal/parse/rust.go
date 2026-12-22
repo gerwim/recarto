@@ -298,7 +298,7 @@ func macroCalls(args sitter.Node, cur *sitter.TreeCursor, src []byte) []Edge {
 			if group.isCall(i) {
 				recv := group.receiver(i, src)
 				out = append(out, Edge{
-					Kind: "calls", DstName: tok.Utf8Text(src), Recv: recv, Syntax: group.syntax(i, recv),
+					Kind: "calls", DstName: tok.Utf8Text(src), Recv: recv, Syntax: group.syntax(i, recv), ArgCount: -1,
 					StartByte: tok.StartByte(), Line: tok.StartPosition().Row + 1,
 				})
 			}

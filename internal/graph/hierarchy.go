@@ -82,6 +82,10 @@ func (q hierarchyQuery) read(ctx context.Context, e *Engine) ([]SearchResult, er
 			}
 			ref = &defs[0]
 			roots, args = "SELECT ?", []any{ref.id}
+			if ref.language == "csharp" && IsTypeKind(ref.Kind) {
+				roots += ` UNION ALL SELECT peer.id FROM nodes part ` + partialPeers + ` WHERE part.id=?`
+				args = append(args, ref.id)
+			}
 			if q.direction == "up" && ref.language == "rust" && IsTypeKind(ref.Kind) {
 				roots += rustImplRoots
 				args = append(args, q.worktree, ref.QualifiedName, ref.Path, ref.id)

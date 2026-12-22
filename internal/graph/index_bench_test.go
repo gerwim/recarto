@@ -30,7 +30,9 @@ func BenchmarkBuildFileGraph(b *testing.B) {
 			code := []byte(src.String())
 			b.ReportAllocs()
 			for b.Loop() {
-				buildFileGraph("Client.cs", code, res)
+				if _, err := buildFileGraph("Client.cs", code, res); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

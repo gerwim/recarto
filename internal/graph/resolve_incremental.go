@@ -2,10 +2,10 @@ package graph
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/store"
@@ -43,11 +43,7 @@ func (e *Engine) ResolveIncremental(ctx context.Context, worktree string, dirtyP
 			`CREATE TEMP TABLE _affected_names(name TEXT PRIMARY KEY)`,
 			`DROP TABLE IF EXISTS _affected_imports`,
 			`CREATE TEMP TABLE _affected_imports(name TEXT PRIMARY KEY)`,
-			`DROP TABLE IF EXISTS _resolve_scope`,
-			`CREATE TEMP TABLE _resolve_scope(edge_id TEXT PRIMARY KEY)`,
-			`DROP TABLE IF EXISTS _cand`,
-			`CREATE TEMP TABLE _cand(edge_id TEXT NOT NULL, dst_node_id TEXT NOT NULL, confidence REAL NOT NULL,
-			   method TEXT NOT NULL, PRIMARY KEY (edge_id, dst_node_id)) WITHOUT ROWID`,
+			newCallScope,
 		} {
 			if _, err := c.ExecContext(ctx, ddl); err != nil {
 				return err
@@ -81,7 +77,7 @@ INSERT OR IGNORE INTO _affected_names(name)
     JOIN nodes x  ON x.file_id = f.id
     JOIN edges cm ON cm.src_node_id = x.id AND cm.kind = 'contains'
     JOIN nodes m  ON m.id = cm.dst_node_id AND m.kind = 'method'
-   WHERE f.worktree = ? AND f.path IN (SELECT path FROM _dirty_paths)
+   WHERE f.worktree = ? AND (f.path IN (SELECT path FROM _dirty_paths) OR x.dispatch GLOB 'partial:*')
      AND x.qualified_name IN (SELECT value FROM json_each(?))`, worktree, string(derivedJSON)); err != nil {
 				return err
 			}
@@ -117,6 +113,17 @@ INSERT OR IGNORE INTO _resolve_scope(edge_id)
    WHERE f.worktree = ?`, worktree); err != nil {
 			return err
 		}
+		// A change to a field or property can affect a call with a different
+		// method name, e.g. x.Value.Run() after the type of Value changed.
+		if _, err := c.ExecContext(ctx, `
+INSERT OR IGNORE INTO _resolve_scope(edge_id)
+  SELECT r.edge_id FROM _affected_names a
+  CROSS JOIN member_receivers r ON r.member=a.name
+  CROSS JOIN edges e ON e.id=r.edge_id
+  JOIN files f ON f.id=e.file_id
+ WHERE f.worktree=?`, worktree); err != nil {
+			return err
+		}
 		// ... and (c) every module-naming import of a name a dirty file imports so:
 		// only imports follow a re-export, so no call or base re-resolves for it
 		if _, err := c.ExecContext(ctx, `
@@ -141,44 +148,16 @@ INSERT OR IGNORE INTO _resolve_scope(edge_id)
 			return err
 		}
 
-		// Call edges: the same confidence-ranked strategy passes as full Resolve,
-		// each rewritten to drive from _resolve_scope instead of scanning every call
-		// edge in the worktree (scopeStrategy).
-		for _, strat := range incrementalCallStrategies {
-			if _, err := c.ExecContext(ctx, strat, worktree, worktree); err != nil {
-				return err
-			}
+		// Use full resolution's strategy order on the affected calls.
+		if err := resolveChangedCalls(ctx, c, worktree); err != nil {
+			return err
 		}
-		for _, stmt := range []string{`
-DELETE FROM edge_candidates
- WHERE edge_id IN (SELECT edge_id FROM _resolve_scope)
-   AND NOT EXISTS (SELECT 1 FROM _cand n
-                    WHERE n.edge_id = edge_candidates.edge_id AND n.dst_node_id = edge_candidates.dst_node_id
-                      AND n.confidence = edge_candidates.confidence AND n.method = edge_candidates.method)`, `
-INSERT OR REPLACE INTO edge_candidates(edge_id, dst_node_id, confidence, method)
-SELECT n.edge_id, n.dst_node_id, n.confidence, n.method FROM _cand n
- WHERE NOT EXISTS (SELECT 1 FROM edge_candidates ec
-                    WHERE ec.edge_id = n.edge_id AND ec.dst_node_id = n.dst_node_id
-                      AND ec.confidence = n.confidence AND ec.method = n.method)`,
-		} {
-			if _, err := c.ExecContext(ctx, stmt); err != nil {
-				return err
-			}
-		}
-
-		// Denormalize the best candidate onto edges.dst_node_id (scoped), writing
-		// only the edges whose winner changed.
-		_, err = c.ExecContext(ctx, `
-UPDATE edges SET dst_node_id = (`+scopedBest+`)
- WHERE kind = 'calls' AND id IN (SELECT edge_id FROM _resolve_scope)
-   AND dst_node_id IS NOT (`+scopedBest+`)`)
-		if err != nil {
+		if err := resolveDependentCalls(ctx, c, worktree, false); err != nil {
 			return err
 		}
 
 		for _, ddl := range []string{
-			`DROP TABLE IF EXISTS _resolve_scope`,
-			`DROP TABLE IF EXISTS _cand`,
+			dropCallScope,
 			`DROP TABLE IF EXISTS _affected_names`,
 			`DROP TABLE IF EXISTS _affected_imports`,
 			`DROP TABLE IF EXISTS _dirty_paths`,
@@ -191,6 +170,62 @@ UPDATE edges SET dst_node_id = (`+scopedBest+`)
 		}
 		return nil
 	})
+}
+
+const dropCallScope = dropReceiverTypes + `DROP TABLE IF EXISTS _resolve_scope; DROP TABLE IF EXISTS _cand;`
+
+const newCallScope = dropCallScope + receiverTypes + `CREATE INDEX recv_types_id ON recv_types(edge_id);
+
+CREATE TEMP TABLE _resolve_scope(edge_id TEXT PRIMARY KEY);
+CREATE TEMP TABLE _cand(edge_id TEXT NOT NULL, dst_node_id TEXT NOT NULL, confidence REAL NOT NULL,
+    method TEXT NOT NULL, PRIMARY KEY (edge_id, dst_node_id)) WITHOUT ROWID;`
+
+func resolveChangedCalls(ctx context.Context, c store.Conn, worktree string) error {
+	if _, err := c.ExecContext(ctx, scopedReceiverTypes, worktree); err != nil {
+		return err
+	}
+	if _, err := c.ExecContext(ctx, changedDerivedReceivers, worktree); err != nil {
+		return err
+	}
+	if err := resolveScopedCalls(ctx, c, worktree, incrementalCallStrategies); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// Resolve only the requested edges, preserving unchanged candidate rows.
+// Argument-dependent construction reuses the same constructor strategies.
+func resolveScopedCalls(ctx context.Context, c store.Conn, worktree string, strategies []string) error {
+	for _, strat := range strategies {
+		if _, err := c.ExecContext(ctx, strat, worktree); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{`
+DELETE FROM edge_candidates
+ WHERE edge_id IN (SELECT edge_id FROM _resolve_scope)
+   AND NOT EXISTS (SELECT 1 FROM _cand n
+                    WHERE n.edge_id = edge_candidates.edge_id AND n.dst_node_id = edge_candidates.dst_node_id
+                      AND n.confidence = edge_candidates.confidence AND n.method = edge_candidates.method)`, `
+INSERT OR REPLACE INTO edge_candidates(edge_id, dst_node_id, confidence, method)
+SELECT n.edge_id, n.dst_node_id, n.confidence, n.method FROM _cand n
+ WHERE NOT EXISTS (SELECT 1 FROM edge_candidates ec
+                    WHERE ec.edge_id = n.edge_id AND ec.dst_node_id = n.dst_node_id
+                      AND ec.confidence = n.confidence AND ec.method = n.method)`,
+	} {
+		if _, err := c.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+
+	// Denormalize the best candidate onto edges.dst_node_id (scoped), writing
+	// only the edges whose winner changed.
+	_, err := c.ExecContext(ctx, `
+UPDATE edges SET dst_node_id = (`+scopedBest+`)
+ WHERE kind = 'calls' AND id IN (SELECT edge_id FROM _resolve_scope)
+   AND dst_node_id IS NOT (`+scopedBest+`)`)
+	return err
 }
 
 // scopedBest is the denormalize pick for one call edge (correlated on edges):
@@ -415,6 +450,8 @@ CREATE TEMP TABLE _moved_calls AS
 WITH RECURSIVE down(id) AS (
   SELECT class_id FROM _moved
   UNION
+  SELECT peer.id FROM down CROSS JOIN nodes part ON part.id=down.id `+partialPeers+`
+  UNION
   SELECT ext.src_node_id FROM down CROSS JOIN edges ext ON ext.dst_node_id = down.id AND ext.kind IN `+typeEdgeKinds+`
    WHERE ext.src_node_id IS NOT NULL
 ), types(name) AS (
@@ -425,11 +462,28 @@ WITH RECURSIVE down(id) AS (
   SELECT DISTINCT mv.base, m.name
     FROM _moved mv CROSS JOIN edges cm ON cm.src_node_id = mv.class_id AND cm.kind = 'contains'
     JOIN nodes m ON m.id = cm.dst_node_id AND m.kind = 'method'
+  UNION
+  SELECT mv.base, m.name
+    FROM _moved mv CROSS JOIN nodes part ON part.id=mv.class_id `+partialPeers+`
+    CROSS JOIN edges cm ON cm.src_node_id = peer.id AND cm.kind = 'contains'
+    JOIN nodes m ON m.id = cm.dst_node_id AND m.kind = 'method'
 )
 SELECT ed.id AS edge_id
   FROM types CROSS JOIN type_bindings tb ON tb.type_name = types.name
   JOIN files f ON f.id = tb.file_id AND f.worktree = ?
   CROSS JOIN edges ed ON ed.file_id = tb.file_id AND ed.dst_recv = tb.name AND ed.kind = 'calls'
+UNION
+SELECT r.edge_id
+  FROM types CROSS JOIN call_results r ON r.type_name=types.name AND r.type_name<>''
+  CROSS JOIN edges ed ON ed.id=r.edge_id
+  JOIN files f ON f.id=ed.file_id AND f.worktree=?
+UNION
+SELECT r.edge_id
+  FROM types CROSS JOIN type_bindings tb ON tb.type_name=types.name AND tb.member_owner<>''
+  JOIN files df ON df.id=tb.file_id AND df.worktree=?
+  CROSS JOIN member_receivers r ON r.member=tb.name
+  CROSS JOIN edges ed ON ed.id=r.edge_id
+  JOIN files f ON f.id=ed.file_id AND f.worktree=df.worktree
 UNION
 SELECT ed.id FROM files f CROSS JOIN edges ed ON ed.file_id = f.id AND ed.kind = 'calls'
  WHERE f.worktree = ? AND ed.dst_recv IN (SELECT name FROM types)
@@ -443,7 +497,7 @@ SELECT ed.id
   FROM overrides o CROSS JOIN type_bindings tb ON tb.type_name = o.base
   JOIN files f ON f.id = tb.file_id AND f.worktree = ?
   CROSS JOIN edges ed ON ed.file_id = tb.file_id AND ed.dst_recv = tb.name AND ed.kind = 'calls' AND ed.dst_name = o.name`,
-		changed, worktree, worktree, worktree); err != nil {
+		changed, worktree, worktree, worktree, worktree, worktree); err != nil {
 		return err
 	}
 	for _, stmt := range []string{
@@ -475,34 +529,29 @@ func changedTypeNames(derived []string) (string, error) {
 	return string(encoded), err
 }
 
-// incrementalCallStrategies restricts the SQL passes in resolve_sql.go to
-// affected edges. Write into a temporary candidate table so unchanged
-// targets can keep their existing rows.
-var incrementalCallStrategies = func() []string {
-	out := make([]string, len(callStrategies))
-	for i, s := range callStrategies {
-		out[i] = scopeStrategy(s)
-	}
-	return out
-}()
+// Materialize just the changed receivers before running the shared
+// strategies. Keep ties between equally local bounds, as full resolve does.
+var scopedReceiverTypes = `
+INSERT INTO recv_types(edge_id,dst_name,ef_language,syntax,type_name,file_id,local_class,rooted,arg_count)
+SELECT DISTINCT ed.id,ed.dst_name,ef.language,ed.syntax,tb.type_name,ed.file_id,
+       ef.language='python' AND EXISTS (
+          SELECT 1 FROM nodes lc WHERE lc.file_id=ed.file_id AND lc.kind='class'
+            AND lc.name=` + leafSQL("tb.type_name") + `),tb.rooted,ed.arg_count
+` + changedCalls + `
+  CROSS JOIN type_bindings tb ON ` + receiverInScope("ed.dst_recv") + `
+ WHERE ef.worktree=?1 AND ed.kind='calls' AND ed.dst_recv<>'' AND ed.syntax NOT IN ('new','result')`
 
-// Replace only the driver. Each strategy keeps its call-site predicates
-// and worktree filters when driven by the affected edge IDs.
-const fromAnchor = `  FROM files ef
-  CROSS JOIN edges ed ON ed.file_id = ef.id`
-
-const incrAnchor = `  FROM _resolve_scope rs
-  CROSS JOIN edges ed ON ed.id = rs.edge_id
-  CROSS JOIN files ef ON ef.id = ed.file_id`
-
-func scopeStrategy(full string) string {
-	scoped := strings.Replace(full, fromAnchor, incrAnchor, 1)
-	if scoped == full {
-		// Detect changes to the common SQL shape at package initialization.
-		panic("graph: scopeStrategy anchor not found — incremental resolve out of sync with callStrategies")
-	}
-	// Candidates go to _cand, which ResolveIncremental diffs into edge_candidates.
-	return strings.ReplaceAll(scoped, "edge_candidates", "_cand")
+// Preserve full resolution's precedence. Only the receiver table and
+// the edge source change when an edit limits the set of calls.
+var incrementalCallStrategies = []string{
+	stratLocal,
+	stratSelf,
+	typedReceivers("_cand"),
+	inheritedReceivers("_cand", changedCalls),
+	stratStatic,
+	interfaceReceivers("_cand"),
+	stratNameFallback,
+	stratImplicitCtor,
 }
 
 // maxIncrementalDirty caps how many changed files still take the incremental
@@ -545,9 +594,21 @@ SELECT DISTINCT e.dst_name FROM edges e JOIN files f ON f.id = e.file_id
 	return imports, rows.Err()
 }
 
-// seqElem is one node in a nameSeqs sequence: its identity, ordinal and contains
-// parent (compared), and its qualified name (scoped by when it changed).
-type seqElem struct{ ident, qn string }
+// A declaration can keep its node ID when its visibility, signature
+// or containing partial type changes. Compare all the resolution inputs
+// directly so incremental callers are revisited after those edits.
+type declarationKey struct {
+	identity, dispatch, parameters string
+	resultType, awaitedType        string
+	ordinal                        int
+	local, private                 bool
+	callParameters
+}
+
+type seqElem struct {
+	node, owner declarationKey
+	qn          string
+}
 
 // nameSeqs returns, per "path\x00name", the nodes bearing that name in paths, in
 // nodeOrderSQL order. writeFileGraph keeps a node's id exactly when its identity
@@ -565,46 +626,48 @@ func nameSeqs(ctx context.Context, q store.Conn, worktree string, paths []string
 	for _, p := range paths {
 		args = append(args, p)
 	}
-	rows, err := q.QueryContext(ctx, `
+	type row struct {
+		path, name, parent string
+		elem               seqElem
+	}
+	var all []row
+	idents := map[string]declarationKey{}
+	seen := map[string]int{} // path + identity -> nodes numbered so far
+	err := scan(ctx, q, `
 SELECT f.path, n.id, n.kind, n.qualified_name, n.name, n.dispatch, n.local_end_byte > 0,
+       n.min_args, n.param_count, n.variadic, n.parameters, n.is_private, n.result_type, n.awaited_type,
        COALESCE((SELECT cm.src_node_id FROM edges cm
                   WHERE cm.dst_node_id = n.id AND cm.kind = 'contains' LIMIT 1), '')
   FROM files f JOIN nodes n ON n.file_id = f.id
  WHERE f.worktree = ? AND f.path IN (`+placeholders(len(paths))+`)
- ORDER BY f.path, `+nodeOrderSQL, args...)
+ ORDER BY f.path, `+nodeOrderSQL, func(rows *sql.Rows) error {
+		var r row
+		var id, kind string
+		n := &r.elem.node
+		if err := rows.Scan(&r.path, &id, &kind, &r.elem.qn, &r.name, &n.dispatch, &n.local,
+			&n.minArgs, &n.paramCount, &n.variadic, &n.parameters, &n.private, &n.resultType, &n.awaitedType,
+			&r.parent); err != nil {
+			return err
+		}
+		n.identity = nodeIdentity(kind, r.elem.qn, r.name)
+		k := r.path + "\x00" + n.identity
+		n.ordinal = seen[k]
+		seen[k]++
+		idents[id] = *n
+		all = append(all, r)
+		return nil
+	}, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	type row struct{ path, name, parent string }
-	var all []row
-	var elems []seqElem
-	idents := map[string]string{} // node id -> identity + ordinal
-	seen := map[string]int{}      // path + identity -> nodes numbered so far
-	for rows.Next() {
-		var r row
-		var id, kind, qn string
-		var dispatch string
-		var local bool
-		if err := rows.Scan(&r.path, &id, &kind, &qn, &r.name, &dispatch, &local, &r.parent); err != nil {
-			return nil, err
-		}
-		ident := nodeIdentity(kind, qn, r.name)
-		k := r.path + "\x00" + ident
-		idents[id] = ident + "\x00" + strconv.Itoa(seen[k])
-		seen[k]++
-		all = append(all, r)
-		flags := dispatch + "\x00" + strconv.FormatBool(local)
-		elems = append(elems, seqElem{ident: idents[id] + "\x00" + flags, qn: qn})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i, r := range all {
-		el := elems[i]
-		el.ident += "\x01" + idents[r.parent]
+	for _, r := range all {
+		el := r.elem
+		el.owner = idents[r.parent]
 		key := r.path + "\x00" + r.name
 		out[key] = append(out[key], el)
+	}
+	if err := memberSignatures(ctx, q, len(paths), args, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -616,7 +679,7 @@ func changedNames(before, after map[string][]seqElem) []string {
 	for _, d := range [2][2]map[string][]seqElem{{before, after}, {after, before}} {
 		for k, a := range d[0] {
 			b := d[1][k]
-			if slices.EqualFunc(a, b, func(x, y seqElem) bool { return x.ident == y.ident }) {
+			if slices.Equal(a, b) {
 				continue
 			}
 			_, name, _ := strings.Cut(k, "\x00")
@@ -642,11 +705,10 @@ func changedNames(before, after map[string][]seqElem) []string {
 // a dirty file changed the interface/base structure or the Python modules others
 // name — the cases the name-scoped incremental resolve cannot bound (see
 // ResolveIncremental). The key names the DECLARATION that carries the edge,
-// because that is what interface dispatch reads: a base moved between two
-// declarations of one class or between two Rust impls leaves the class and base
-// names equal while dispatch changes. The node id survives a reindex exactly
-// when the declaration's identity and ordinal do (reuseNodeIDs), so an edit that
-// merely moves code keeps the key and re-scopes nothing.
+// including its partial type information. A change to a type parameter
+// list or a move between Rust impls can change which methods answer an
+// interface call even when the owner and base names stay the same.
+// A shift in source position alone preserves both the node ID and the key.
 func (e *Engine) extendsSigForPaths(ctx context.Context, worktree string, paths []string) (map[string]struct{}, error) {
 	sig := map[string]struct{}{}
 	if len(paths) == 0 {
@@ -658,14 +720,14 @@ func (e *Engine) extendsSigForPaths(ctx context.Context, worktree string, paths 
 		args = append(args, p)
 	}
 	rows, err := e.st.DB.QueryContext(ctx, `
-SELECT COALESCE(src.qualified_name, ''), COALESCE(src.id, ''), e.dst_name, e.dst_recv, f.language = 'python'
+SELECT COALESCE(src.qualified_name, ''), COALESCE(src.id, ''), COALESCE(src.dispatch,''), e.dst_name, CASE WHEN e.rooted THEN '::' ELSE '' END || e.dst_recv, f.language = 'python'
   FROM edges e
   JOIN files f   ON f.id = e.file_id
   LEFT JOIN nodes src ON src.id = e.src_node_id
  WHERE f.worktree = ? AND e.kind IN `+typeEdgeKinds+`
    AND f.path IN (`+placeholders(len(paths))+`)
 UNION ALL
-SELECT '', '', '', path, 1 FROM files
+SELECT '', '', '', '', path, 1 FROM files
  WHERE worktree = ? AND language = 'python' AND path IN (`+placeholders(len(paths))+`)`,
 		append(args, args...)...)
 	if err != nil {
@@ -673,13 +735,13 @@ SELECT '', '', '', path, 1 FROM files
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var s, id, d, m string
+		var s, id, owner, d, m string
 		var py bool
-		if err := rows.Scan(&s, &id, &d, &m, &py); err != nil {
+		if err := rows.Scan(&s, &id, &owner, &d, &m, &py); err != nil {
 			return nil, err
 		}
 		if s != "" {
-			s += "\x00" + id
+			s += "\x00" + id + "\x00" + owner
 		}
 		if !py && s != "" {
 			// Keep the deriving type for interface dispatch and inherited

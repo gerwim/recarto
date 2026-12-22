@@ -79,10 +79,13 @@ Language filters stay exact even when a call crosses one of these boundaries.
 - A plain `.h` starts with C. Recarto retries ambiguous headers with the C++
   and Objective-C grammars and keeps C if neither parses cleanly. The file's
   filter ID follows the selected grammar. A `.m` file is treated as Objective-C.
-- C# lookups use scoped `using` aliases, explicit and target-typed creation,
-  attributes with or without the `Attribute` suffix, and local functions.
-  Alias expansion is file-local. Project-wide global imports, inferred
-  return types and extension methods can require more context.
+- C# lookups account for partial types, scoped aliases, argument counts,
+  private methods, local functions, attribute shorthand and target-typed
+  `new()`. A unique strong match can supply the declared return type for
+  up to four dependent calls, including awaited `Task<T>` and `ValueTask<T>`
+  results. Alias expansion is file-local. Project-wide imports, generic
+  substitution and overloads that differ only by parameter type can still
+  require compiler context.
 - Go type questions use an offline method-set check on indexed source
   with the host's default build constraints. The checkout must be available.
   The check excludes `_test.go`, generic roots, aliases as separate results,

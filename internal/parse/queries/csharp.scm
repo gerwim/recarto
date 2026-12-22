@@ -11,6 +11,8 @@
 (property_declaration name: (identifier) @name) @definition.property
 (namespace_declaration name: (_) @name) @definition.namespace
 (file_scoped_namespace_declaration name: (_) @name) @definition.namespace
+; An assembly alias qualifies a namespace without becoming a namespace itself.
+(extern_alias_directive name: (identifier) @csharp.extern)
 ; using, using static and using Alias = Target all end in the imported type or namespace.
 (using_directive (_) @name .) @reference.import
 
@@ -29,13 +31,10 @@
   condition: _ @recv
   (member_binding_expression name: [(identifier) @name (generic_name (identifier) @name)]))) @reference.call
 
-; Preserve the type path for qualified construction. A target-typed new()
-; gets its type from a variable or property declaration when available.
+; Preserve explicit type paths. For new(...) the enclosing syntax may
+; supply a target type. Keep the reference anchored at the new keyword.
 (object_creation_expression type: (_) @type.name) @reference.creation
-(variable_declaration type: (_) @type.name
-  (variable_declarator (implicit_object_creation_expression) @reference.creation))
-(property_declaration type: (_) @type.name
-  value: (implicit_object_creation_expression) @reference.creation)
+(implicit_object_creation_expression) @reference.creation
 
 ; base lists: `class C : Base, IFace<T>, Ns.Qualified, Ns.IFace<T>` and the
 ; record primary-constructor form `record R(...) : Base(args)`. Each base shape
@@ -53,9 +52,10 @@
 (field_declaration (variable_declaration type: (_) @bind.type (variable_declarator name: (identifier) @bind.member)))
 (property_declaration type: (_) @bind.type name: (identifier) @bind.member)
 (parameter type: (_) @bind.type name: (identifier) @bind.name)
-(local_declaration_statement (variable_declaration type: (_) @bind.type (variable_declarator name: (identifier) @bind.local)))
-(variable_declaration type: (implicit_type)
-  (variable_declarator name: (identifier) @bind.local (object_creation_expression type: (_) @bind.type)))
+; Explicit types and var initializers share the enclosing declaration's scope.
+[(local_declaration_statement (variable_declaration type: (_) @bind.type (variable_declarator name: (identifier) @bind.local)))
+ (using_statement (variable_declaration type: (_) @bind.type (variable_declarator name: (identifier) @bind.local)))
+ (for_statement initializer: (variable_declaration type: (_) @bind.type (variable_declarator name: (identifier) @bind.local)))]
 
 (foreach_statement type: (_) @bind.type left: (identifier) @bind.local)
 [(declaration_pattern type: (_) @bind.type name: (identifier) @bind.local)

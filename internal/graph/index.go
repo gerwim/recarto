@@ -28,7 +28,10 @@ func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byt
 	if err != nil {
 		return err
 	}
-	g := buildFileGraph(path, src, res)
+	g, err := buildFileGraph(path, src, res)
+	if err != nil {
+		return err
+	}
 	hash := sha256hex(src)
 	anchorHash := anchorHashFor(src, hash)
 	t := e.clk.Now()
@@ -131,6 +134,9 @@ type writeStmts struct {
 	ftsStem  *sql.Stmt
 	ftsTri   *sql.Stmt
 	edge     *sql.Stmt
+	argument *sql.Stmt
+	result   *sql.Stmt
+	member   *sql.Stmt
 	binding  *sql.Stmt
 	contains *sql.Stmt
 }
@@ -169,9 +175,12 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 		return st
 	}
 	s.node = prep(`INSERT INTO nodes(id,file_id,kind,name,qualified_name,parent_name,signature,
-		   start_byte,end_byte,start_line,end_line,body_hash,dispatch,local_start_byte,local_end_byte,is_test)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	s.nodeUpd = prep(`UPDATE nodes SET parent_name=?,signature=?,start_byte=?,end_byte=?,start_line=?,end_line=?,body_hash=?,dispatch=?,local_start_byte=?,local_end_byte=?,is_test=?
+		   start_byte,end_byte,start_line,end_line,body_hash,dispatch,local_start_byte,local_end_byte,is_test,
+		   min_args,param_count,variadic,parameters,is_private,result_type,awaited_type)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	s.nodeUpd = prep(`UPDATE nodes SET parent_name=?,signature=?,start_byte=?,end_byte=?,start_line=?,end_line=?,
+		   body_hash=?,dispatch=?,local_start_byte=?,local_end_byte=?,is_test=?,
+		   min_args=?,param_count=?,variadic=?,parameters=?,is_private=?,result_type=?,awaited_type=?
 		 WHERE id=?`)
 	s.ftsRow = prep(`INSERT INTO node_fts_rows(node_id) VALUES (?)`)
 	// OR REPLACE: a mapping rowid may land on an orphaned FTS row (its node deleted
@@ -181,10 +190,13 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 		rowid,node_id,name,qualified_name,declaration,location,documentation)
 		VALUES (?,?,?,?,?,?,?)`)
 	s.ftsTri = prep(`INSERT OR REPLACE INTO nodes_fts_tri(rowid,node_id,content) VALUES (?,?,?)`)
-	s.edge = prep(`INSERT INTO edges(id,src_node_id,dst_name,dst_recv,kind,file_id,line,syntax,start_byte)
-		 VALUES (?,?,?,?,?,?,?,?,?)`)
-	s.binding = prep(`INSERT INTO type_bindings(id,file_id,name,type_name,scope_start_byte,scope_end_byte)
-		 VALUES (?,?,?,?,?,?)`)
+	s.edge = prep(`INSERT INTO edges(id,src_node_id,dst_name,dst_recv,kind,file_id,line,syntax,start_byte,rooted,arg_count)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+	s.member = prep(`INSERT INTO member_receivers(edge_id,receiver,member) VALUES (?,?,?)`)
+	s.result = prep(`INSERT INTO call_results(edge_id,producer_id,awaited) VALUES (?,?,?)`)
+	s.argument = prep(`INSERT INTO call_arguments(edge_id,parent_id,position,name,elements) VALUES (?,?,?,?,?)`)
+	s.binding = prep(`INSERT INTO type_bindings(id,file_id,name,type_name,scope_start_byte,scope_end_byte,rooted,member_owner)
+		 VALUES (?,?,?,?,?,?,?,?)`)
 	s.contains = prep(`INSERT INTO edges(id,src_node_id,dst_node_id,dst_name,kind,file_id,line)
 		 VALUES (?,?,?,?,?,?,?)`)
 	if err != nil {
@@ -196,7 +208,7 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 
 // Close releases the prepared statements (safe on a partially-prepared set).
 func (s *writeStmts) Close() {
-	for _, st := range []*sql.Stmt{s.node, s.nodeUpd, s.ftsRow, s.fts, s.ftsStem, s.ftsTri, s.edge, s.binding, s.contains} {
+	for _, st := range []*sql.Stmt{s.node, s.nodeUpd, s.ftsRow, s.fts, s.ftsStem, s.ftsTri, s.edge, s.argument, s.result, s.member, s.binding, s.contains} {
 		if st != nil {
 			_ = st.Close()
 		}
@@ -237,33 +249,48 @@ func signatureOf(src []byte, start uint, max int) string {
 // names, search terms and containment. The writer reserves local IDs and
 // splits the file path once. It never needs the source or syntax tree.
 type fileGraph struct {
-	nodes    []nodeRow
-	edges    []edgeRow
-	bindings []bindingRow
-	contains []containsRow
+	results   []resultRow
+	arguments []argumentRow
+	nodes     []nodeRow
+	edges     []edgeRow
+	bindings  []bindingRow
+	contains  []containsRow
 }
 
 type nodeRow struct {
-	isTest                                    bool
+	resultType, awaitedType                   string
+	isTest, private                           bool
 	id, kind, name, qn, parentName, signature string
 	startByte, endByte, startLine, endLine    int64
 	bodyHash                                  string
 	declaration, documentation                string
 	ftsName, ftsQN, ftsTri                    string
-	dispatch                                  string
+	dispatch, parameters                      string
 	localStart, localEnd                      int64
+	callParameters
 }
 
 type edgeRow struct {
+	member              *parse.MemberAccess
 	src                 any // node id, or nil for a file-scope reference
 	dstName, recv, kind string
 	syntax              string
 	line, startByte     int64
+	argCount            int
+	rooted              bool
+}
+
+type argumentRow struct {
+	edge, parent       int
+	position, elements int
+	name               string
 }
 
 type bindingRow struct {
+	memberOwner          string
 	name, typeName       string
 	scopeStart, scopeEnd int64
+	rooted               bool
 }
 
 type containsRow struct {
@@ -274,12 +301,12 @@ type containsRow struct {
 // buildFileGraph computes the rows for one file in a parse worker. Only the
 // serial writer needs a database connection. Preserve capture order so it
 // can match declarations against existing rows on an incremental update.
-func buildFileGraph(path string, src []byte, res parse.Result) fileGraph {
+func buildFileGraph(path string, src []byte, res parse.Result) (fileGraph, error) {
 	spans := indexSpans(res.Symbols)
 	testFile := isTestPath(path)
 	g := fileGraph{
 		nodes:    make([]nodeRow, len(res.Symbols)),
-		edges:    make([]edgeRow, 0, len(res.Edges)),
+		edges:    make([]edgeRow, 0, len(res.Edges)+len(res.Arguments)),
 		bindings: make([]bindingRow, 0, len(res.Bindings)),
 		contains: make([]containsRow, 0, len(res.Symbols)),
 	}
@@ -325,15 +352,26 @@ func buildFileGraph(path string, src []byte, res parse.Result) fileGraph {
 		}
 		signature := signatureOf(src, sigFrom, 200)
 		g.nodes[i] = nodeRow{
-			isTest: testFile || s.Kind == "test" || res.Language == "rust" && rustTestMember(qn),
-			id:     ids.NewNode(), kind: s.Kind, name: s.Name, qn: qn, parentName: parentSegment(qn),
+			resultType: resultTypeName(s.ResultType), awaitedType: resultTypeName(s.AwaitedType),
+			private: s.Private, isTest: testFile || s.Kind == "test" || res.Language == "rust" && rustTestMember(qn),
+			id: ids.NewNode(), kind: s.Kind, name: s.Name, qn: qn, parentName: parentSegment(qn),
 			signature:     signature,
 			declaration:   declarationTerms(signature),
 			documentation: docTerms(src, &s, res.Language),
 			startByte:     int64(s.StartByte), endByte: int64(s.EndByte),
 			startLine: int64(declLine), endLine: int64(s.EndLine),
-			bodyHash: s.BodyHash, dispatch: s.Dispatch, localStart: int64(s.LocalStart), localEnd: int64(s.LocalEnd),
+			bodyHash: s.BodyHash, dispatch: s.Dispatch, callParameters: callParameters{paramCount: -1}, localStart: int64(s.LocalStart), localEnd: int64(s.LocalEnd),
 			ftsName: ftsName, ftsQN: ftsQN, ftsTri: s.Name + " " + qn,
+		}
+		if s.Parameters != nil {
+			if len(s.Parameters.Items) > 0 {
+				data, err := json.Marshal(s.Parameters.Items)
+				if err != nil {
+					return fileGraph{}, err
+				}
+				g.nodes[i].parameters = string(data)
+			}
+			g.nodes[i].callParameters = callParameters{minArgs: s.Parameters.Required, paramCount: len(s.Parameters.Items), variadic: s.Parameters.Variadic}
 		}
 	}
 	for i, p := range spans.parent {
@@ -353,8 +391,8 @@ func buildFileGraph(path string, src []byte, res parse.Result) fileGraph {
 			}
 		}
 		g.edges = append(g.edges, edgeRow{
-			src: owner, dstName: ed.DstName, recv: ed.Recv, kind: ed.Kind,
-			line: int64(ed.Line), syntax: ed.Syntax, startByte: int64(ed.StartByte),
+			member: ed.Member, src: owner, dstName: ed.DstName, recv: ed.Recv, kind: ed.Kind,
+			line: int64(ed.Line), syntax: ed.Syntax, startByte: int64(ed.StartByte), rooted: ed.Rooted, argCount: ed.ArgCount,
 		})
 	}
 
@@ -371,17 +409,52 @@ func buildFileGraph(path string, src []byte, res parse.Result) fileGraph {
 	// Prefer the lexical scope when available. Other bindings belong to
 	// their enclosing declaration or, at the top level, to the file.
 	for _, b := range res.Bindings {
+		var owner string
 		start, end := int64(0), int64(len(src))
 		if b.ScopeEnd > b.StartByte {
 			start, end = int64(b.StartByte), int64(b.ScopeEnd)
 		} else if i := spans.enclosing(b.StartByte); i >= 0 {
 			start, end = g.nodes[i].startByte, g.nodes[i].endByte
+			if b.Member {
+				owner = g.nodes[i].qn
+			}
 		}
 		g.bindings = append(g.bindings, bindingRow{
-			name: b.Name, typeName: b.TypeName, scopeStart: start, scopeEnd: end,
+			memberOwner: owner, name: b.Name, typeName: b.TypeName, scopeStart: start, scopeEnd: end, rooted: b.Rooted,
 		})
 	}
-	return g
+	if len(res.Arguments) > 0 || len(res.Results) > 0 {
+		g.addCallDependencies(res)
+	}
+	return g, nil
+}
+
+// End offsets identify a call independently of whether it is nested.
+// Only named calls can provide a return type or an argument signature.
+func (g *fileGraph) addCallDependencies(res parse.Result) {
+	calls := make(map[uint]int)
+	for i, edge := range res.Edges {
+		if edge.CallEnd != 0 && edge.DstName != "" {
+			calls[edge.CallEnd] = i
+		}
+	}
+	if len(res.Results) > 0 {
+		g.addResults(res, calls)
+	}
+	for _, use := range res.Arguments {
+		parent, ok := calls[use.ParentEnd]
+		if !ok {
+			continue
+		}
+		child := use.Creation
+		g.arguments = append(g.arguments, argumentRow{
+			edge: len(g.edges), parent: parent, position: use.Position, elements: use.Elements, name: use.Name,
+		})
+		g.edges = append(g.edges, edgeRow{
+			src: g.edges[parent].src, kind: child.Kind, syntax: child.Syntax, line: int64(child.Line),
+			startByte: int64(child.StartByte), argCount: child.ArgCount,
+		})
+	}
 }
 
 // writeFileGraph upserts the files row and writes the pre-built graph g for it.
@@ -471,7 +544,9 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		rowID, exists := kept[n.id]
 		if exists {
 			if _, err := st.nodeUpd.ExecContext(ctx, n.parentName, n.signature,
-				n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest, n.id); err != nil {
+				n.startByte, n.endByte, n.startLine, n.endLine,
+				n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest,
+				n.minArgs, n.paramCount, n.variadic, n.parameters, n.private, n.resultType, n.awaitedType, n.id); err != nil {
 				return err
 			}
 		} else {
@@ -487,19 +562,15 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 			return err
 		}
 	}
-	for i := range g.edges {
-		ed := &g.edges[i]
-		if _, err := st.edge.ExecContext(ctx,
-			st.nextID(), ed.src, ed.dstName, ed.recv, ed.kind, fileID, ed.line, ed.syntax, ed.startByte); err != nil {
-			return err
-		}
-	}
 	for i := range g.bindings {
 		b := &g.bindings[i]
 		if _, err := st.binding.ExecContext(ctx,
-			st.nextID(), fileID, b.name, b.typeName, b.scopeStart, b.scopeEnd); err != nil {
+			st.nextID(), fileID, b.name, b.typeName, b.scopeStart, b.scopeEnd, b.rooted, b.memberOwner); err != nil {
 			return err
 		}
+	}
+	if err := st.writeEdges(ctx, fileID, g); err != nil {
+		return err
 	}
 	for i := range g.contains {
 		cn := &g.contains[i]
@@ -511,12 +582,45 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 	return nil
 }
 
+func (s *writeStmts) writeEdges(ctx context.Context, fileID string, g fileGraph) error {
+	// Reserve this file's edges together. Argument links refer to their
+	// positions, so no per-file table of string IDs has to stay live.
+	first := s.id + 1
+	s.id += int64(len(g.edges))
+	edgeID := func(i int) string { return strconv.FormatInt(first+int64(i), 10) }
+	for i := range g.edges {
+		ed := &g.edges[i]
+		if _, err := s.edge.ExecContext(ctx, edgeID(i), ed.src, ed.dstName, ed.recv, ed.kind, fileID,
+			ed.line, ed.syntax, ed.startByte, ed.rooted, ed.argCount); err != nil {
+			return err
+		}
+		if ed.member != nil {
+			if _, err := s.member.ExecContext(ctx, edgeID(i), ed.member.Receiver, ed.member.Name); err != nil {
+				return err
+			}
+		}
+	}
+	for _, r := range g.results {
+		if _, err := s.result.ExecContext(ctx, edgeID(r.edge), edgeID(r.producer), r.awaited); err != nil {
+			return err
+		}
+	}
+	for _, a := range g.arguments {
+		if _, err := s.argument.ExecContext(ctx, edgeID(a.edge), edgeID(a.parent), a.position, a.name, a.elements); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // insertNode writes the declaration and the two name-only search indexes.
 // Its row ID is shared with the independently refreshed stemmed document.
 func (s *writeStmts) insertNode(ctx context.Context, fileID string, n *nodeRow) (int64, error) {
 	if _, err := s.node.ExecContext(ctx,
 		n.id, fileID, n.kind, n.name, n.qn, n.parentName, n.signature,
-		n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest); err != nil {
+		n.startByte, n.endByte, n.startLine, n.endLine,
+		n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest,
+		n.minArgs, n.paramCount, n.variadic, n.parameters, n.private, n.resultType, n.awaitedType); err != nil {
 		return 0, err
 	}
 	result, err := s.ftsRow.ExecContext(ctx, n.id)

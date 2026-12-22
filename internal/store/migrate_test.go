@@ -439,12 +439,12 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs39(t *testing.T) {
-	if schemaVersion != 39 {
-		t.Fatalf("schemaVersion = %d, want 39", schemaVersion)
+func TestSchemaVersionIs45(t *testing.T) {
+	if schemaVersion != 45 {
+		t.Fatalf("schemaVersion = %d, want 45", schemaVersion)
 	}
-	if len(migrations) != 39 {
-		t.Fatalf("len(migrations) = %d, want 39", len(migrations))
+	if len(migrations) != 45 {
+		t.Fatalf("len(migrations) = %d, want 45", len(migrations))
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -455,8 +455,8 @@ func TestSchemaVersionIs39(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 39 {
-		t.Fatalf("user_version = %d, want 39", v)
+	if v != 45 {
+		t.Fatalf("user_version = %d, want 45", v)
 	}
 }
 

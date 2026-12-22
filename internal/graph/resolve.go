@@ -82,17 +82,17 @@ func (e *Engine) Resolve(ctx context.Context, worktree string, prog Progress) er
 			return err
 		}
 		prog.Phase("resolving references (2/8: typed receivers)")
-		if err := foldStrategy(ctx, c, m, stratTypedReceiverShared+returningCandidates, worktree); err != nil {
+		if err := foldStrategy(ctx, c, m, stratTypedReceiver+returningCandidates, worktree); err != nil {
 			return err
 		}
-		if err := foldStrategy(ctx, c, m, stratInheritedShared+returningCandidates, worktree, worktree); err != nil {
+		if err := foldStrategy(ctx, c, m, stratInherited+returningCandidates, worktree); err != nil {
 			return err
 		}
 		prog.Phase("resolving references (3/8: static + interface)")
 		if err := resolveStatic(ctx, c, m); err != nil {
 			return err
 		}
-		if err := foldStrategy(ctx, c, m, stratInterfaceShared+returningCandidates, worktree); err != nil {
+		if err := foldStrategy(ctx, c, m, stratInterface+returningCandidates, worktree); err != nil {
 			return err
 		}
 		prog.Phase("resolving references (4/8: name fallback)")
@@ -106,6 +106,9 @@ func (e *Engine) Resolve(ctx context.Context, worktree string, prog Progress) er
 
 		prog.Phase("resolving references (6/8: picking best targets)")
 		if err := applyWinners(ctx, c, m.calls); err != nil {
+			return err
+		}
+		if err := resolveDependentCalls(ctx, c, worktree, true); err != nil {
 			return err
 		}
 		// Rebuild the dst_node_id index dropped above, in one bulk pass over the final
@@ -131,7 +134,7 @@ func (e *Engine) Resolve(ctx context.Context, worktree string, prog Progress) er
 		}
 		// Drop the shared prefix temp table so it does not linger on this pooled
 		// connection after the transaction commits.
-		_, err = c.ExecContext(ctx, `DROP TABLE IF EXISTS recv_types`)
+		_, err = c.ExecContext(ctx, dropReceiverTypes)
 		return err
 	})
 }
@@ -148,25 +151,25 @@ DELETE FROM edge_candidates WHERE edge_id IN (
 	return err
 }
 
-// buildReceiverTypes materializes the distinct types of each receiver
-// at its call offset. The innermost half-open scope wins. Equal scopes
-// can contribute multiple trait bounds. Top-level calls work even without
-// a containing declaration. Reading each (file, name) bucket once avoids
-// repeated SQLite interval scans on large files.
-func buildReceiverTypes(ctx context.Context, c store.Conn, worktree string, m *resolveMaps) error {
-	if _, err := c.ExecContext(ctx, `DROP TABLE IF EXISTS recv_types`); err != nil {
-		return err
-	}
-	// Python classes in the caller's file shadow namesakes elsewhere.
-	// Compute that fact once per type instead of once per candidate.
-	if _, err := c.ExecContext(ctx, `CREATE TEMP TABLE recv_types (
+const dropReceiverTypes = `DROP TABLE IF EXISTS recv_types;`
+const receiverTypes = `CREATE TEMP TABLE recv_types (
   edge_id     TEXT,
   dst_name    TEXT,
   ef_language TEXT,
   syntax      TEXT,
   type_name   TEXT,
   file_id     TEXT,
-  local_class INTEGER)`); err != nil {
+  local_class INTEGER,
+  rooted INTEGER,
+  arg_count INTEGER);`
+
+// buildReceiverTypes materializes the distinct types of each receiver
+// at its call offset. The innermost half-open scope wins. Equal scopes
+// can contribute multiple trait bounds. Top-level calls work even without
+// a containing declaration. Reading each (file, name) bucket once avoids
+// repeated SQLite interval scans on large files.
+func buildReceiverTypes(ctx context.Context, c store.Conn, worktree string, m *resolveMaps) error {
+	if _, err := c.ExecContext(ctx, dropReceiverTypes+receiverTypes); err != nil {
 		return err
 	}
 
@@ -176,19 +179,23 @@ func buildReceiverTypes(ctx context.Context, c store.Conn, worktree string, m *r
 	// File languages and call positions come from the shared resolve maps.
 
 	// (file_id, receiver name) -> bindings in the worktree.
+	type receiverType struct {
+		typeName string
+		rooted   bool
+	}
 	type binding struct {
-		typeName   string
+		receiverType
 		start, end int64
 	}
 	bindings := map[fileName][]binding{}
 	if err := scan(ctx, c, `
-SELECT tb.file_id, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
+SELECT tb.file_id, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte, tb.rooted
   FROM type_bindings tb JOIN files f ON f.id = tb.file_id
  WHERE f.worktree = ?`,
 		func(rows *sql.Rows) error {
 			var k fileName
 			var b binding
-			if err := rows.Scan(&k.file, &k.name, &b.typeName, &b.start, &b.end); err != nil {
+			if err := rows.Scan(&k.file, &k.name, &b.typeName, &b.start, &b.end, &b.rooted); err != nil {
 				return err
 			}
 			bindings[k] = append(bindings[k], b)
@@ -198,15 +205,15 @@ SELECT tb.file_id, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
 	}
 
 	stmt, err := c.PrepareContext(ctx,
-		`INSERT INTO recv_types(edge_id, dst_name, ef_language, syntax, type_name, file_id, local_class) VALUES (?,?,?,?,?,?,?)`)
+		`INSERT INTO recv_types(edge_id, dst_name, ef_language, syntax, type_name, file_id, local_class, rooted, arg_count) VALUES (?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = stmt.Close() }() // a statement close frees memory only; the transaction reports write errors
 
-	seen := map[string]struct{}{} // DISTINCT type per edge; reused across edges
+	seen := map[receiverType]struct{}{} // DISTINCT type per edge; reused across edges
 	for _, e := range m.calls {
-		if e.dstRecv == "" || e.syntax == "new" {
+		if e.dstRecv == "" || e.syntax == "new" || e.syntax == "result" || e.rooted {
 			continue
 		}
 		bs := bindings[fileName{e.fileID, e.dstRecv}]
@@ -229,38 +236,35 @@ SELECT tb.file_id, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
 		clear(seen)
 		for _, b := range bs {
 			if b.start == lo && b.end == hi {
-				if _, dup := seen[b.typeName]; dup {
+				if _, dup := seen[b.receiverType]; dup {
 					continue
 				}
-				seen[b.typeName] = struct{}{}
+				seen[b.receiverType] = struct{}{}
 				if b.typeName != "dynamic" {
 					e.bound = true
 				}
 				local := lang == "python" && m.pyClasses[fileName{e.fileID, b.typeName[strings.LastIndex(b.typeName, ".")+1:]}]
-				if _, err := stmt.ExecContext(ctx, e.id, e.dstName, lang, e.syntax, b.typeName, e.fileID, local); err != nil {
+				if _, err := stmt.ExecContext(ctx, e.id, e.dstName, lang, e.syntax, b.typeName, e.fileID, local, b.rooted, e.argCount); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	return nil
+	return bindDerivedReceivers(ctx, c, worktree, m)
 }
 
 // scan runs query and invokes fn for each row, draining and closing the cursor
 // before returning — the pattern the single write connection requires (it cannot
 // hold an open Rows while a later query or insert runs on the same connection).
 func scan(ctx context.Context, c store.Conn, query string, fn func(*sql.Rows) error, args ...any) error {
-	rows, err := c.QueryContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		if err := fn(rows); err != nil {
-			return err
+	return store.ReadRows(ctx, c, query, func(rows *sql.Rows) error {
+		for rows.Next() {
+			if err := fn(rows); err != nil {
+				return err
+			}
 		}
-	}
-	return rows.Err()
+		return nil
+	}, args...)
 }
 
 // resolveNameFallback is the Go form of stratNameFallback (S5): for every call
@@ -286,18 +290,24 @@ func resolveNameFallback(ctx context.Context, c store.Conn, m *resolveMaps) erro
 	var cand []denormWinner
 	for _, e := range m.calls {
 		// Explicit base calls can bind only through the class hierarchy.
-		if e.winner != nil || e.dstName == "" || e.dstRecv == "super()" ||
+		if e.winner != nil || e.dstName == "" || e.dstRecv == "super()" || e.rooted && e.syntax != "new" ||
 			(e.dstRecv == "base" && files[e.fileID].lang == "csharp") {
 			continue
 		}
 		ef := files[e.fileID]
-		key := fallbackKey{lang: ef.lang, name: e.dstName, bare: e.dstRecv == "", syntax: e.syntax, bound: e.bound}
+		key := fallbackKey{argCount: e.argCount, lang: ef.lang, name: e.dstName, bare: e.dstRecv == "", syntax: e.syntax, bound: e.bound}
 		if ef.lang == "csharp" && e.syntax == "new" {
-			key.qualifier = e.dstRecv
+			key.qualifier, key.rooted = e.dstRecv, e.rooted
+			if m.localConstruction(e) {
+				key.localFile = e.fileID
+			}
+		}
+		if ef.lang == "csharp" && m.privateNames[e.dstName] {
+			key.caller = e.source
 		}
 		matches, seen := eligible[key]
 		if !seen {
-			matches = key.targets(m.callable[e.dstName], files)
+			matches = key.targets(m)
 			eligible[key] = matches
 		}
 		if len(matches) == 0 {
@@ -392,7 +402,10 @@ func resolveImplicitConstructors(ctx context.Context, c store.Conn, m *resolveMa
 			continue
 		}
 		for _, n := range m.types[e.dstName] {
-			if lang == "csharp" && e.dstRecv != "" && !hasQualifiedSuffix(n.qn, e.dstRecv+"."+e.dstName) {
+			if n.dispatch == "explicit_ctor" || !n.accepts(e.argCount) {
+				continue
+			}
+			if lang == "csharp" && !matchesQualified(n.qn, e.dstRecv, e.dstName, e.rooted) {
 				continue
 			}
 			if !sameLangFamily(lang, m.files[n.fileID].lang) {

@@ -41,10 +41,10 @@ func ifaceTargets(t *testing.T, e *Engine, recv, name string) []string {
 	return out
 }
 
-// TestBaseEditMatchesFromScratch: a base moved between the declarations of one
-// class, added to a second declaration, or swapped between two Rust impl blocks,
-// changes which calls interface dispatch answers even though the class and base
-// names are unchanged. None of those edits may leave a stale candidate behind, on
+// Moving a C# base between partial declarations preserves the combined
+// member set. Removing it also affects the unchanged parts. Swapping two
+// Rust impl blocks can change dispatch without changing any names.
+// None of those edits may leave a stale candidate behind, on
 // either the reconcile path or the post-edit hook path: both must end up exactly
 // as a from-scratch index of the same tree.
 func TestBaseEditMatchesFromScratch(t *testing.T) {
@@ -84,7 +84,7 @@ func TestBaseEditMatchesFromScratch(t *testing.T) {
 			edits: []string{"x.cs"},
 			edit: map[string]string{"x.cs": "namespace App;\npartial class X { public void M() {} }\n" +
 				"partial class X : IA { public void N() {} }\n"},
-			dispatch: map[string][]string{"a.M": nil, "a.N": {"App.X.N"}},
+			dispatch: map[string][]string{"a.M": {"App.X.M"}, "a.N": {"App.X.N"}},
 		},
 		{
 			name: "cs two files",
@@ -99,7 +99,43 @@ func TestBaseEditMatchesFromScratch(t *testing.T) {
 				"x1.cs": "namespace App;\npartial class X { public void M() {} }\n",
 				"x2.cs": "namespace App;\npartial class X : IA { public void N() {} }\n",
 			},
-			dispatch: map[string][]string{"a.M": nil, "a.N": {"App.X.N"}},
+			dispatch: map[string][]string{"a.M": {"App.X.M"}, "a.N": {"App.X.N"}},
+		},
+		{
+			name: "cs base added in a different file",
+			init: map[string]string{
+				"i.cs":  csIface,
+				"x1.cs": "namespace App; partial class X {}",
+				"x2.cs": "namespace App; partial class X { public void M() {} public void N() {} }",
+				"c.cs":  csCaller,
+			},
+			edits:    []string{"x1.cs"},
+			edit:     map[string]string{"x1.cs": "namespace App; partial class X : IA {}"},
+			dispatch: map[string][]string{"a.M": {"App.X.M"}, "a.N": {"App.X.N"}},
+		},
+		{
+			name: "cs base removed from a different file",
+			init: map[string]string{
+				"i.cs":  csIface,
+				"x1.cs": "namespace App; partial class X : IA {}",
+				"x2.cs": "namespace App; partial class X { public void M() {} public void N() {} }",
+				"c.cs":  csCaller,
+			},
+			edits:    []string{"x1.cs"},
+			edit:     map[string]string{"x1.cs": "namespace App; partial class X {}"},
+			dispatch: map[string][]string{"a.M": nil, "a.N": nil},
+		},
+		{
+			name: "cs partial owner changes arity",
+			init: map[string]string{
+				"i.cs":  csIface,
+				"x1.cs": "namespace App; partial class X : IA {}",
+				"x2.cs": "namespace App; partial class X { public void M() {} public void N() {} }",
+				"c.cs":  csCaller,
+			},
+			edits:    []string{"x1.cs"},
+			edit:     map[string]string{"x1.cs": "namespace App; partial class X<T> : IA {}"},
+			dispatch: map[string][]string{"a.M": nil, "a.N": nil},
 		},
 		{
 			name: "cs base added to another part",

@@ -1,6 +1,7 @@
 package parse
 
 import (
+	"strconv"
 	"strings"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
@@ -8,12 +9,106 @@ import (
 
 func (f *extraction) csharpDefinition(n *sitter.Node, s *Symbol) {
 	s.FileScoped = n.Kind() == "file_scoped_namespace_declaration"
-	if s.Kind == "method" || s.Kind == "property" {
+	s.Parameters = f.csharpParameters(n)
+	f.csharpResults(n, s)
+	switch s.Kind {
+	case "method", "property", "constructor":
 		s.Dispatch = csharpDispatch(n, f.src)
+		s.Private = s.Kind == "method" && f.csharpPrivate(n)
+	case "class", "interface", "record", "struct":
+		s.Dispatch = csharpPartial(n, f.src)
+		if s.Kind != "interface" {
+			f.csharpImplicitConstructor(n, s)
+		}
 	}
 }
 
+// Class, struct and record methods are private by default. Interfaces
+// default to public. A private protected method can still be visible to
+// derived types in the assembly, so leave that case open.
+func (f *extraction) csharpPrivate(n *sitter.Node) bool {
+	private := false
+	for i, k := uint(0), n.NamedChildCount(); i < k; i++ {
+		child := n.NamedChild(i)
+		if child.Kind() != "modifier" {
+			continue
+		}
+		switch f.text(child) {
+		case "private":
+			private = true
+		case "public", "internal", "protected":
+			return false
+		}
+	}
+	if private {
+		return true
+	}
+	if list := n.Parent(); list != nil && list.Kind() == "declaration_list" {
+		if owner := list.Parent(); owner != nil {
+			switch owner.Kind() {
+			case "class_declaration", "struct_declaration", "record_declaration":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A partial type shares members across declarations of the same kind,
+// qualified name and arity. Include every enclosing type, since A<T>.B
+// and A.B have the same graph name. Never merge file-local definitions.
+func csharpPartial(n *sitter.Node, src []byte) string {
+	var parts strings.Builder
+	for p := n; p != nil; p = p.Parent() {
+		switch p.Kind() {
+		case "class_declaration", "struct_declaration", "interface_declaration", "record_declaration":
+		default:
+			continue
+		}
+		if !hasModifier(p, "partial", src) || hasModifier(p, "file", src) {
+			return ""
+		}
+		arity := 0
+		for i, k := uint(0), p.NamedChildCount(); i < k; i++ {
+			if list := p.NamedChild(i); list.Kind() == "type_parameter_list" {
+				for j, end := uint(0), list.NamedChildCount(); j < end; j++ {
+					if list.NamedChild(j).Kind() == "type_parameter" {
+						arity++
+					}
+				}
+				break
+			}
+		}
+		if parts.Len() == 0 {
+			parts.WriteString("partial")
+		}
+		parts.WriteByte(':')
+		parts.WriteString(strings.TrimSuffix(p.Kind(), "_declaration"))
+		if p.Kind() == "record_declaration" && hasChild(p, "struct") {
+			parts.WriteString(" struct")
+		}
+		parts.WriteByte(':')
+		parts.WriteString(strconv.Itoa(arity))
+	}
+	return parts.String()
+}
+
 func (f *extraction) csharpReference(m *match, e *Edge) {
+	if e.Kind == "calls" {
+		e.ArgCount = f.csharpArguments(m.node)
+		e.CallEnd = m.node.EndByte()
+	}
+	if m.reference == "creation" && m.typ == nil {
+		var use ArgumentUse
+		m.typ = f.csharpTarget(m.node, 0, &use)
+		if m.typ == nil {
+			if use.ParentEnd > e.CallEnd && use.Position >= 0 {
+				use.Creation = *e
+				f.Arguments = append(f.Arguments, use)
+			}
+			return
+		}
+	}
 	switch e.Kind {
 	case "imports":
 		f.csharpImport(m, e)
@@ -29,7 +124,8 @@ func (f *extraction) csharpReference(m *match, e *Edge) {
 					e.pointAt(m.typ.ChildByFieldName("name"))
 				}
 			}
-			typ := f.csharpType(m.typ)
+			typ, rooted := f.csharpType(m.typ)
+			e.Rooted = rooted
 			if typ == "var" {
 				e.DstName = ""
 				return
@@ -43,9 +139,9 @@ func (f *extraction) csharpReference(m *match, e *Edge) {
 		}
 	}
 	if strings.ContainsAny(e.Recv, "<:") {
-		e.Recv = f.csharpType(m.receiver)
+		e.Recv, e.Rooted = f.csharpType(m.receiver)
 	} else {
-		e.Recv = f.csharpExpand(strings.TrimSuffix(e.Recv, "!"), e.StartByte)
+		e.Recv, e.Rooted = f.csharpExpand(strings.TrimSuffix(e.Recv, "!"), e.StartByte)
 	}
 	if m.receiver != nil && e.Kind == "calls" {
 		f.csharpExpressionReceiver(m, e)
@@ -56,76 +152,121 @@ func (f *extraction) csharpReference(m *match, e *Edge) {
 // Keep the span as well as the spelling: sibling namespaces can reuse it.
 type csharpAlias struct {
 	target     string
+	rooted     bool
 	start, end uint
 }
 
 func (f *extraction) csharpImport(m *match, e *Edge) {
-	e.DstName = csharpType(m.name, f.src)
-	alias := f.text(m.node.ChildByFieldName("name"))
-	scope := m.node.Parent()
-	if alias == "" || e.DstName == "" || scope == nil {
+	e.DstName, e.Rooted = f.csharpPath(m.name)
+	if e.DstName != "" {
+		f.addCSharpAlias(m.node.Parent(), f.text(m.node.ChildByFieldName("name")), e.DstName, e.Rooted)
+	}
+}
+
+// An empty target denotes an extern alias. It names an assembly and
+// applies only to the alias-qualified syntax (Assembly::Namespace.Type).
+func (f *extraction) addCSharpAlias(scope *sitter.Node, alias, target string, rooted bool) {
+	if alias == "" || scope == nil {
 		return
 	}
 	if f.aliases == nil {
 		f.aliases = make(map[string][]csharpAlias)
 	}
-	f.aliases[alias] = append(f.aliases[alias], csharpAlias{e.DstName, scope.StartByte(), scope.EndByte()})
+	f.aliases[alias] = append(f.aliases[alias], csharpAlias{target, rooted, scope.StartByte(), scope.EndByte()})
 }
 
-func (f *extraction) csharpType(n *sitter.Node) string {
-	name := csharpType(n, f.src)
-	if n == nil || f.aliases == nil || strings.HasPrefix(f.text(n), "global::") {
-		return name
+// Within a block namespace the grammar treats "extern alias X;" as a
+// field of type alias. Recover the directive only at namespace scope.
+func (f *extraction) csharpExternField(m *match) bool {
+	if m.bindingKind != "bind.member" || f.text(m.typ) != "alias" {
+		return false
+	}
+	field := ancestor(m.binding, "field_declaration")
+	if field == nil || !hasModifier(field, "extern", f.src) {
+		return false
+	}
+	scope := field.Parent()
+	if scope == nil || scope.Parent() == nil || scope.Parent().Kind() != "namespace_declaration" {
+		return false
+	}
+	f.addCSharpAlias(scope, f.text(m.binding), "", true)
+	return true
+}
+
+func (f *extraction) csharpAlias(name string, at uint) *csharpAlias {
+	aliases := f.aliases[name]
+	for i := len(aliases) - 1; i >= 0; i-- {
+		if a := &aliases[i]; a.start <= at && at < a.end {
+			return a
+		}
+	}
+	return nil
+}
+
+func (f *extraction) csharpType(n *sitter.Node) (string, bool) {
+	name, rooted := f.csharpPath(n)
+	if rooted || n == nil {
+		return name, rooted
 	}
 	return f.csharpExpand(name, n.StartByte())
 }
 
-func (f *extraction) csharpExpand(name string, at uint) string {
+func (f *extraction) csharpExpand(name string, at uint) (string, bool) {
 	if name == "" || f.aliases == nil {
-		return name
+		return name, false
 	}
 	first, _, _ := strings.Cut(name, ".")
-	aliases := f.aliases[first]
-	for i := len(aliases) - 1; i >= 0; i-- {
-		if a := aliases[i]; a.start <= at && at < a.end {
-			return a.target + name[len(first):]
-		}
+	if a := f.csharpAlias(first, at); a != nil && a.target != "" {
+		return a.target + name[len(first):], a.rooted
 	}
-	return name
+	return name, false
 }
 
 // A cast or construction can be the receiver directly, without a local
 // variable. Limit that type evidence to the invocation itself.
 func (f *extraction) csharpExpressionReceiver(m *match, e *Edge) {
-	for n := m.receiver; n != nil; n = n.NamedChild(0) {
-		var typ *sitter.Node
-		switch n.Kind() {
-		case "parenthesized_expression", "postfix_unary_expression":
-			continue
-		case "predefined_type", "generic_name", "alias_qualified_name":
-			e.Syntax = "type_hint"
-			return
-		case "identifier":
-			// A capitalized name can be a property as well as a type.
-			// Still try its binding, but avoid guessing unrelated instance
-			// methods for external APIs such as JsonSerializer.Serialize.
-			if startsUpper(e.Recv) {
-				e.Syntax = "type_hint"
-			}
-			return
-		case "object_creation_expression", "cast_expression":
-			typ = n.ChildByFieldName("type")
-		case "as_expression":
-			typ = n.ChildByFieldName("right")
-		default:
+	n := unwrapCSharpExpression(m.receiver)
+	if n == nil {
+		return
+	}
+	var typ *sitter.Node
+	switch n.Kind() {
+	case "member_access_expression", "conditional_access_expression":
+		e.Member = f.csharpMemberAccess(n)
+		return
+	case "invocation_expression", "await_expression", "element_access_expression":
+		// A root on the factory or indexer says nothing about the
+		// result type in Alias.Build().Run().
+		e.Rooted = false
+		if n.Kind() == "invocation_expression" {
+			typ = f.csharpServiceResult(n)
+		}
+		if typ == nil {
+			f.csharpResultUse(n, e.Recv, e.StartByte, e.StartByte+1)
 			return
 		}
-		if name := f.csharpType(typ); name != "" && e.Recv != "" {
-			f.Bindings = append(f.Bindings, TypeBinding{
-				Name: e.Recv, TypeName: name, StartByte: e.StartByte, ScopeEnd: m.node.EndByte(),
-			})
+	case "predefined_type", "generic_name", "alias_qualified_name":
+		e.Syntax = "type_hint"
+		return
+	case "identifier":
+		// A capitalized name can be a property as well as a type.
+		// Still try its binding, but avoid guessing unrelated instance
+		// methods for external APIs such as JsonSerializer.Serialize.
+		if startsUpper(e.Recv) {
+			e.Syntax = "type_hint"
 		}
 		return
+	case "object_creation_expression", "cast_expression":
+		typ = n.ChildByFieldName("type")
+	case "as_expression":
+		typ = n.ChildByFieldName("right")
+	default:
+		return
+	}
+	if name, rooted := f.csharpType(typ); name != "" && e.Recv != "" {
+		f.Bindings = append(f.Bindings, TypeBinding{
+			Name: e.Recv, TypeName: name, Rooted: rooted, StartByte: e.StartByte, ScopeEnd: m.node.EndByte(),
+		})
 	}
 }
 
@@ -160,7 +301,9 @@ func hasModifier(n *sitter.Node, want string, src []byte) bool {
 	return false
 }
 
-func csharpType(n *sitter.Node, src []byte) string {
+// Keep the root marker separate from the normalized type path. Neither
+// global:: nor an extern assembly should be rebound by a local using alias.
+func (f *extraction) csharpPath(n *sitter.Node) (name string, absolute bool) {
 	for n != nil {
 		switch n.Kind() {
 		case "nullable_type":
@@ -172,23 +315,28 @@ func csharpType(n *sitter.Node, src []byte) string {
 			if n.Kind() == "member_access_expression" {
 				field = "expression"
 			}
-			left := csharpType(n.ChildByFieldName(field), src)
-			right := csharpType(n.ChildByFieldName("name"), src)
+			left, rooted := f.csharpPath(n.ChildByFieldName(field))
+			right, _ := f.csharpPath(n.ChildByFieldName("name"))
 			if left != "" && right != "" {
-				return left + "." + right
+				return left + "." + right, rooted
 			}
-			return right
+			return right, rooted
 		case "alias_qualified_name":
-			alias := n.ChildByFieldName("alias")
-			n = n.ChildByFieldName("name")
-			if alias != nil && alias.Utf8Text(src) != "global" {
-				return alias.Utf8Text(src) + "." + csharpType(n, src)
+			alias := f.text(n.ChildByFieldName("alias"))
+			a := f.csharpAlias(alias, n.StartByte())
+			right, _ := f.csharpPath(n.ChildByFieldName("name"))
+			if alias == "global" || a != nil && a.target == "" {
+				return right, true
 			}
+			if alias != "" {
+				return alias + "." + right, false
+			}
+			return right, false
 		default:
-			return n.Utf8Text(src)
+			return f.text(n), false
 		}
 	}
-	return ""
+	return "", false
 }
 
 // A C# top-level function or variable belongs to the implicit Main, which

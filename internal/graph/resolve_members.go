@@ -26,7 +26,7 @@ func resolveLocalAndSelf(ctx context.Context, c store.Conn, m *resolveMaps) erro
 		}
 		if e.dstRecv == "" {
 			locals := m.locals[fileName{e.fileID, e.dstName}]
-			if local := nearestLocal(locals, e.start); local != nil {
+			if local := nearestLocal(locals, e.start, e.argCount); local != nil {
 				if _, err := stmt.ExecContext(ctx, e.id, local.id, 1.0, "local"); err != nil {
 					return err
 				}
@@ -38,15 +38,14 @@ func resolveLocalAndSelf(ctx context.Context, c store.Conn, m *resolveMaps) erro
 			}
 		}
 
-		// A matching parent spelling alone would conflate unrelated types
-		// and partial definitions. Require the exact contains parent.
+		// A matching parent spelling alone would conflate unrelated types.
 		src := e.source
 		if src == nil || src.parentID == "" {
 			continue
 		}
 		key := memberKey{parentSegment(src.qn), e.dstName}
 		for _, n := range m.members[key] {
-			if n.parentID != src.parentID || n.fileID != e.fileID || n.kind != "method" && n.kind != "property" {
+			if n.kind != "method" && n.kind != "property" || !n.accepts(e.argCount) || !m.sameOwner(src, n) {
 				continue
 			}
 			if e.dstRecv == "this" && n.dispatch == "static" && src.dispatch != "static" {
@@ -61,12 +60,38 @@ func resolveLocalAndSelf(ctx context.Context, c store.Conn, m *resolveMaps) erro
 	return nil
 }
 
+// sameOwner mirrors sameOwnerSQL for a single worktree. Only C# types
+// carrying the explicit partial modifier may have several declaring nodes.
+func (m *resolveMaps) sameOwner(a, b *resolveNode) bool {
+	if a.parentID == b.parentID {
+		return a.fileID == b.fileID
+	}
+	return partialTypes(m.nodes[a.parentID], m.nodes[b.parentID])
+}
+
+// Mirror privateInScope by walking from the innermost declaration up to
+// its enclosing types. The bound also terminates on a corrupted cycle.
+func (m *resolveMaps) insideType(caller *resolveNode, typeID string) bool {
+	owner := m.nodes[typeID]
+	for depth := 0; caller != nil && depth < len(m.nodes); depth++ {
+		if caller == owner || partialTypes(caller, owner) {
+			return true
+		}
+		caller = m.nodes[caller.parentID]
+	}
+	return false
+}
+
+func partialTypes(x, y *resolveNode) bool {
+	return x != nil && y != nil && strings.HasPrefix(x.dispatch, "partial:") && x.dispatch == y.dispatch && x.qn == y.qn
+}
+
 // An inner function shadows a same-named outer one. Ties follow the exact
 // declaration order used by stratLocal, including declarations on one line.
-func nearestLocal(nodes []*resolveNode, at int64) *resolveNode {
+func nearestLocal(nodes []*resolveNode, at int64, args int) *resolveNode {
 	var best *resolveNode
 	for _, n := range nodes {
-		if at < n.localStart || at >= n.localEnd {
+		if at < n.localStart || at >= n.localEnd || !n.accepts(args) {
 			continue
 		}
 		if best == nil || cmp.Or(
@@ -94,13 +119,13 @@ func resolveStatic(ctx context.Context, c store.Conn, m *resolveMaps) error {
 		parent := e.dstRecv[strings.LastIndexByte(e.dstRecv, '.')+1:]
 		for _, n := range m.members[memberKey{parent, e.dstName}] {
 			lang := m.files[e.fileID].lang
-			if n.kind == "constructor" && lang != "dart" || !sameLangFamily(lang, m.files[n.fileID].lang) {
+			if n.kind == "constructor" && lang != "dart" || !n.accepts(e.argCount) || !sameLangFamily(lang, m.files[n.fileID].lang) {
 				continue
 			}
 			if lang == "csharp" && n.dispatch != "static" && n.dispatch != "extension" {
 				continue
 			}
-			if !hasQualifiedSuffix(n.qn, e.dstRecv+"."+e.dstName) {
+			if !matchesQualified(n.qn, e.dstRecv, e.dstName, e.rooted) {
 				continue
 			}
 			if lang == "python" && n.fileID != e.fileID && m.pyClasses[fileName{e.fileID, parent}] {

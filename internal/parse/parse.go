@@ -11,14 +11,57 @@ import (
 	"github.com/gerwim/recarto/internal/parse/grammar"
 )
 
+// A variadic parameter contributes one position to the signature and
+// accepts zero or more arguments.
+type ParameterList struct {
+	Required int
+	Variadic bool
+	Items    []Parameter
+}
+
+// Types[0] is the declared type. Each additional entry describes one
+// element level in a collection, e.g. List<Row[]> ends with Row.
+type Parameter struct {
+	Name  string     `json:"name"`
+	Types []TypeName `json:"types,omitempty"`
+}
+
+type TypeName struct {
+	Name   string `json:"name"`
+	Rooted bool   `json:"rooted,omitempty"`
+}
+
+// ArgumentUse describes a target-typed creation whose type depends on
+// another call. ParentEnd identifies that call in the same source file.
+// Keep it separate from named edges until the caller can be identified.
+type ArgumentUse struct {
+	Creation  Edge
+	ParentEnd uint
+	Position  int
+	Name      string
+	Elements  int
+}
+
+// ResultUse names the scope where an invocation's return type supplies a
+// receiver. ProducerEnd matches the end byte of the earlier call.
+type ResultUse struct {
+	ProducerEnd         uint
+	Name                string
+	StartByte, ScopeEnd uint
+	Awaited             bool
+}
+
 // Symbol is a definition (function, method, class, …) with its byte/line span.
 type Symbol struct {
-	Kind          string
-	Name          string
-	QualifiedName string
-	RecvType      string // declaring type for an out-of-line method (e.g. Go Saga)
-	FileScoped    bool   // namespace governs following declarations without containing them
-	Dispatch      string // e.g. "static", "extension" or "associated"
+	Kind                    string
+	Name                    string
+	QualifiedName           string
+	RecvType                string // declaring type for an out-of-line method (e.g. Go Saga)
+	FileScoped              bool   // namespace governs following declarations without containing them
+	Private                 bool   // method is private to its declaring type in C#
+	Dispatch                string // e.g. "static", "extension" or "associated"
+	ResultType, AwaitedType TypeName
+	Parameters              *ParameterList // nil if unknown or not callable
 	// Local functions are callable only inside this half-open byte range
 	// of the same file. A zero end means ordinary language visibility.
 	LocalStart, LocalEnd uint
@@ -41,7 +84,8 @@ type Symbol struct {
 // Edge is a reference (call/import/extends/implements) anchored at a byte offset
 // so the graph engine can attribute it to its enclosing definition.
 type Edge struct {
-	Kind    string // calls | imports | extends | implements | references
+	Member  *MemberAccess // the receiver has the form x.Member
+	Kind    string        // calls | imports | extends | implements | references
 	DstName string
 	// Syntax limits otherwise ambiguous lookups. "new" is explicit
 	// construction. Rust distinguishes member calls, paths, macros, derives
@@ -51,24 +95,35 @@ type Edge struct {
 	Recv      string // receiver expression text for a member/selector call, else ""
 	StartByte uint
 	Line      uint // 1-based
+	Rooted    bool // a namespace root was explicit, e.g. C# global::
+	ArgCount  int  // number of arguments for a call, -1 if unknown
+	CallEnd   uint // optional end byte for matching calls to their arguments
 }
+
+// MemberAccess keeps the object and member separate, even when the
+// source uses null-conditional access or additional parentheses.
+type MemberAccess struct{ Receiver, Name string }
 
 // TypeBinding records that, at a byte offset, identifier Name has static type
 // TypeName. By default the enclosing definition gives the scope. A nonzero
 // ScopeEnd restricts a local binding to [StartByte, ScopeEnd).
 type TypeBinding struct {
+	Member    bool // member of the containing type, including a positional record property
 	Name      string
 	TypeName  string
 	StartByte uint
 	ScopeEnd  uint
+	Rooted    bool // lookup starts at the namespace root
 }
 
 // Result is the extracted graph for one file.
 type Result struct {
-	Language string // actual grammar, including C++ headers with a .h suffix
-	Symbols  []Symbol
-	Edges    []Edge
-	Bindings []TypeBinding
+	Language  string // actual grammar, including C++ headers with a .h suffix
+	Symbols   []Symbol
+	Edges     []Edge
+	Bindings  []TypeBinding
+	Arguments []ArgumentUse
+	Results   []ResultUse
 }
 
 // edgeKind maps a reference.* capture suffix to a graph edge kind.
@@ -215,6 +270,8 @@ func (f *extraction) extract(names []string, captures []sitter.QueryCapture) {
 			m.from = n
 		case "import.alias":
 			m.alias = n
+		case "csharp.extern":
+			f.addCSharpAlias(n.Parent().Parent(), f.text(n), "", true)
 		case "go.values":
 			f.Bindings = append(f.Bindings, goValues(n, f.src)...)
 		case "macro.args":
@@ -360,6 +417,11 @@ func (f *extraction) emitSymbol(s Symbol, nodes []*sitter.Node) {
 	if s.Kind == "function" {
 		if scope := localScope(f.Language, first); scope != nil {
 			s.LocalStart, s.LocalEnd = scope.StartByte(), f.scopeEnd(scope)
+			// An error node beyond the last global statement can look
+			// like a function outside the implicit Main. It cannot bind.
+			if f.Language == "csharp" && s.LocalEnd < last.EndByte() {
+				return
+			}
 		}
 	}
 	s.QualifiedName = s.Name
@@ -407,7 +469,7 @@ func (e *Edge) pointAt(site *sitter.Node) {
 }
 
 func (f *extraction) addReference(m *match) {
-	e := Edge{Kind: edgeKind(m.reference), DstName: f.text(m.name), Recv: f.text(m.receiver)}
+	e := Edge{Kind: edgeKind(m.reference), DstName: f.text(m.name), Recv: f.text(m.receiver), ArgCount: -1}
 	e.pointAt(m.referenceSite())
 	switch m.reference {
 	case "creation":
@@ -496,8 +558,6 @@ func (f *extraction) bindingType(n *sitter.Node) string {
 		return goType(n, f.src)
 	case "java", "kotlin", "scala":
 		return f.text(jvmType(n))
-	case "csharp":
-		return f.csharpType(n)
 	case "typescript", "tsx":
 		return webType(n, f.src)
 	default:
@@ -506,7 +566,20 @@ func (f *extraction) bindingType(n *sitter.Node) string {
 }
 
 func (f *extraction) addBinding(m *match) {
-	typ := f.bindingType(m.typ)
+	var typ string
+	var rooted bool
+	if f.Language == "csharp" {
+		if f.csharpExternField(m) {
+			return
+		}
+		target := m.typ
+		if m.bindingKind == "bind.local" && target != nil && target.Kind() == "implicit_type" {
+			target = f.csharpInferredType(m.binding)
+		}
+		typ, rooted = f.csharpType(target)
+	} else {
+		typ = f.bindingType(m.typ)
+	}
 	if m.self != nil {
 		// Rust impl/trait: both spellings denote the implementing type.
 		if typ != "" {
@@ -517,7 +590,7 @@ func (f *extraction) addBinding(m *match) {
 		}
 		return
 	}
-	b := TypeBinding{Name: f.text(m.binding), TypeName: typ, StartByte: m.binding.StartByte()}
+	b := TypeBinding{Name: f.text(m.binding), TypeName: typ, Rooted: rooted, StartByte: m.binding.StartByte()}
 	if f.Language == "swift" {
 		b.StartByte = swiftBindingScope(m.binding)
 	}
@@ -548,10 +621,26 @@ func (f *extraction) addBinding(m *match) {
 			b.Name = "this." + b.Name
 		}
 	}
+	f.recordBinding(m, b)
+}
+
+// Validate the final scope and add any alternate spellings for explicit
+// member access. A this-qualified alias is never a separate declaration.
+func (f *extraction) recordBinding(m *match, b TypeBinding) {
 	if b.Name == "" || b.TypeName == "" || (b.TypeName == "var" && (f.Language == "csharp" || f.Language == "java")) {
 		return
 	}
+	if f.Language == "csharp" {
+		// Recovery can place a declaration expression after the last
+		// top-level statement. An empty scope would otherwise be widened
+		// to the enclosing declaration or file by the indexer.
+		if b.ScopeEnd > 0 && b.ScopeEnd <= b.StartByte {
+			return
+		}
+		b.Member = m.bindingKind == "bind.member" || csharpRecordProperty(m.binding)
+	}
 	f.Bindings = append(f.Bindings, b)
+	b.Member = false
 	if (f.Language == "typescript" || f.Language == "tsx") && parameterProperty(m.binding) {
 		b.Name, b.StartByte = "this."+b.Name, memberScope(m.binding)
 		f.Bindings = append(f.Bindings, b)

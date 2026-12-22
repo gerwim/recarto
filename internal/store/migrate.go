@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 39
+const schemaVersion = 45
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -831,6 +831,99 @@ END;
 	{run: func(ctx context.Context, c Conn) error {
 		if err := ensureColumns(ctx, c, []migrationColumn{
 			{"nodes", "is_test", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v40: a rooted type or static receiver must match the full
+	// namespace. Reparse to distinguish global:: and assembly aliases.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"edges", "rooted", "INTEGER NOT NULL DEFAULT 0"},
+			{"type_bindings", "rooted", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v41: match C# overloads by the accepted argument range.
+	// Negative parameter or argument counts mean unknown.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "min_args", "INTEGER NOT NULL DEFAULT 0"},
+			{"nodes", "param_count", "INTEGER NOT NULL DEFAULT -1"},
+			{"nodes", "variadic", "INTEGER NOT NULL DEFAULT 0"},
+			{"edges", "arg_count", "INTEGER NOT NULL DEFAULT -1"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v42: keep the declared types used for C# argument inference.
+	// Argument edges and their enclosing calls always share a file.
+	{sql: `
+CREATE TABLE IF NOT EXISTS call_arguments (
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    parent_id TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    elements INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_call_arguments_parent ON call_arguments(parent_id);
+`, run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "parameters", "TEXT NOT NULL DEFAULT ''"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v43: record private methods for C# name-only call filtering.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "is_private", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v44: store the declaring type of fields and properties. Keep
+	// chained receiver lookups sparse and tied to their call sites.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"type_bindings", "member_owner", "TEXT NOT NULL DEFAULT ''"},
+		}); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS member_receivers(
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    receiver TEXT NOT NULL,
+    member TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_receiver_member ON member_receivers(member);
+CREATE INDEX IF NOT EXISTS idx_member_types ON type_bindings(name,member_owner) WHERE member_owner<>'';
+`); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v45: retain C# factory result types and their dependent receivers.
+	{sql: `
+CREATE TABLE IF NOT EXISTS call_results (
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    producer_id TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+    type_name TEXT NOT NULL DEFAULT '',
+    rooted INTEGER NOT NULL DEFAULT 0,
+    awaited INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_results_producer ON call_results(producer_id);
+CREATE INDEX IF NOT EXISTS idx_results_type ON call_results(type_name) WHERE type_name<>'';
+`, run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "result_type", "TEXT NOT NULL DEFAULT ''"},
+			{"nodes", "awaited_type", "TEXT NOT NULL DEFAULT ''"},
 		}); err != nil {
 			return err
 		}

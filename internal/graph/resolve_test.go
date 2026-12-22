@@ -368,3 +368,54 @@ func TestResolveLeavesNoForeignKeyViolations(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCSharpExternAliasTargets(t *testing.T) {
+	files := map[string]string{
+		"main.cs": `extern alias Api;
+using Item = Api::Services.Job;
+class Program {
+	void Run(Item job) {
+		Api::Services.Helper.Start();
+		new Api::Services.Job();
+		job.Execute();
+		Item.Create().Complete();
+	}
+}`,
+		"other.cs": `namespace Api.Services;
+class Helper { public static void Start() {} }
+class Job { public void Execute() {} }`,
+		"service.cs": `namespace Services;
+class Helper { public static void Start() {} }
+class Job { public void Execute() {} public static Job Create() => new Job(); public void Complete() {} }`,
+	}
+	for _, name := range []string{"Start", "Job", "Execute", "Create", "Complete"} {
+		checkCallTarget(t, files, "main.cs", name, "service.cs")
+	}
+}
+
+func TestCSharpRootedTypeDoesNotBindToNestedType(t *testing.T) {
+	files := map[string]string{
+		"main.cs": `using Work = global::Job;
+class Program : global::Base {
+	void Run(Work job) {
+		global::Helper.Start();
+		new global::Job();
+		job.Execute();
+		this.RunBase();
+	}
+}`,
+		"other.cs": `namespace Api;
+class Helper { public static void Start() {} }
+class Job { public Job() {} public void Execute() {} }
+class Base { public void RunBase() {} }`,
+	}
+	for _, name := range []string{"Start", "Job", "Execute"} {
+		checkCallTarget(t, files, "main.cs", name, "")
+	}
+	files["service.cs"] = `class Helper { public static void Start() {} }
+class Job { public Job() {} public void Execute() {} }
+class Base { public void RunBase() {} }`
+	for _, name := range []string{"Start", "Job", "Execute", "RunBase"} {
+		checkCallTarget(t, files, "main.cs", name, "service.cs")
+	}
+}

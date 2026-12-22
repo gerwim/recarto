@@ -37,6 +37,11 @@ var graphSecondaryIndexes = []struct{ name, create string }{
 	{"idx_edges_dstname", `CREATE INDEX IF NOT EXISTS idx_edges_dstname ON edges(dst_name)`},
 	{"idx_edges_file", `CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file_id)`},
 	{"idx_type_bindings_file_name", `CREATE INDEX IF NOT EXISTS idx_type_bindings_file_name ON type_bindings(file_id, name)`},
+	{"idx_member_types", `CREATE INDEX IF NOT EXISTS idx_member_types ON type_bindings(name,member_owner) WHERE member_owner<>''`},
+	{"idx_call_arguments_parent", `CREATE INDEX IF NOT EXISTS idx_call_arguments_parent ON call_arguments(parent_id)`},
+	{"idx_receiver_member", `CREATE INDEX IF NOT EXISTS idx_receiver_member ON member_receivers(member)`},
+	{"idx_results_producer", `CREATE INDEX IF NOT EXISTS idx_results_producer ON call_results(producer_id)`},
+	{"idx_results_type", `CREATE INDEX IF NOT EXISTS idx_results_type ON call_results(type_name) WHERE type_name<>''`},
 }
 
 // All worktrees share the secondary indexes. Only drop them when the
