@@ -93,3 +93,27 @@ func TestParseGoCapturesReceiverAndBindings(t *testing.T) {
 		t.Errorf("no binding s:Saga; bindings=%v", res.Bindings)
 	}
 }
+
+func TestParseGoMissingAndBlankIdentifiers(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, src := range []string{"{,0:=A{},0", "package p\nfunc f(){, x := A{}, B{}; x.Run() }"} {
+		res, err := r.ParseFile("go", "draft.go", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Bindings) != 0 {
+			t.Errorf("inferred bindings for an incomplete declaration in %q: %+v", src, res.Bindings)
+		}
+	}
+	res, err := r.ParseFile("go", "valid.go", []byte("package p\nfunc f(){ _, x := A{}, B{}; x.Run() }"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Bindings) != 1 || res.Bindings[0].Name != "x" || res.Bindings[0].TypeName != "B" {
+		t.Errorf("got %+v, want only x of type B", res.Bindings)
+	}
+}

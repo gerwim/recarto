@@ -47,7 +47,7 @@ func warmRepo(ctx context.Context, rc *app.RepoContext) error {
 	// The token is read under the index lock: a git call that hangs there keeps
 	// the lock, so later runs leave this worktree instead of hanging in it too.
 	err := rc.Graph.ReconcileIfIdle(ctx, wt, graph.NewSource(wt),
-		func(attempt string) string { return graph.WorktreeToken(wt, attempt) })
+		func(attempt string) string { return graph.WorktreeToken(ctx, wt, attempt) })
 	if errors.Is(err, graph.ErrIndexing) {
 		// The process indexing this worktree finishes it, and the next
 		// session start caches its map.

@@ -3,8 +3,6 @@ package graph
 import (
 	"context"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -97,25 +95,9 @@ def show(c: Circle) -> str:
 // receivers dispatch to overrides; super() binds the base class's method; a
 // class call binds the class; and a bare call never binds a method.
 func TestPythonGraph(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	wt := t.TempDir() // snippets read source back from the worktree
+	ctx := t.Context()
 	files := map[string][]byte{"geo/shapes.py": pythonShapes, "app/service.py": pythonService}
-	for path, src := range files {
-		full := filepath.Join(wt, filepath.FromSlash(path))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, src, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.IndexFile(ctx, wt, path, src, 1, int64(len(src))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := e.Resolve(ctx, wt, noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
+	e, wt := indexedWorktree(t, files)
 
 	got := callCandidates(t, e)
 	for _, want := range []string{

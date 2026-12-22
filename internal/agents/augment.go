@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path"
@@ -273,6 +274,13 @@ func hintPatterns(ctx context.Context, a *app.App, scope, key string, patterns [
 	return pending, names, nil
 }
 
+func sortHintHits(hits []hintHit) {
+	// Stable, so within a tier the primary repo (first in repos) leads.
+	slices.SortStableFunc(hits, func(x, y hintHit) int {
+		return cmp.Or(cmp.Compare(y.r.Score, x.r.Score), graph.ValueTier(x.r)-graph.ValueTier(y.r))
+	})
+}
+
 // hintSymbols renders the symbol section (header, lines, footer) for the
 // symbols named, within hintMax. It returns the section, the listed symbols
 // and the section's byte length.
@@ -287,8 +295,7 @@ func hintSymbols(ctx context.Context, a *app.App, repos []*app.RepoContext, name
 			hits = append(hits, hintHit{rc, r})
 		}
 	}
-	// Stable, so within a tier the primary repo (first in repos) leads.
-	slices.SortStableFunc(hits, func(x, y hintHit) int { return graph.ValueTier(x.r) - graph.ValueTier(y.r) })
+	sortHintHits(hits)
 
 	const header = "Recarto: symbols named in your search:"
 	footer := ""

@@ -1,0 +1,5 @@
+{
+  "language": "powershell",
+  "comment": "#",
+  "source_exts": [".ps1"]
+}

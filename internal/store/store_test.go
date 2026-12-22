@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -938,5 +939,40 @@ func TestInterruptedQuickCheckIsRetriedAfterAnHour(t *testing.T) {
 	openChecked(t, context.Background(), path)
 	if n := count.Load(); n != 1 {
 		t.Errorf("checks = %d with a fresh stamp, want 1", n)
+	}
+}
+
+// These are filesystem paths, even when they contain SQLite URI delimiters.
+// The normal pool and both repair handles must open exactly the requested file.
+func TestStorePathEscaping(t *testing.T) {
+	root := t.TempDir()
+	names := []string{"C# one", "C# two", "literal%23name", "literal#name", "space + 日本語"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "question?mark")
+	}
+	for _, name := range names {
+		path := filepath.Join(root, name, "store.db")
+		st, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %q: %v", name, err)
+		}
+		_, err = st.DB.Exec(`INSERT INTO meta(key,value) VALUES ('path-test',?)`, name)
+		if err := errors.Join(err, st.Close()); err != nil {
+			t.Fatalf("write %q: %v", name, err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("missing store at requested path %q: %v", name, err)
+		}
+		for _, openDB := range []func(string) (*sql.DB, error){openRepairSource, openRepairTarget} {
+			db, err := openDB(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			err = db.QueryRow(`SELECT value FROM meta WHERE key='path-test'`).Scan(&got)
+			if err := errors.Join(err, db.Close()); err != nil || got != name {
+				t.Errorf("repair handle read %q, want %q (error %v)", got, name, err)
+			}
+		}
 	}
 }

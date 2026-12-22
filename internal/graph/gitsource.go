@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -94,20 +95,20 @@ func indexable(root, rel string) (FileEntry, bool) {
 		// index could not read it either.
 		return FileEntry{}, false
 	}
-	return FileEntry{Path: rel, Mtime: info.ModTime().UnixMilli(), Size: info.Size()}, true
+	return FileEntry{Path: rel, Mtime: info.ModTime().UnixNano(), Size: info.Size()}, true
 }
 
 // fileAt returns the file at slash-separated rel under root, or nil when the
 // path holds none: it is missing, an ancestor of it is no longer a directory,
-// or it is a directory. Any other failure to stat it is returned.
+// or it is not a regular file. Other stat failures are returned.
 func fileAt(root, rel string) (fs.FileInfo, error) {
-	info, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+	info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel)))
 	switch {
 	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
 		return nil, nil
 	case err != nil:
 		return nil, err
-	case info.IsDir():
+	case !info.Mode().IsRegular():
 		return nil, nil
 	}
 	return info, nil
@@ -120,7 +121,18 @@ func inGitRepo(ctx context.Context, root, attempt string) bool {
 	}
 	// git itself may be what fails; a .git entry at root or above still shows
 	// a repository, whose listing a walk would get wrong.
-	for dir := root; ; {
+	return hasGitDir(root)
+}
+
+func hasGitDir(root string) bool {
+	if os.Getenv("GIT_DIR") != "" {
+		return true
+	}
+	dir, err := filepath.Abs(root)
+	if err != nil {
+		dir = root
+	}
+	for {
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
 			return true
 		}
@@ -153,7 +165,42 @@ func (s gitSource) List() ([]FileEntry, error) {
 }
 
 func (s gitSource) Read(path string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(s.root, filepath.FromSlash(path)))
+	return readSourceFile(s.root, path)
+}
+
+// ReindexEditedFile applies the same path rules as a full index to a
+// post-edit hook. In particular, a hook for an ignored file must not add
+// that file to an otherwise clean index.
+func (e *Engine) ReindexEditedFile(ctx context.Context, worktree, path string) error {
+	if !filepath.IsLocal(path) {
+		return nil
+	}
+	fe, ok := indexable(worktree, path)
+	if !ok {
+		return nil
+	}
+	paths, err := lsFiles(ctx, worktree, "", path)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if inGitRepo(ctx, worktree, "") {
+			return err
+		}
+		for dir := range strings.SplitSeq(filepath.ToSlash(filepath.Dir(path)), "/") {
+			if skipDir[dir] {
+				return nil
+			}
+		}
+	} else if !slices.Contains(paths, path) {
+		return nil
+	}
+	src, err := readSourceFile(worktree, path)
+	if err != nil {
+		// The file may have vanished between the edit and the hook.
+		return nil
+	}
+	return e.ReindexFileIncremental(ctx, worktree, path, src, fe.Mtime, fe.Size)
 }
 
 // HasCode reports whether root holds a file an index of root would take in, listing in root's
@@ -195,56 +242,71 @@ func HasCode(ctx context.Context, root string, nonGit bool, candidates ...string
 	return holdsCode(rels), nil
 }
 
-// WorktreeToken returns a cheap fingerprint of root's git state used to skip
-// reconcile when nothing changed. It mixes HEAD, `git status --porcelain`, and
-// the mtime+size of every dirty file. Folding in dirty-file mtime/size makes the
-// token exactly as precise as Reconcile's own mtime/size pre-check, so
-// re-editing an already-dirty file (whose porcelain line stays "M <path>") still
-// bumps the token. It returns "" when root is not a git repo (callers then
-// always reconcile). attempt marks its git calls as part of an index attempt.
-func WorktreeToken(root, attempt string) string {
-	ctx := context.Background()
-	if gitCmd(ctx, attempt, root, "rev-parse", "--git-dir").Run() != nil {
-		return "" // not a git repo
-	}
-	head, err := gitCmd(ctx, attempt, root, "rev-parse", "HEAD").Output()
+// WorktreeToken fingerprints HEAD, the index and pending edits with one
+// Git call. Empty means Git could not provide a complete snapshot, so the
+// caller must reconcile. The hook and indexer use the same stat precision.
+func WorktreeToken(ctx context.Context, root, attempt string) string {
+	// v2 includes the HEAD object ID even in a clean checkout. -z preserves
+	// paths byte-for-byte. Report every untracked file, including those in
+	// new directories, and request separate add/delete records for renames.
+	cmd := gitCmd(ctx, attempt, root, "status", "--porcelain=v2", "--branch",
+		"--no-ahead-behind", "--no-renames", "--untracked-files=all", "-z", "--", ".")
+	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	status, err := cmd.Output()
 	if err != nil {
-		head = []byte("no-head") // repo with no commits yet
+		return ""
 	}
-	status, _ := gitCmd(ctx, attempt, root, "status", "--porcelain").Output()
+	// Porcelain paths are always relative to the repository root, even
+	// when the caller indexes only a subdirectory.
+	if _, err := os.Lstat(filepath.Join(root, ".git")); err != nil {
+		top, err := gitCmd(ctx, attempt, root, "rev-parse", "--show-toplevel").Output()
+		if err != nil {
+			return ""
+		}
+		root = strings.TrimSuffix(string(top), "\n")
+	}
 
 	h := sha256.New()
-	h.Write(head)
 	h.Write(status)
-	// Bounded by the number of dirty files. A stat that fails (deleted, or an
-	// oddly quoted path) is skipped, degrading gracefully to the porcelain-only
-	// token for that file.
-	for _, path := range dirtyPaths(string(status)) {
-		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(path))); err == nil {
-			fmt.Fprintf(h, "\x00%s\x00%d\x00%d", path, info.ModTime().UnixNano(), info.Size())
+	var head bool
+	for record := range strings.SplitSeq(string(status), "\x00") {
+		if record == "" || record[0] == '#' {
+			head = head || strings.HasPrefix(record, "# branch.oid ")
+			continue
 		}
+		path := statusPath(record)
+		if !filepath.IsLocal(path) || ctx.Err() != nil {
+			return ""
+		}
+		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(path)))
+		if err == nil {
+			fmt.Fprintf(h, "\x00%s\x00%d\x00%d", path, info.ModTime().UnixNano(), info.Size())
+		} else if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return ""
+		}
+	}
+	if !head {
+		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// dirtyPaths extracts file paths from `git status --porcelain` output. Each line
-// is "XY <path>" (two status columns + a space, so the path starts at index 3);
-// a rename line "R  old -> new" yields the new path. Quoted paths (core.quotePath
-// for special characters) are returned verbatim and may fail to stat, which
-// WorktreeToken tolerates.
-func dirtyPaths(status string) []string {
-	var out []string
-	for _, line := range strings.Split(status, "\n") {
-		if len(line) < 4 {
-			continue
-		}
-		path := strings.TrimSpace(line[3:])
-		if i := strings.Index(path, " -> "); i >= 0 {
-			path = path[i+len(" -> "):]
-		}
-		if path != "" {
-			out = append(out, path)
-		}
+// statusPath removes only Git's fixed metadata fields. The path itself can
+// contain leading spaces, tabs, newlines or the text " -> ".
+func statusPath(record string) string {
+	var fields int
+	switch record[0] {
+	case '1': // ordinary: type, XY, submodule, three modes, two object IDs
+		fields = 8
+	case 'u': // unmerged: type, XY, submodule, four modes, three object IDs
+		fields = 10
+	case '?':
+		fields = 1
+	default:
+		return ""
 	}
-	return out
+	for range fields {
+		_, record, _ = strings.Cut(record, " ")
+	}
+	return record
 }

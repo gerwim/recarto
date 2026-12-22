@@ -326,8 +326,8 @@ func assertOrdinaryOpenDoesNotReindex(t *testing.T, st *store.Store) {
 	if err := reopened.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 32 {
-		t.Fatalf("reopened user_version = %d, want 32", version)
+	if version != 38 {
+		t.Fatalf("reopened user_version = %d, want 38", version)
 	}
 	if after := graphStateSnapshot(t, reopened.DB); !slices.Equal(after, before) {
 		t.Fatalf("ordinary open changed indexed graph state:\n got: %v\nwant: %v", after, before)
@@ -474,6 +474,45 @@ func TestGraphWipeMigrationEmptiesTheCodeGraph(t *testing.T) {
 	}
 	assertWipeEmptiedCodeGraph(t, aged.st, baseline.st, before)
 	assertMemoryRecordsRecall(t, mem, records, ids)
+}
+
+// Exercise the real upgrade with two indexed worktrees. A worktree whose
+// token did not change must still discover newly supported files once.
+func TestV33RebuildsDerivedGraphAndPreservesMemories(t *testing.T) {
+	aged := newAgedStore(t)
+	mem, records, ids := seedMemoryRecords(t, aged.st)
+	before := assertWipePreservedState(t, aged.st)
+	if _, err := aged.st.DB.Exec(`
+		DROP INDEX idx_nodes_local;
+		ALTER TABLE nodes DROP COLUMN dispatch;
+		ALTER TABLE nodes DROP COLUMN local_start_byte;
+		ALTER TABLE nodes DROP COLUMN local_end_byte;
+		ALTER TABLE edges DROP COLUMN syntax;
+		ALTER TABLE edges DROP COLUMN start_byte;
+		PRAGMA user_version=32;`); err != nil {
+		t.Fatal(err)
+	}
+	upgraded := openGraphTestStore(t, aged.st.Path())
+	baseline := openGraphTestStore(t, filepath.Join(t.TempDir(), "fresh.db"))
+	if _, err := baseline.st.DB.Exec("ANALYZE"); err != nil {
+		t.Fatal(err)
+	}
+	assertWipeEmptiedCodeGraph(t, upgraded.st, baseline.st, before)
+	assertMemoryRecordsRecall(t, mem, records, ids)
+	aged.sources[wtA].set("Counter.java", "class Counter { Counter create() { return new Counter(); } }")
+	aged.sources[wtB].set("Helpers.cs", "static class Helpers { public static int Twice(int i) => 2 * i; }")
+	for _, wt := range []string{wtA, wtB} {
+		reconcile(t, upgraded.e, wt, aged.sources[wt], aged.tokens[wt])
+	}
+	for _, query := range []string{
+		"SELECT name FROM nodes WHERE dispatch='static' AND name='Twice'",
+		"SELECT dst_name FROM edges WHERE syntax='new' AND dst_name='Counter'",
+	} {
+		if got := rowsOf(t, upgraded.st.DB, query); len(got) != 1 {
+			t.Errorf("%s returned %v, want one row", query, got)
+		}
+	}
+	assertOrdinaryOpenDoesNotReindex(t, upgraded.st)
 }
 
 func equalSnapshots(a, b map[string][]string) bool {

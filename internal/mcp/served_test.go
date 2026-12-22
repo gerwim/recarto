@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -215,7 +216,7 @@ func TestServedSearchGraphListsExactMatchesFirst(t *testing.T) {
 		{
 			name:       "query exact names",
 			input:      SearchGraphInput{Query: "TestHelper", Limit: 20},
-			alphaNames: []string{"Helper", "HelperPool", "TestHelper"},
+			alphaNames: []string{"TestHelper", "Helper", "HelperPool"},
 			betaNames:  []string{"TestHelper", "helperQueue"},
 			joinedNames: []string{
 				"alpha:TestHelper", "beta:TestHelper", "alpha:Helper", "beta:helperQueue", "alpha:HelperPool",
@@ -316,6 +317,30 @@ func TestServedSearchGraphListsExactMatchesFirst(t *testing.T) {
 	assertJoinedSearchMatchesRepos(t, joined, repoOutputs)
 }
 
+func TestServedSearchAppliesLimitAfterFindingLiteralNames(t *testing.T) {
+	folder, alpha, beta := searchOrderRepos(t)
+	a := codelessApp(t, folder, nil, alpha, beta)
+	for _, rc := range a.Repos {
+		indexRepo(t, rc)
+	}
+	for _, tc := range []struct {
+		query, want string
+	}{
+		{"Pool", "beta:Pool"},
+		{"Pool::Drain()", "beta:Pool.Drain"},
+		{"TestHelper", "alpha:TestHelper"},
+	} {
+		got, err := searchGraph(t.Context(), a, SearchGraphInput{Query: tc.query, Limit: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := searchGraphLabeledNames(got.Results)
+		if got.Count != 1 || len(names) != 1 || names[0] != tc.want {
+			t.Errorf("search(%q) = %v, want %s", tc.query, names, tc.want)
+		}
+	}
+}
+
 func TestOneServedRepoSearchKeepsRepoOrder(t *testing.T) {
 	folder, alpha, _ := searchOrderRepos(t)
 	a := codelessApp(t, folder, nil, alpha)
@@ -336,7 +361,9 @@ func TestOneServedRepoSearchKeepsRepoOrder(t *testing.T) {
 	if !reflect.DeepEqual(implicit, explicit) {
 		t.Fatalf("implicit result = %+v, explicit = %+v", implicit, explicit)
 	}
-	want := []string{"Helper", "HelperPool", "TestHelper"}
+	// A literal test name takes priority over partial production matches
+	// in both a single repo and a merged answer.
+	want := []string{"TestHelper", "Helper", "HelperPool"}
 	if got := searchGraphQualifiedNames(implicit.Results); !reflect.DeepEqual(got, want) {
 		t.Fatalf("one-repo search names = %v, want %v", got, want)
 	}
@@ -394,6 +421,14 @@ func TestServedGraphRouting(t *testing.T) {
 	if err != nil || len(batch.Snippets) != 2 || batch.Snippets[0].Repo != "recarto" || batch.Snippets[1].Repo != "second" {
 		t.Fatalf("file-settled batch = %+v, %v", batch, err)
 	}
+	if limitedPathQuery.Truncated {
+		t.Errorf("a full page with no hidden results was marked truncated: %+v", limitedPathQuery)
+	}
+	capped, err := queryGraph(t.Context(), a, QueryGraphInput{Path: "internal/store/filelock.go", Kind: "function", Limit: 1})
+	if err != nil || !capped.Truncated || capped.Count != 1 {
+		t.Fatalf("shared path query did not report omitted symbol: %+v, %v", capped, err)
+	}
+
 }
 
 func TestServedJoinedContent(t *testing.T) {
@@ -413,6 +448,15 @@ func TestServedJoinedContent(t *testing.T) {
 	if err != nil || len(page.Matches) != 1 || page.Matches[0].Repo != "second" || page.Truncated {
 		t.Fatalf("second content page = %+v, %v", page, err)
 	}
+	page, err = searchContent(t.Context(), a, SearchContentInput{Pattern: "hello-marker", MaxPerFile: 1, Offset: 1, Limit: math.MaxInt})
+	if err != nil || page.Total != 3 || len(page.Matches) != 1 || page.Matches[0].Repo != "second" || !page.PerFileCapped {
+		t.Fatalf("offset across a capped folder: %+v, %v", page, err)
+	}
+	page, err = searchContent(t.Context(), a, SearchContentInput{Pattern: "hello-marker", Offset: math.MaxInt, Limit: math.MaxInt})
+	if err != nil || page.Total != 3 || page.Count != 0 || page.Truncated {
+		t.Fatalf("offset beyond all repositories: %+v, %v", page, err)
+	}
+
 }
 
 func TestOneServedRepoGraphMatchesExplicit(t *testing.T) {

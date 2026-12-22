@@ -3,7 +3,6 @@ package graph
 import (
 	"context"
 	"io/fs"
-	"os"
 	"path/filepath"
 
 	"github.com/gerwim/recarto/internal/parse"
@@ -12,7 +11,7 @@ import (
 // FileEntry is a candidate source file discovered by a Source.
 type FileEntry struct {
 	Path  string // repo-relative, slash-separated
-	Mtime int64  // unix ms
+	Mtime int64  // Unix nanoseconds
 	Size  int64
 }
 
@@ -43,7 +42,7 @@ func (s FSSource) List() ([]FileEntry, error) {
 		if err != nil {
 			return false, err
 		}
-		out = append(out, FileEntry{Path: rel, Mtime: info.ModTime().UnixMilli(), Size: info.Size()})
+		out = append(out, FileEntry{Path: rel, Mtime: info.ModTime().UnixNano(), Size: info.Size()})
 		return false, nil
 	})
 	return out, err
@@ -66,6 +65,9 @@ func walkCode(ctx context.Context, root string, fn func(rel string, d fs.DirEntr
 			}
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
@@ -86,5 +88,5 @@ func walkCode(ctx context.Context, root string, fn func(rel string, d fs.DirEntr
 }
 
 func (s FSSource) Read(path string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(s.Root, filepath.FromSlash(path)))
+	return readSourceFile(s.Root, path)
 }

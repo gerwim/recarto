@@ -32,12 +32,11 @@ var vocabAsset []byte
 // Model is a static Model2Vec embedder. The embedded matrix is read in place;
 // parsed maps and scales are initialized once and then immutable.
 type Model struct {
-	once         sync.Once
-	failed       bool
-	initial      map[string]int32
-	continuation map[string]int32
-	scales       []float32
-	data         []byte
+	once      sync.Once
+	failed    bool
+	tokenizer *WordPiece
+	scales    []float32
+	data      []byte
 }
 
 var defaultModel = &Model{}
@@ -66,33 +65,9 @@ func (m *Model) load() {
 			m.scales[i] = math.Float32frombits(binary.LittleEndian.Uint32(matrixAsset[16+i*4:]))
 		}
 		m.data = matrixAsset[16+modelRows*4:]
-		m.initial = make(map[string]int32, modelRows)
-		m.continuation = make(map[string]int32, modelRows/2)
-		start, id := 0, int32(0)
-		for i, b := range vocabAsset {
-			if b != '\n' {
-				continue
-			}
-			end := i
-			if end > start && vocabAsset[end-1] == '\r' {
-				end--
-			}
-			if end == start || id >= modelRows {
-				m.failed = true
-				return
-			}
-			token := vocabAsset[start:end]
-			if len(token) > 2 && token[0] == '#' && token[1] == '#' {
-				m.continuation[string(token[2:])] = id
-			} else {
-				m.initial[string(token)] = id
-			}
-			start = i + 1
-			id++
-		}
-		if start != len(vocabAsset) || id != modelRows {
-			m.failed = true
-		}
+		var err error
+		m.tokenizer, err = NewWordPiece(vocabAsset, modelRows)
+		m.failed = err != nil
 	})
 }
 
@@ -106,12 +81,9 @@ func (m *Model) Embed(text string) []float32 {
 	if m.failed {
 		return nil
 	}
-	ids := m.tokenIDs(text)
+	ids := m.tokenizer.Encode(text, 2048, -1)
 	if len(ids) == 0 {
 		return nil
-	}
-	if len(ids) > 2048 {
-		ids = ids[:2048]
 	}
 	vec := make([]float32, modelDim)
 	for _, id := range ids {
@@ -134,5 +106,3 @@ func (m *Model) Embed(text string) []float32 {
 	}
 	return vec
 }
-
-func tokenIDs(text string) []int32 { return Default().tokenIDs(text) }

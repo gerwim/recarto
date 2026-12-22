@@ -27,7 +27,7 @@ func TestInstallRepoScope(t *testing.T) {
 	}
 	plug, _ := os.ReadFile(filepath.Join(dir, ".opencode", "plugins", "recarto.js"))
 	ps := string(plug)
-	for _, want := range []string{`export default { id: "recarto", setup, server };`, `ctx.session.hook("context"`, "experimental.chat.system.transform", `const BIN = "/bin/recarto";`} {
+	for _, want := range []string{`export default { id: "recarto", setup, server };`, `ctx.session.hook("context"`, "experimental.chat.messages.transform", `const BIN = "/bin/recarto";`} {
 		if !strings.Contains(ps, want) {
 			t.Errorf("plugin missing %q", want)
 		}

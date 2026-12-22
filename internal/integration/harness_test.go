@@ -18,6 +18,7 @@
 //	implicit <Name>                  semantic-only reference (the LSP reports it; no token on the line)
 //	impl <Sub> of <Super>            subtype/implementation relation declared here
 //	call <Caller> -> <Callee>        a call edge; both sides accept Leaf or Type.Method
+//	link <Source> -> <Target>        a non-call reference resolved on this line
 //	annot <Attr> on <Target>         <Target> is decorated with attribute <Attr> here
 //
 // Authoring discipline (mechanically enforced by the fixture-hygiene subtest):
@@ -55,10 +56,12 @@ import (
 // manifest configures one language fixture.
 type manifest struct {
 	Language    string   `json:"language"`
-	Comment     string   `json:"comment"`      // line-comment opener, e.g. "//"
+	Comment     string   `json:"comment"`      // comment opener, e.g. "//"
+	CommentEnd  string   `json:"comment_end"`  // block comment closer, e.g. "*)"
 	SourceExts  []string `json:"source_exts"`  // extensions the indexer parses, e.g. [".cs"]
 	ExcludeDirs []string `json:"exclude_dirs"` // build-artifact dirs to ignore, e.g. ["bin","obj"]
 	LSPCommand  []string `json:"lsp_command"`  // language server for the LSP cross-check, e.g. ["csharp-ls"]
+	LSPProbe    string   `json:"lsp_probe"`    // optional unique cross-project symbol that requires full server readiness
 	// LSPKnownMisses exempts references the fixture's language server fails to
 	// report (name -> "path:line" -> why). An entry that the server DOES report
 	// fails the cross-check as stale, so upgrades clean the list up.
@@ -108,6 +111,11 @@ type callRel struct {
 	Line                 int
 }
 
+type linkRel struct {
+	Source, Target, File string
+	Line                 int
+}
+
 type annotRel struct {
 	Attr, Target, File string
 	Line               int
@@ -127,6 +135,7 @@ type fixture struct {
 	implicits []ref // semantic-only references (an LSP reports them; no token on the line, so grep cannot)
 	impls     []implRel
 	calls     []callRel
+	links     []linkRel
 	annots    []annotRel
 }
 
@@ -216,7 +225,11 @@ func (fx *fixture) parseMarkers(t *testing.T, file string) {
 			continue
 		}
 		n := i + 1
-		for _, directive := range strings.Split(line[idx+len(fx.markerToken()):], ";") {
+		body := strings.TrimSpace(line[idx+len(fx.markerToken()):])
+		if !strings.HasSuffix(body, fx.man.CommentEnd) {
+			t.Fatalf("%s:%d: missing marker terminator %q", file, n, fx.man.CommentEnd)
+		}
+		for _, directive := range strings.Split(strings.TrimSuffix(body, fx.man.CommentEnd), ";") {
 			fields := strings.Fields(directive)
 			if len(fields) == 0 {
 				continue
@@ -250,11 +263,15 @@ func (fx *fixture) parseMarkers(t *testing.T, file string) {
 					bad()
 				}
 				fx.impls = append(fx.impls, implRel{Sub: fields[1], Super: fields[3], File: file, Line: n})
-			case "call":
+			case "call", "link":
 				if len(fields) != 4 || fields[2] != "->" {
 					bad()
 				}
-				fx.calls = append(fx.calls, callRel{Caller: fields[1], Callee: fields[3], File: file, Line: n})
+				if fields[0] == "call" {
+					fx.calls = append(fx.calls, callRel{Caller: fields[1], Callee: fields[3], File: file, Line: n})
+				} else {
+					fx.links = append(fx.links, linkRel{Source: fields[1], Target: fields[3], File: file, Line: n})
+				}
 			case "annot":
 				if len(fields) != 4 || fields[2] != "on" {
 					bad()

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -127,6 +128,13 @@ func openWith(path string, busyTimeoutMs int, cfg openConfig, mayRepair bool) (*
 	return openWith(path, busyTimeoutMs, cfg, false)
 }
 
+// sqliteURI keeps a filesystem path separate from driver parameters.
+// SQLite interprets #, ? and percent escapes in file: URIs. An unescaped
+// "C# project" directory can otherwise point multiple stores to the same file.
+func sqliteURI(path string) string {
+	return "file:" + (&url.URL{Path: path}).EscapedPath()
+}
+
 // openPool builds the connection pool for a store, applying the standard
 // per-connection PRAGMAs. It performs no I/O of its own (sql.Open is lazy).
 func openPool(path string, busyTimeoutMs int) (*sql.DB, error) {
@@ -138,11 +146,11 @@ func openPool(path string, busyTimeoutMs int) (*sql.DB, error) {
 	// build its transient database, which can be as large as the whole store, in RAM:
 	// an OOM hazard on a multi-GB database. Scoping both to the bulk write transaction
 	// keeps the resolve win while leaving VACUUM and every other connection on disk.
-	dsn := fmt.Sprintf("file:%s"+
+	dsn := sqliteURI(path) + fmt.Sprintf(
 		"?_pragma=busy_timeout(%d)"+
-		"&_pragma=journal_mode(WAL)"+
-		"&_pragma=synchronous(NORMAL)"+
-		"&_pragma=foreign_keys(ON)", path, busyTimeoutMs)
+			"&_pragma=journal_mode(WAL)"+
+			"&_pragma=synchronous(NORMAL)"+
+			"&_pragma=foreign_keys(ON)", busyTimeoutMs)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -159,11 +167,11 @@ func openPool(path string, busyTimeoutMs int) (*sql.DB, error) {
 // the file goes into service. A single connection keeps the final
 // wal_checkpoint(TRUNCATE) from being blocked by an idle pooled reader.
 func openRepairTarget(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s"+
+	db, err := sql.Open("sqlite", sqliteURI(path)+
 		"?_pragma=busy_timeout(5000)"+
 		"&_pragma=journal_mode(WAL)"+
 		"&_pragma=synchronous(NORMAL)"+
-		"&_pragma=foreign_keys(OFF)", path))
+		"&_pragma=foreign_keys(OFF)")
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +186,7 @@ func openRepairTarget(path string) (*sql.DB, error) {
 // and apply the existing WAL, which is where the most recently recorded
 // memories live.
 func openRepairSource(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(2000)")
+	db, err := sql.Open("sqlite", sqliteURI(path)+"?_pragma=busy_timeout(2000)")
 	if err != nil {
 		return nil, err
 	}

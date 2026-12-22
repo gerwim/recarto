@@ -4,7 +4,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -49,7 +51,7 @@ func TestGitSourceHonorsGitignore(t *testing.T) {
 }
 
 func TestWorktreeTokenEmptyForNonGit(t *testing.T) {
-	if WorktreeToken(t.TempDir(), "") != "" {
+	if WorktreeToken(t.Context(), t.TempDir(), "") != "" {
 		t.Error("non-git worktree should yield an empty token")
 	}
 }
@@ -64,14 +66,14 @@ func TestWorktreeTokenChangesWithCommit(t *testing.T) {
 	if out, err := exec.Command("git", "-C", dir, "commit", "-m", "init").CombinedOutput(); err != nil {
 		t.Fatalf("git commit: %v\n%s", err, out)
 	}
-	tok1 := WorktreeToken(dir, "")
+	tok1 := WorktreeToken(t.Context(), dir, "")
 	if tok1 == "" {
 		t.Fatal("token must not be empty for a git repo")
 	}
 
 	// Dirty the worktree.
 	writeFile(t, dir, "b.go", "package p\nfunc B(){}")
-	tok2 := WorktreeToken(dir, "")
+	tok2 := WorktreeToken(t.Context(), dir, "")
 	if tok1 == tok2 {
 		t.Error("token must change when working tree is dirtied")
 	}
@@ -94,7 +96,7 @@ func TestWorktreeTokenChangesOnReeditOfAlreadyDirtyFile(t *testing.T) {
 	if err := os.Chtimes(p, old, old); err != nil {
 		t.Fatal(err)
 	}
-	tok1 := WorktreeToken(dir, "")
+	tok1 := WorktreeToken(t.Context(), dir, "")
 
 	// Re-edit the ALREADY-dirty file with same-length content (B -> C) but a later
 	// mtime, exactly as a real second edit would. The porcelain line stays
@@ -105,7 +107,7 @@ func TestWorktreeTokenChangesOnReeditOfAlreadyDirtyFile(t *testing.T) {
 	if err := os.Chtimes(p, newer, newer); err != nil {
 		t.Fatal(err)
 	}
-	tok2 := WorktreeToken(dir, "")
+	tok2 := WorktreeToken(t.Context(), dir, "")
 
 	if tok1 == tok2 {
 		t.Error("token must change when an already-dirty file is re-edited (mtime moved)")
@@ -127,5 +129,170 @@ func TestNewSourceFallsBackToFSSourceForNonGit(t *testing.T) {
 	}
 	if !slices.Contains(paths, "a.go") {
 		t.Errorf("paths = %v, want a.go in fallback", paths)
+	}
+}
+
+// Re-editing an untracked file does not change its containing directory's
+// timestamp. Git's path quoting and collapsing must never hide that edit.
+func TestWorktreeTokenOrdinaryAndUntrackedPaths(t *testing.T) {
+	for _, path := range []string{"new/pkg/code.go", "source file.go", "café.go", "name -> suffix.go", " leading.go", "line\nbreak.go"} {
+		t.Run(path, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.ContainsAny(path, "\n>") {
+				t.Skip("invalid Windows filename")
+			}
+			root := t.TempDir()
+			gitInit(t, root)
+			// A user may suppress untracked files in their interactive status.
+			if path == " leading.go" {
+				if out, err := exec.Command("git", "-C", root, "config", "status.showUntrackedFiles", "no").CombinedOutput(); err != nil {
+					t.Fatalf("git config: %v: %s", err, out)
+				}
+			}
+			file := filepath.Join(root, path)
+			stamp := time.Unix(1_700_000_000, 0)
+			writeFile(t, root, path, "package p\nfunc Before(){}")
+			if err := os.Chtimes(file, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			first := WorktreeToken(t.Context(), root, "")
+			if first == "" || WorktreeToken(t.Context(), root, "") != first {
+				t.Fatal("expected a stable token even before the first commit")
+			}
+			writeFile(t, root, path, "package p\nfunc AfterX(){}")
+			stamp = stamp.Add(2 * time.Second)
+			if err := os.Chtimes(file, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			if second := WorktreeToken(t.Context(), root, ""); second == "" || first == second {
+				t.Fatalf("second edit to %q did not change the token", path)
+			}
+		})
+	}
+}
+
+func TestReconcileSameMillisecondChange(t *testing.T) {
+	e, root := newTestEngine(t), t.TempDir()
+	gitInit(t, root)
+	path := filepath.Join(root, "a.go")
+	stamp := time.Unix(1_700_000_000, 0)
+	refresh := func(name string, when time.Time) time.Time {
+		t.Helper()
+		writeFile(t, root, "a.go", "package p\nfunc "+name+"(){}")
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ReconcileIfStale(t.Context(), root, NewSource(root), WorktreeToken(t.Context(), root, "")); err != nil {
+			t.Fatal(err)
+		}
+		return info.ModTime()
+	}
+	first := refresh("VersionA", stamp)
+	second := refresh("VersionB", stamp.Add(500*time.Microsecond))
+	if first.Equal(second) || first.UnixMilli() != second.UnixMilli() {
+		t.Skip("filesystem does not retain sub-millisecond timestamps")
+	}
+	if ok, err := e.HasSymbol(t.Context(), root, "a.go", "VersionB"); err != nil || !ok {
+		t.Fatalf("second edit not indexed: %v, %v", ok, err)
+	}
+}
+
+func TestWorktreeTokenInSubdirectoryFollowsTrackedEdits(t *testing.T) {
+	root := t.TempDir()
+	gitInit(t, root)
+	for _, path := range []string{"sub/hello world.go", "other/b.go"} {
+		writeFile(t, root, path, "package p\nfunc A(){}")
+	}
+	for _, args := range [][]string{{"add", "."}, {"commit", "-m", "initial"}} {
+		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	sub := filepath.Join(root, "sub")
+	read := func() string {
+		t.Helper()
+		value := WorktreeToken(t.Context(), sub, "")
+		if value == "" {
+			t.Fatal("git should report a token for the subdirectory")
+		}
+		return value
+	}
+	initial := read()
+	writeFile(t, root, "other/b.go", "package p\nfunc Elsewhere(){}")
+	if read() != initial {
+		t.Fatal("edit outside scope changed the token")
+	}
+	writeFile(t, sub, "hello world.go", "package p\nfunc B(){}")
+	first := read()
+	writeFile(t, sub, "hello world.go", "package p\nfunc Longer(){}")
+	if first == initial || first == read() {
+		t.Fatal("a tracked edit to a file with spaces was missed")
+	}
+}
+
+func TestStatusPath(t *testing.T) {
+	for record, want := range map[string]string{
+		"1 .M N... 100644 100644 100644 hash hash  a b.go":                     " a b.go",
+		"u UU N... 100644 100644 100644 100644 hash hash hash conflict/sub.go": "conflict/sub.go",
+		"?  path\nwith spaces.go":                                              " path\nwith spaces.go",
+		"x unexpected record":                                                  "",
+		"1 truncated":                                                          "",
+	} {
+		if got := statusPath(record); got != want {
+			t.Errorf("statusPath(%q) = %q, want %q", record, got, want)
+		}
+	}
+}
+
+func TestEditedFileRespectsListingRules(t *testing.T) {
+	e := newTestEngine(t)
+	wt := t.TempDir()
+	writeFile(t, wt, "vendor/ignored.go", "package p\nfunc Unlisted() {}\n")
+	check := func(path string, indexed bool) {
+		t.Helper()
+		if err := e.ReindexEditedFile(t.Context(), wt, path); err != nil {
+			t.Fatal(err)
+		}
+		got, err := e.FileSymbolNames(t.Context(), wt, path)
+		if err != nil || (len(got) > 0) != indexed {
+			t.Fatalf("edited %q: symbols %v, %v, want indexed=%v", path, got, err, indexed)
+		}
+	}
+	check("vendor/ignored.go", false)
+	gitInit(t, wt)
+	writeFile(t, wt, ".gitignore", "/local.go\n")
+	writeFile(t, wt, "local.go", "package p\nfunc Local() {}\n")
+	writeFile(t, wt, "file name.go", "package p\nfunc Listed() {}\n")
+	check("local.go", false)
+	check("file name.go", true)
+	// A tracked file can match an ignore rule.
+	if out, err := exec.Command("git", "-C", wt, "add", "-f", "local.go").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	check("local.go", true)
+}
+
+func TestSourcesDoNotReadThroughAnExternalLink(t *testing.T) {
+	wt, outside := t.TempDir(), t.TempDir()
+	writeFile(t, outside, "private.go", "package outside\nfunc External() {}\n")
+	for name, target := range map[string]string{"dir": outside, "file.go": filepath.Join(outside, "private.go")} {
+		if err := os.Symlink(target, filepath.Join(wt, name)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	gitInit(t, wt)
+	for _, src := range []Source{NewSource(wt), FSSource{Root: wt}} {
+		files, err := src.List()
+		if err != nil || len(files) != 0 {
+			t.Errorf("%T listed %v, %v", src, files, err)
+		}
+		for _, path := range []string{"file.go", "dir/private.go", "../private.go"} {
+			if data, err := src.Read(path); err == nil || len(data) != 0 {
+				t.Errorf("%T read %q from outside the worktree", src, path)
+			}
+		}
 	}
 }

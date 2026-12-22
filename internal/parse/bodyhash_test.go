@@ -320,3 +320,51 @@ func TestBodyHashMultilineLiteralCRLFParity(t *testing.T) {
 		})
 	}
 }
+
+// Exercise each additional grammar with a comment inside the declaration,
+// and with a literal where the only edit is one significant space.
+func TestBodyHashesForAdditionalLanguages(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, tc := range []struct {
+		lang, name, source, comment string
+	}{
+		{"bash", "show", "show() {\n# comment\nprintf '%s' \"a b\"\n}", "# comment"},
+		{"c", "show", "const char *show() { /* comment */ return \"a b\"; }", "/* comment */"},
+		{"cpp", "show", "const char *show() { /* comment */ return R\"(a b)\"; }", "/* comment */"},
+		{"dart", "show", "String show() { /// comment\n return \"a b\"; }", "/// comment"},
+		{"elixir", "show", "defmodule Demo do\n def show() do\n  # comment\n  \"a b\"\n end\nend", "# comment"},
+		{"erlang", "show", "show() ->\n % comment\n \"a b\".\n", "% comment"},
+		{"fsharp", "show", "module Demo\nlet show () =\n    (* comment *)\n    \"a b\"\n", "(* comment *)"},
+		{"graphql", "Show", "query Show {\n # comment\n item(text: \"a b\")\n}", "# comment"},
+		{"haskell", "show", "module Demo where\nshow x = {- comment -} \"a b\"\n", "{- comment -}"},
+		{"hcl", "show", "output \"show\" {\n # comment\n value = \"a b\"\n}", "# comment"},
+		{"java", "show", "class App { String show() { /* comment */ return \"a b\"; } }", "/* comment */"},
+		{"julia", "show", "function show()\n #= comment =#\n return \"a b\"\nend", "#= comment =#"},
+		{"kotlin", "show", "fun show(): String { /* comment */ return \"a b\" }", "/* comment */"},
+		{"lua", "show", "function show()\n -- comment\n return \"a b\"\nend", "-- comment"},
+		{"objc", "show", "const char *show() { /* comment */ return \"a b\"; }", "/* comment */"},
+		{"ocaml", "show", "let show () = (* comment *) \"a b\"\n", "(* comment *)"},
+		{"php", "show", "<?php function show() { /* comment */ return \"a b\"; }", "/* comment */"},
+		{"powershell", "show", "function show {\n # comment\n return \"a b\"\n}", "# comment"},
+		{"proto", "Show", "message Show {\n // comment\n optional string value = 1 [default = \"a b\"];\n}", "// comment"},
+		{"r", "show", "show <- function() {\n # comment\n \"a b\"\n}", "# comment"},
+		{"ruby", "show", "def show\n # comment\n \"a b\"\nend", "# comment"},
+		{"scala", "show", "object App { def show(): String = { /* comment */ \"a b\" } }", "/* comment */"},
+		{"sql", "report", "CREATE VIEW report AS SELECT /* comment */ 'a b' AS label;", "/* comment */"},
+		{"svelte", "show", "<script>function show() { /* comment */ return 'a b'; }</script>", "/* comment */"},
+		{"swift", "show", "func show() -> String { /* comment */ return \"a b\" }", "/* comment */"},
+		{"vue", "show", "<script lang=\"ts\">function show(): string { /* comment */ return 'a b' }</script>", "/* comment */"},
+		{"zig", "show", "fn show() []const u8 {\n // comment\n return \"a b\";\n}", "// comment"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			plain := strings.Replace(tc.source, tc.comment, "", 1)
+			literal := strings.Replace(tc.source, "a b", "a  b", 1)
+			checkBodyHashPair(t, r, tc.lang, "", tc.name, tc.source, plain, true)
+			checkBodyHashPair(t, r, tc.lang, "", tc.name, tc.source, literal, false)
+		})
+	}
+}

@@ -109,7 +109,7 @@ func insertActive(t *testing.T, e *Engine, kind Kind, body string, lastUsedEpoch
 	ctx := context.Background()
 	id := ids.New()
 	nm := NewMemory{Kind: kind, Body: body}
-	st := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	st := nm.searchText()
 	set := shingleSet(nm.Body)
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		if err := e.insert(ctx, c, id, nm, st, simHash64(set), bandHashes(minHashSignature(set)), 1, nil); err != nil {
@@ -223,7 +223,7 @@ func TestEvictRemovesFromFTS(t *testing.T) {
 	if _, _, _, err := e.evictToBudget(ctx, 100, 1, false); err != nil {
 		t.Fatal(err)
 	}
-	res, err := e.lex.Search(ctx, "uniquetoken", 10)
+	res, err := e.lex.Search(ctx, "uniquetoken", "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}

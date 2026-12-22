@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/embedding"
@@ -19,20 +20,24 @@ import (
 
 // Engine is the memory subsystem: write+dedup and recall over the store.
 type Engine struct {
-	st    *store.Store
-	led   *ledger.Ledger
-	clk   clock.Clock
-	lex   Lexical
-	res   RefResolver // optional; nil → dangling-ref check disabled
-	emb   Embedder
-	floor bool
+	st         *store.Store
+	led        *ledger.Ledger
+	clk        clock.Clock
+	lex        Lexical
+	res        RefResolver // optional; nil → dangling-ref check disabled
+	emb        Embedder
+	vectors    atomic.Pointer[vectorSnapshot]
+	floor      bool
+	contextual bool
 }
 
 // New returns an Engine with the default FTS5 lexical backend.
 func New(st *store.Store, led *ledger.Ledger, clk clock.Clock) *Engine {
 	e := &Engine{st: st, led: led, clk: clk, lex: NewFTSLexical(st), floor: os.Getenv("RECARTO_RECALL_FLOOR") != "0"}
-	if os.Getenv("RECARTO_SEMANTIC") != "0" && features.Load().On(features.SemanticRecall) {
+	mode := os.Getenv("RECARTO_SEMANTIC")
+	if mode != "0" && features.Load().On(features.SemanticRecall) {
 		e.emb = embedding.Default()
+		e.contextual = mode != "fast"
 	}
 	return e
 }
@@ -150,30 +155,6 @@ func scanMemories(rows *sql.Rows) ([]*Record, error) {
 		out = append(out, &r)
 	}
 	return out, rows.Err()
-}
-
-func (e *Engine) loadRefs(ctx context.Context, recs []*Record) error {
-	for _, r := range recs {
-		rows, err := e.st.DB.QueryContext(ctx,
-			`SELECT ref_type, ref_value, anchor_hash FROM memory_refs WHERE memory_id = ?`, r.ID)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var t, v, ah string
-			if err := rows.Scan(&t, &v, &ah); err != nil {
-				rows.Close()
-				return err
-			}
-			r.Refs = append(r.Refs, Ref{Type: RefType(t), Value: v, AnchorHash: ah})
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-	}
-	return nil
 }
 
 func boolToInt(b bool) int {
@@ -499,7 +480,7 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 				return err
 			}
 		}
-		searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+		searchText := nm.searchText()
 
 		newID := ids.New()
 		insertNM := nm

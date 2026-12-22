@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,7 +11,33 @@ import (
 	"testing"
 
 	"github.com/gerwim/recarto/internal/graph"
+	"github.com/gerwim/recarto/internal/parse/grammar"
 )
+
+func TestGraphLanguagesOutsideRepo(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var out bytes.Buffer
+	if err := Run([]string{"graph", "languages"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range grammar.IDs() {
+		patterns := grammar.FilePatterns(id)
+		if !strings.Contains(out.String(), id+" ") || len(patterns) == 0 {
+			t.Errorf("missing language %s in %q", id, out.String())
+		}
+		for _, pat := range patterns {
+			if !strings.Contains(out.String(), pat) {
+				t.Errorf("missing %s file pattern %s", id, pat)
+			}
+			if strings.HasPrefix(pat, ".") {
+				pat = "sample" + pat
+			}
+			if got, _ := grammar.ForPath("dir/" + pat); got != id {
+				t.Errorf("%s matches %s, want %s", pat, got, id)
+			}
+		}
+	}
+}
 
 // writeRepoFile writes content to a file at wt/rel, creating it with 0o644.
 func writeRepoFile(t *testing.T, wt, rel, content string) {
@@ -325,7 +352,7 @@ func TestGraphImplementations(t *testing.T) {
 	a.Git.Worktree = wt
 	if err := os.WriteFile(filepath.Join(wt, "Greet.cs"),
 		[]byte("namespace N;\ninterface IGreeter { string Greet(); }\n"+
-			"class EnglishGreeter : IGreeter { public string Greet() => \"hi\"; }\n"+
+			"class EnglishGreeter : ExternalBase, IGreeter { public string Greet() => \"hi\"; }\n"+
 			"class FrenchGreeter : IGreeter { public string Greet() => \"salut\"; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -350,6 +377,14 @@ func TestGraphImplementations(t *testing.T) {
 	if !bytes.Contains(flagged.Bytes(), []byte("EnglishGreeter")) ||
 		!bytes.Contains(flagged.Bytes(), []byte("FrenchGreeter")) {
 		t.Errorf("impls with a trailing --limit flag must still find implementers, got %q", flagged.String())
+	}
+	var bases bytes.Buffer
+	if err := Graph(context.Background(), a, &bases, []string{"impls", "EnglishGreeter", "--super"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(bases.String(), "[unresolved] ExternalBase  (no indexed definition)") ||
+		!strings.Contains(bases.String(), "[interface] N.IGreeter") {
+		t.Errorf("impls should distinguish missing and indexed supertypes, got %q", bases.String())
 	}
 }
 
@@ -693,6 +728,21 @@ func TestGraphGrepOffset(t *testing.T) {
 	if !strings.Contains(out, "t.go:3") || strings.Contains(out, "t.go:2") {
 		t.Errorf("offset=1 must return only the second match (t.go:3):\n%s", out)
 	}
+	buf.Reset()
+	if err := Graph(t.Context(), a, &buf, []string{"grep", "needle", "--offset=1", "--max-per-file=1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "showing 0 of 2") || !strings.Contains(buf.String(), "--max-per-file") {
+		t.Errorf("a capped empty page should explain how to see the rest: %q", buf.String())
+	}
+	buf.Reset()
+	if err := Graph(t.Context(), a, &buf, []string{"grep", "needle", "--offset=30"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "2 total") {
+		t.Errorf("an overshoot should preserve the total: %q", buf.String())
+	}
+
 }
 
 func TestGraphSnippetPrintsPathHeader(t *testing.T) {
@@ -734,5 +784,32 @@ func TestGraphCallersMarksTestCallers(t *testing.T) {
 	}
 	if !strings.Contains(out, "every caller shown is test code") {
 		t.Errorf("all-test callers must print the steer note:\n%s", out)
+	}
+}
+
+func TestGraphTaskAndImpact(t *testing.T) {
+	a := newTestApp(t, "main")
+	a.Git.Worktree = t.TempDir()
+	writeRepoFile(t, a.Git.Worktree, "billing.go", "package shop\nfunc GetPrice() {}\nfunc Calculate() { GetPrice() }\n")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"context", "Fix", "GetPrice", "--token-budget", "180"}, "GetPrice"},
+		{[]string{"context", "GetPrice", "--include-snippet"}, "func GetPrice()"},
+		{[]string{"impact", "GetPrice", "--depth=1", "--token-budget", "180"}, "Calculate"},
+	} {
+		var out bytes.Buffer
+		if err := Graph(context.Background(), a, &out, tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if !json.Valid(out.Bytes()) || !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("%v: %s", tc.args, out.String())
+		}
+	}
+	for _, args := range [][]string{{"context"}, {"impact", "X", "--depth", "5"}, {"impact", "X", "--token-budget=zero"}, {"context", "X", "--depth=2"}, {"impact", "X", "--include-snippet"}} {
+		if err := Graph(context.Background(), a, &bytes.Buffer{}, args); err == nil {
+			t.Errorf("accepted %v", args)
+		}
 	}
 }

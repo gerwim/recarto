@@ -122,10 +122,29 @@ func TestCoverageIDF(t *testing.T) {
 	if math.Abs(weights["alpha"]-wantAlpha) > 1e-12 || math.Abs(weights["rare"]-wantRare) > 1e-12 {
 		t.Fatalf("IDF weights = %v, want alpha %.12f rare %.12f", weights, wantAlpha, wantRare)
 	}
-	partial := coverage([]string{"alpha", "rare"}, []string{"alpha"}, weights)
-	complete := coverage([]string{"alpha", "rare"}, []string{"alpha", "rare"}, weights)
+	partial := coverage([]string{"alpha", "rare"}, "alpha", weights)
+	complete := coverage([]string{"alpha", "rare"}, "alpha rare", weights)
 	if !(partial < complete && complete == 1) {
 		t.Fatalf("coverage absent rare=%.4f present rare=%.4f, want absent lower", partial, complete)
+	}
+}
+
+func TestCoverageCountsWholeFoldedTermsOnce(t *testing.T) {
+	terms := []string{"cafe", "resume", "db", "猫"}
+	weights := map[string]float64{"cafe": 1, "resume": 2, "db": 3, "猫": 4}
+	for _, tt := range []struct {
+		text string
+		want float64
+	}{
+		{"Café cafe cafe CAFÉ", .1},
+		{"cafe\u0301/résumé.db_猫", 1},
+		{"cafeteria resumes database 猫咪", 0},
+		{"db 猫-DB", .7},
+		{"", 0},
+	} {
+		if got := coverage(terms, tt.text, weights); got != tt.want {
+			t.Errorf("coverage(%q)=%v, want %v", tt.text, got, tt.want)
+		}
 	}
 }
 

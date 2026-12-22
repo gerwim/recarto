@@ -40,7 +40,7 @@ func codelessApp(t *testing.T, folder string, clk clock.Clock, repos ...string) 
 func indexRepo(t *testing.T, rc *app.RepoContext) {
 	t.Helper()
 	wt := rc.Git.Worktree
-	if err := rc.Graph.ReconcileIfIdle(context.Background(), wt, graph.NewSource(wt), func(at string) string { return graph.WorktreeToken(wt, at) }); err != nil {
+	if err := rc.Graph.ReconcileIfIdle(context.Background(), wt, graph.NewSource(wt), func(at string) string { return graph.WorktreeToken(t.Context(), wt, at) }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1106,7 +1106,7 @@ func (p cancelRouteRefresh) Phase(label string) {
 func cutRouteRefresh(t *testing.T, rc *app.RepoContext) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	err := rc.Graph.ReconcileIfStale(ctx, rc.Git.Worktree, graph.NewSource(rc.Git.Worktree), graph.WorktreeToken(rc.Git.Worktree, ""), graph.WithProgress(cancelRouteRefresh{cancel}))
+	err := rc.Graph.ReconcileIfStale(ctx, rc.Git.Worktree, graph.NewSource(rc.Git.Worktree), graph.WorktreeToken(t.Context(), rc.Git.Worktree, ""), graph.WithProgress(cancelRouteRefresh{cancel}))
 	cancel()
 	if err == nil {
 		t.Fatal("refresh was not interrupted")

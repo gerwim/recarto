@@ -334,8 +334,11 @@ func TestCodeMapAfterAFailedDeferredDrain(t *testing.T) {
 	if err := e.Reconcile(ctx, wt, FSSource{Root: wt}); err != nil {
 		t.Fatal(err)
 	}
-	// A dangling link: the drain lists it, marks the graph pending, then fails to read it.
-	if err := os.Symlink(filepath.Join(wt, "nowhere"), filepath.Join(wt, "api", "gone.go")); err != nil {
+	// Fail a real write after the drain marks the graph pending. File
+	// discovery deliberately skips symlinks, including dangling ones.
+	writeFile(t, wt, "api/b.go", "package api\nfunc B(){}")
+	if _, err := e.st.DB.Exec(`CREATE TRIGGER stop_drain BEFORE INSERT ON files
+		BEGIN SELECT RAISE(ABORT, 'interrupted drain'); END`); err != nil {
 		t.Fatal(err)
 	}
 	// Only a locked run creates the lock directory; Reconcile alone took no lock.
@@ -345,8 +348,8 @@ func TestCodeMapAfterAFailedDeferredDrain(t *testing.T) {
 	if err := e.markDeferred(wt); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.takeDeferred(ctx, wt); err == nil {
-		t.Fatal("the drain of a dangling link succeeded")
+	if err := e.takeDeferred(ctx, wt); err == nil || !strings.Contains(err.Error(), "interrupted drain") {
+		t.Fatalf("expected the drain to hit the failing insert, got %v", err)
 	}
 	arch, st, err := e.CodeMap(ctx, wt, true)
 	if err != nil {

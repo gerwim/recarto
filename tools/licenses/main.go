@@ -30,41 +30,68 @@ var platforms = []string{"linux/amd64", "windows/amd64", "darwin/arm64"}
 
 // SPDX expression per module path, covering every licence file printed for it.
 var licenseIDs = map[string]string{
-	"aead.dev/minisign":                             "MIT",
-	"github.com/bmatcuk/doublestar/v4":              "MIT",
-	"github.com/dustin/go-humanize":                 "MIT",
-	"github.com/google/jsonschema-go":               "MIT",
-	"github.com/google/uuid":                        "BSD-3-Clause",
-	"github.com/mattn/go-isatty":                    "MIT",
-	"github.com/mattn/go-pointer":                   "MIT",
-	"github.com/minio/selfupdate":                   "Apache-2.0 AND MIT AND BSD-3-Clause",
-	"github.com/mitchellh/colorstring":              "MIT",
-	"github.com/modelcontextprotocol/go-sdk":        "Apache-2.0 AND MIT",
-	"github.com/ncruces/go-strftime":                "MIT",
-	"github.com/remyoudompheng/bigfft":              "BSD-3-Clause",
-	"github.com/rivo/uniseg":                        "MIT",
-	"github.com/schollz/progressbar/v3":             "MIT",
-	"github.com/segmentio/asm":                      "MIT",
-	"github.com/segmentio/encoding":                 "MIT AND Apache-2.0",
-	"github.com/tree-sitter/go-tree-sitter":         "MIT AND ICU",
-	"github.com/tree-sitter/tree-sitter-c-sharp":    "MIT",
-	"github.com/tree-sitter/tree-sitter-go":         "MIT",
-	"github.com/tree-sitter/tree-sitter-javascript": "MIT",
-	"github.com/tree-sitter/tree-sitter-python":     "MIT",
-	"github.com/tree-sitter/tree-sitter-rust":       "MIT",
-	"github.com/tree-sitter/tree-sitter-typescript": "MIT",
-	"github.com/yosida95/uritemplate/v3":            "BSD-3-Clause",
-	"golang.org/x/crypto":                           "BSD-3-Clause",
-	"golang.org/x/mod":                              "BSD-3-Clause",
-	"golang.org/x/oauth2":                           "BSD-3-Clause",
-	"golang.org/x/sys":                              "BSD-3-Clause",
-	"golang.org/x/term":                             "BSD-3-Clause",
-	"golang.org/x/text":                             "BSD-3-Clause",
-	"modernc.org/libc":                              "BSD-3-Clause AND MIT",
-	"modernc.org/mathutil":                          "BSD-3-Clause",
-	"modernc.org/memory":                            "BSD-3-Clause",
-	"modernc.org/sqlite":                            "BSD-3-Clause",
-	"mvdan.cc/sh/v3":                                "BSD-3-Clause",
+	"aead.dev/minisign":                                  "MIT",
+	"github.com/DerekStride/tree-sitter-sql":             "MIT",
+	"github.com/UserNobody14/tree-sitter-dart":           "MIT",
+	"github.com/alexaandru/go-sitter-forest/erlang":      "MIT",
+	"github.com/alexaandru/go-sitter-forest/graphql":     "MIT",
+	"github.com/alexaandru/go-sitter-forest/powershell":  "MIT",
+	"github.com/alexaandru/go-sitter-forest/swift":       "MIT",
+	"github.com/alexaandru/go-sitter-forest/vue":         "MIT",
+	"github.com/bmatcuk/doublestar/v4":                   "MIT",
+	"github.com/coder3101/tree-sitter-proto":             "MIT",
+	"github.com/dustin/go-humanize":                      "MIT",
+	"github.com/elixir-lang/tree-sitter-elixir":          "Apache-2.0",
+	"github.com/google/jsonschema-go":                    "MIT",
+	"github.com/google/uuid":                             "BSD-3-Clause",
+	"github.com/ionide/tree-sitter-fsharp":               "MIT",
+	"github.com/mattn/go-isatty":                         "MIT",
+	"github.com/mattn/go-pointer":                        "MIT",
+	"github.com/minio/selfupdate":                        "Apache-2.0 AND MIT AND BSD-3-Clause",
+	"github.com/mitchellh/colorstring":                   "MIT",
+	"github.com/modelcontextprotocol/go-sdk":             "Apache-2.0 AND MIT",
+	"github.com/ncruces/go-strftime":                     "MIT",
+	"github.com/r-lib/tree-sitter-r":                     "MIT",
+	"github.com/remyoudompheng/bigfft":                   "BSD-3-Clause",
+	"github.com/rivo/uniseg":                             "MIT",
+	"github.com/schollz/progressbar/v3":                  "MIT",
+	"github.com/segmentio/asm":                           "MIT",
+	"github.com/segmentio/encoding":                      "MIT AND Apache-2.0",
+	"github.com/tree-sitter-grammars/tree-sitter-hcl":    "Apache-2.0",
+	"github.com/tree-sitter-grammars/tree-sitter-kotlin": "MIT",
+	"github.com/tree-sitter-grammars/tree-sitter-lua":    "MIT",
+	"github.com/tree-sitter-grammars/tree-sitter-objc":   "MIT",
+	"github.com/tree-sitter-grammars/tree-sitter-svelte": "MIT",
+	"github.com/tree-sitter-grammars/tree-sitter-zig":    "MIT",
+	"github.com/tree-sitter/go-tree-sitter":              "MIT AND ICU",
+	"github.com/tree-sitter/tree-sitter-bash":            "MIT",
+	"github.com/tree-sitter/tree-sitter-c":               "MIT",
+	"github.com/tree-sitter/tree-sitter-c-sharp":         "MIT",
+	"github.com/tree-sitter/tree-sitter-cpp":             "MIT",
+	"github.com/tree-sitter/tree-sitter-go":              "MIT",
+	"github.com/tree-sitter/tree-sitter-haskell":         "MIT",
+	"github.com/tree-sitter/tree-sitter-java":            "MIT",
+	"github.com/tree-sitter/tree-sitter-javascript":      "MIT",
+	"github.com/tree-sitter/tree-sitter-julia":           "MIT",
+	"github.com/tree-sitter/tree-sitter-ocaml":           "MIT",
+	"github.com/tree-sitter/tree-sitter-php":             "MIT",
+	"github.com/tree-sitter/tree-sitter-python":          "MIT",
+	"github.com/tree-sitter/tree-sitter-ruby":            "MIT",
+	"github.com/tree-sitter/tree-sitter-rust":            "MIT",
+	"github.com/tree-sitter/tree-sitter-scala":           "MIT",
+	"github.com/tree-sitter/tree-sitter-typescript":      "MIT",
+	"github.com/yosida95/uritemplate/v3":                 "BSD-3-Clause",
+	"golang.org/x/crypto":                                "BSD-3-Clause",
+	"golang.org/x/mod":                                   "BSD-3-Clause",
+	"golang.org/x/oauth2":                                "BSD-3-Clause",
+	"golang.org/x/sys":                                   "BSD-3-Clause",
+	"golang.org/x/term":                                  "BSD-3-Clause",
+	"golang.org/x/text":                                  "BSD-3-Clause",
+	"modernc.org/libc":                                   "BSD-3-Clause AND MIT",
+	"modernc.org/mathutil":                               "BSD-3-Clause",
+	"modernc.org/memory":                                 "BSD-3-Clause",
+	"modernc.org/sqlite":                                 "BSD-3-Clause",
+	"mvdan.cc/sh/v3":                                     "BSD-3-Clause",
 }
 
 func main() {
@@ -157,6 +184,13 @@ func run() error {
 			License: licenseIDs[mod.Path],
 			Texts:   texts,
 		}.Render())
+		if strings.HasPrefix(mod.Path, "github.com/alexaandru/go-sitter-forest/") {
+			notice, err := grammarNotice(mod.Dir)
+			if err != nil {
+				return fmt.Errorf("%s: %w", mod.Path, err)
+			}
+			out.WriteString(notice.Render())
+		}
 	}
 	if err := os.WriteFile("internal/licenses/modules.txt", []byte(out.String()), 0o644); err != nil {
 		return err
@@ -167,6 +201,43 @@ func run() error {
 		return err
 	}
 	return os.WriteFile("internal/licenses/inputs.txt", []byte(in), 0o644)
+}
+
+// The forest bindings ship generated C and a licence for the Go wrapper.
+// Include the original grammars' notices too. Their pinned source revisions
+// live in each module's grammar.json.
+var grammarLicenses = map[string]string{
+	"erlang":     "Apache-2.0",
+	"graphql":    "MIT",
+	"powershell": "MIT",
+	"swift":      "MIT",
+	"vue":        "MIT",
+}
+
+func grammarNotice(dir string) (licenses.Notice, error) {
+	var g struct{ Language, Revision, URL string }
+	data, err := os.ReadFile(filepath.Join(dir, "grammar.json"))
+	if err != nil {
+		return licenses.Notice{}, err
+	}
+	if err := json.Unmarshal(data, &g); err != nil {
+		return licenses.Notice{}, err
+	}
+	if g.URL == "" || g.Revision == "" || !filepath.IsLocal(g.Language) {
+		return licenses.Notice{}, fmt.Errorf("incomplete grammar.json")
+	}
+	texts, err := licenseFiles(filepath.Join("internal/licenses/texts", "tree-sitter-"+g.Language))
+	if err != nil {
+		return licenses.Notice{}, err
+	}
+	if len(texts) == 0 {
+		return licenses.Notice{}, fmt.Errorf("missing licence for %s", g.URL)
+	}
+	license, ok := grammarLicenses[g.Language]
+	if !ok {
+		return licenses.Notice{}, fmt.Errorf("missing SPDX licence for %s", g.URL)
+	}
+	return licenses.Notice{Name: g.URL, Version: g.Revision, License: license, Texts: texts}, nil
 }
 
 func licenseFiles(dir string) ([]licenses.Text, error) {

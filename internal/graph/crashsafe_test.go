@@ -278,3 +278,53 @@ func TestMtimeOnlySweepDoesNotResolve(t *testing.T) {
 		t.Fatal("mtime-only sweep triggered a full resolve: pending marker too eager")
 	}
 }
+
+// A post-edit hook commits the file graph before resolving its links. Fail
+// precisely between those commits, then retry with the same token and stats.
+func TestFailedHookResolutionIsRecovered(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	src := crossFileCallSource()
+	const wt, token = "/wt", "unchanged"
+	if err := e.ReconcileIfStale(ctx, wt, src, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.DB.Exec(`CREATE TRIGGER fail_resolution BEFORE INSERT ON edge_candidates
+BEGIN SELECT RAISE(FAIL, 'interrupted resolve'); END`); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(path string) error {
+		b := []byte(src.files[path])
+		return e.ReindexFileIncremental(ctx, wt, path, b, int64(len(b)), int64(len(b)))
+	}
+	if err := edit("a.go"); err == nil || !strings.Contains(err.Error(), "interrupted resolve") {
+		t.Fatalf("expected the hook to reach the failing candidate insert, got %v", err)
+	}
+	if n := resolvedCallEdges(t, e, wt); n != 0 {
+		t.Fatalf("expected a committed file with unresolved calls, got %d resolved", n)
+	}
+	if e.graphFresh(ctx, wt, token) {
+		t.Error("failed hook left a graph marked fresh")
+	}
+	if _, err := e.st.DB.Exec("DROP TRIGGER fail_resolution"); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit("b.go"); err != nil {
+		t.Fatal(err)
+	}
+	if e.graphFresh(ctx, wt, token) {
+		t.Error("a different successful hook hid the unfinished resolve")
+	}
+	if err := e.ReconcileIfStale(ctx, wt, src, token); err != nil {
+		t.Fatal(err)
+	}
+	if n := resolvedCallEdges(t, e, wt); n != 1 || !e.graphFresh(ctx, wt, token) {
+		t.Fatalf("next refresh did not recover: %d calls resolved", n)
+	}
+	if err := edit("a.go"); err != nil {
+		t.Fatal(err)
+	}
+	if !e.graphFresh(ctx, wt, token) {
+		t.Error("successful hook left a pending marker")
+	}
+}

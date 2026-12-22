@@ -1,0 +1,31 @@
+; Shared by JavaScript, TypeScript and TSX.
+(function_declaration name: (identifier) @name) @definition.function
+(generator_function_declaration name: (identifier) @name) @definition.function
+(method_definition name: [(property_identifier) (private_property_identifier)] @name) @definition.method
+(class_declaration name: (_) @name) @definition.class
+(class name: (_) @name) @definition.class
+
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function)]) @definition.function
+(assignment_expression left: (identifier) @name right: [(arrow_function) (function_expression) (generator_function)]) @definition.function
+(assignment_expression left: (member_expression property: (property_identifier) @name) right: [(arrow_function) (function_expression) (generator_function)]) @definition.function
+(pair key: (property_identifier) @name value: [(arrow_function) (function_expression) (generator_function)]) @definition.method
+
+(call_expression function: (identifier) @name) @reference.call
+(call_expression function: (member_expression object: (_) @recv property: [(property_identifier) (private_property_identifier)] @name)) @reference.call
+(new_expression constructor: [(identifier) @name (member_expression property: (property_identifier) @name)]) @reference.creation
+(variable_declarator name: (identifier) @bind.local value: (new_expression constructor: [
+  (identifier) @bind.type
+  (member_expression property: (property_identifier) @bind.type)
+]))
+
+(import_statement source: (string) @name) @reference.import
+(export_statement source: (string) @name) @reference.import
+(call_expression function: (import) arguments: (arguments . (string) @name)) @reference.import
+(call_expression function: (identifier) @_loader arguments: (arguments . (string) @name)
+  (#eq? @_loader "require")) @reference.import
+
+(decorator [
+  (identifier) @name
+  (member_expression property: (property_identifier) @name)
+  (call_expression function: [(identifier) @name (member_expression property: (property_identifier) @name)])
+]) @reference.annotation

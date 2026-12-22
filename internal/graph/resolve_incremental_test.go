@@ -26,15 +26,15 @@ func resolveSignature(t *testing.T, e *Engine, wt string) string {
 	// Every query selects a label first, then the columns joined with "|".
 	// Offsets rather than ids keep two independent indexes comparable.
 	queries := []string{`
-SELECT 'NODE', f.path, n.kind, n.qualified_name, n.parent_name, n.signature,
-       n.start_byte, n.end_byte, n.start_line, n.end_line
+SELECT 'NODE', f.path, n.kind, n.qualified_name, n.parent_name, n.signature, n.dispatch,
+       n.start_byte, n.end_byte, n.start_line, n.end_line, n.local_start_byte, n.local_end_byte
   FROM nodes n JOIN files f ON f.id = n.file_id
  WHERE f.worktree = ?`, `
 SELECT 'BIND', f.path, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
   FROM type_bindings tb JOIN files f ON f.id = tb.file_id
  WHERE f.worktree = ?`, `
 SELECT 'EDGE', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte, -1),
-       e.kind, e.dst_name, e.dst_recv, e.line,
+       e.kind, e.dst_name, e.dst_recv, e.line, e.start_byte, e.syntax,
        COALESCE(df.path, '·'), COALESCE(dn.qualified_name, '·'), COALESCE(dn.start_byte, -1)
   FROM edges e
   JOIN files sf ON sf.id = e.file_id
@@ -43,7 +43,7 @@ SELECT 'EDGE', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte,
   LEFT JOIN files df ON df.id = dn.file_id
  WHERE sf.worktree = ?`, `
 SELECT 'CAND', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte, -1),
-       e.kind, e.dst_name, e.dst_recv, e.line,
+       e.kind, e.dst_name, e.dst_recv, e.line, e.start_byte, e.syntax,
        cf.path, cn.qualified_name, cn.start_byte,
        printf('%.4f', ec.confidence), ec.method
   FROM edge_candidates ec
@@ -333,6 +333,42 @@ func TestResolveIncrementalDirectVsFull(t *testing.T) {
 	wantFull := resolveSignature(t, fromScratch(t, wt), wt)
 	if gotInc != wantFull {
 		t.Fatalf("direct incremental differs from full\n--- incremental ---\n%s\n--- full ---\n%s", gotInc, wantFull)
+	}
+}
+
+// Keep the full-index Go lookups and incremental SQL in lockstep. Mixing
+// the language fixtures also exercises collisions across language families.
+// Force all files into the incremental scope, without changing node IDs.
+func TestFixtureResolutionParity(t *testing.T) {
+	ctx := t.Context()
+	e, wt := newTestEngine(t), t.TempDir()
+	src := FSSource{Root: filepath.Join("..", "integration", "testdata")}
+	if err := e.Reconcile(ctx, wt, src); err != nil {
+		t.Fatal(err)
+	}
+	files, err := e.indexedFiles(ctx, wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Fatal("no language fixtures indexed")
+	}
+	paths := make([]string, 0, len(files))
+	for path := range files {
+		paths = append(paths, path)
+	}
+	full := resolveSignature(t, e, wt)
+	if err := e.ResolveIncremental(ctx, wt, paths, dirtyState{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if inc := resolveSignature(t, e, wt); inc != full {
+		want, got := strings.Split(full, "\n"), strings.Split(inc, "\n")
+		for i := range min(len(want), len(got)) {
+			if want[i] != got[i] {
+				t.Fatalf("first difference at %d\nfull: %s\ninc:  %s", i, want[i], got[i])
+			}
+		}
+		t.Fatalf("different row counts: full %d, incremental %d", len(want), len(got))
 	}
 }
 

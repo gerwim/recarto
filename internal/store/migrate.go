@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 32
+const schemaVersion = 38
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -736,6 +736,117 @@ CREATE TABLE IF NOT EXISTS issue_occurrences (
 CREATE INDEX IF NOT EXISTS idx_issue_occurrences_issue
   ON issue_occurrences(issue_id);
 `},
+	// v33: preserve reference syntax, method dispatch and the
+	// visibility of local functions at each call's byte offset.
+	// Rebuild derived data once: existing languages have new extraction rules
+	// and a worktree's freshness token cannot see newly supported languages.
+	{run: func(ctx context.Context, c Conn) error {
+		const intFlag = "INTEGER NOT NULL DEFAULT 0"
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "dispatch", "TEXT NOT NULL DEFAULT ''"},
+			{"nodes", "local_start_byte", intFlag}, {"nodes", "local_end_byte", intFlag},
+			{"edges", "syntax", "TEXT NOT NULL DEFAULT ''"}, {"edges", "start_byte", intFlag},
+		}); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_nodes_local
+			ON nodes(file_id, name) WHERE local_end_byte > 0`); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v34: keep the target index sparse. The composite binding index
+	// also handles by-file deletes. Keep each candidate in a single tree.
+	{sql: `
+DROP INDEX IF EXISTS idx_edges_dst;
+CREATE INDEX idx_edges_dst ON edges(dst_node_id) WHERE dst_node_id IS NOT NULL;
+DROP INDEX IF EXISTS idx_type_bindings_file;
+DROP INDEX IF EXISTS idx_type_bindings_name;
+CREATE INDEX IF NOT EXISTS idx_nodes_dotted ON nodes(qualified_name) WHERE instr(name,'.') > 0;
+CREATE TABLE candidates_v34 (
+  edge_id     TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+  dst_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  confidence  REAL NOT NULL DEFAULT 0,
+  method      TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (edge_id, dst_node_id)
+) WITHOUT ROWID;
+INSERT INTO candidates_v34 SELECT edge_id, dst_node_id, confidence, method FROM edge_candidates;
+DROP TABLE edge_candidates;
+ALTER TABLE candidates_v34 RENAME TO edge_candidates;
+CREATE INDEX idx_edge_candidates_dst ON edge_candidates(dst_node_id);
+`},
+	// v35: the stemmed index also covers declaration, path and doc words.
+	// Older rows cannot recover documentation without reading source.
+	// Rebuild the derived graph once, retaining the memory and edit history.
+	{sql: `
+DROP TABLE IF EXISTS nodes_fts_stem;
+CREATE VIRTUAL TABLE nodes_fts_stem USING fts5(
+  node_id UNINDEXED, name, qualified_name, declaration, location, documentation,
+  tokenize = 'porter unicode61'
+);
+`, run: wipeCodeGraph},
+	// v36: multiple processes can edit a memory in the same millisecond.
+	// Invalidate derived vectors by content, and provide a revision for
+	// readers that retain a snapshot. Recall counters do not affect it.
+	{sql: `
+DELETE FROM memory_vectors;
+CREATE TABLE IF NOT EXISTS memory_vector_state (
+  id       INTEGER PRIMARY KEY CHECK (id = 1),
+  revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO memory_vector_state(id, revision) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS memory_vector_insert AFTER INSERT ON memories BEGIN
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_vector_delete AFTER DELETE ON memories BEGIN
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_vector_update
+AFTER UPDATE OF id, title, body, updated_at, kind, status ON memories BEGIN
+  DELETE FROM memory_vectors WHERE memory_id=OLD.id
+    AND (OLD.title IS NOT NEW.title OR OLD.body IS NOT NEW.body);
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+`},
+	// v37: only notes shortlisted for contextual reranking need a
+	// second vector. Share the static vector's lifetime and edit guards.
+	{run: func(ctx context.Context, c Conn) error {
+		return ensureColumns(ctx, c, []migrationColumn{
+			{"memory_vectors", "context_model", "TEXT"},
+			{"memory_vectors", "context_vec", "BLOB"},
+		})
+	}},
+	// v38: diagnosis is part of a bug's lexical and semantic document.
+	{sql: `
+CREATE TRIGGER IF NOT EXISTS memory_vector_bug AFTER UPDATE OF extra,kind ON memories
+WHEN CASE WHEN OLD.kind='bug' THEN OLD.extra ELSE '{}' END
+  IS NOT CASE WHEN NEW.kind='bug' THEN NEW.extra ELSE '{}' END
+BEGIN
+  DELETE FROM memory_vectors WHERE memory_id=OLD.id;
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+`, run: migrateBugSearch},
+}
+
+type migrationColumn struct{ table, name, def string }
+
+// Additive migrations may be replayed after a version rollback. All
+// identifiers and type declarations here come from the migration list.
+func ensureColumns(ctx context.Context, c Conn, columns []migrationColumn) error {
+	for _, col := range columns {
+		var exists bool
+		if err := c.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)", col.table, col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := c.ExecContext(ctx, "ALTER TABLE "+col.table+" ADD COLUMN "+col.name+" "+col.def); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // wipeCodeGraph runs inside the migration's transaction, rebuilding the code

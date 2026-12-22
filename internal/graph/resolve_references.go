@@ -1,0 +1,138 @@
+package graph
+
+import (
+	"context"
+
+	"github.com/gerwim/recarto/internal/store"
+)
+
+// resolveNonCallEdges binds non-call references within the language family.
+func resolveNonCallEdges(ctx context.Context, c store.Conn, worktree string) error {
+	return resolveReferences(ctx, c, worktree, `file_id IN (SELECT id FROM files WHERE worktree = ?)`, worktree)
+}
+
+// A closer definition can appear without removing the old one. Re-evaluate
+// even previously resolved references, updating only changed targets. Leave
+// structural contains edges (empty dst_name) intact. Python uses module
+// lookup for qualified imports and bases.
+func resolveReferences(ctx context.Context, c store.Conn, worktree, scope string, args ...any) error {
+	if _, err := c.ExecContext(ctx, `
+WITH targets AS MATERIALIZED (
+  SELECT id, (`+nonCallTarget+`) AS target
+    FROM edges
+   WHERE dst_name <> '' AND kind <> 'calls'
+     AND (kind <> 'imports' OR file_id NOT IN (SELECT id FROM files WHERE language='csharp'))
+     AND (dst_recv = '' OR file_id NOT IN (SELECT id FROM files WHERE language = 'python'))
+     AND `+scope+`
+)
+UPDATE edges SET dst_node_id = t.target FROM targets t
+ WHERE edges.id = t.id AND edges.dst_node_id IS NOT t.target`, append([]any{worktree}, args...)...); err != nil {
+		return err
+	}
+	if err := resolveCSharpImports(ctx, c, worktree, scope, args...); err != nil {
+		return err
+	}
+	return resolvePythonModules(ctx, c, worktree, scope, args...)
+}
+
+// A C# namespace often has hundreds of declarations, one per file, and
+// just as many using directives. Rank the locations once per distinct
+// import in scope. This preserves the usual preference for the same file,
+// then the same top-level directory, then stable source order.
+func resolveCSharpImports(ctx context.Context, c store.Conn, worktree, scope string, args ...any) error {
+	_, err := c.ExecContext(ctx, `
+WITH imports AS MATERIALIZED (
+  SELECT e.id, e.file_id, e.dst_name, substr(f.path, 1, instr(f.path, '/')) AS dir
+    FROM (SELECT id, file_id, dst_name FROM edges WHERE kind='imports' AND `+scope+`) e
+    JOIN files f ON f.id=e.file_id
+   WHERE f.language='csharp'
+), declarations AS (
+  SELECT i.dst_name, n.id, n.file_id, n.start_byte, f.path, substr(f.path, 1, instr(f.path, '/')) AS dir
+    FROM (SELECT DISTINCT dst_name FROM imports) i
+    CROSS JOIN nodes n ON n.name=i.dst_name OR n.qualified_name=i.dst_name
+    JOIN files f ON f.id=n.file_id
+   WHERE f.worktree=? AND f.language='csharp'
+     AND n.kind IN ('namespace','class','interface','struct','record','delegate','enum')
+), ranked AS MATERIALIZED (
+  SELECT *,
+         row_number() OVER (PARTITION BY dst_name, file_id ORDER BY start_byte, id) AS in_file,
+         row_number() OVER (PARTITION BY dst_name, dir ORDER BY path, start_byte, id) AS in_dir,
+         row_number() OVER (PARTITION BY dst_name ORDER BY path, start_byte, id) AS anywhere
+    FROM declarations
+), targets AS MATERIALIZED (
+  SELECT i.id, coalesce(local.id, nearby.id, other.id) AS target
+    FROM imports i
+    LEFT JOIN ranked local ON local.dst_name=i.dst_name AND local.file_id=i.file_id AND local.in_file=1
+    LEFT JOIN ranked nearby ON nearby.dst_name=i.dst_name AND nearby.dir=i.dir AND nearby.in_dir=1
+    LEFT JOIN ranked other ON other.dst_name=i.dst_name AND other.anywhere=1
+)
+UPDATE edges SET dst_node_id=t.target FROM targets t
+ WHERE edges.id=t.id AND edges.dst_node_id IS NOT t.target`, append(args, worktree)...)
+	return err
+}
+
+// These expressions use internal column names. A dotted type must match an
+// exact, case-sensitive suffix on a segment boundary. SQL LIKE would treat
+// underscores as wildcards and fold ASCII case in otherwise distinct names.
+func qualifiedSuffixSQL(column, suffix string) string {
+	return `substr('.' || ` + column + `, -length('.' || ` + suffix + `)) = '.' || ` + suffix
+}
+
+// SQLite has no reverse search. Trim every non-dot character that occurs
+// in the name from its right to locate the final segment for the index seek.
+func leafSQL(column string) string {
+	return `substr(` + column + `, length(rtrim(` + column + `, replace(` + column + `,'.',''))) + 1)`
+}
+
+// nonCallTarget picks a non-call edge's target (the worktree is its one bound
+// parameter): a node named dst_name in the edge's language family, preferring
+// the edge's own file, its top-level directory, then a stable order. An extends
+// edge never targets its own class. Python imports and bases that name their
+// module in dst_recv are handled by resolvePythonModules;
+// the rest of Python's imports name a module (`import json`), which is no node,
+// and its bases only a class (`class L(list)` is not BaseFinder.list).
+//
+// Pin the lookup order. Without planner statistics the alternative is to
+// enumerate every file and every node once per reference. Start with the
+// source language, seek on the two name indexes, then check target files.
+var nonCallTarget = `
+  SELECT n.id
+    FROM files ef
+    CROSS JOIN nodes n
+    CROSS JOIN files f ON f.id = n.file_id
+   WHERE ef.id = edges.file_id AND f.worktree = ?
+     AND (n.name = edges.dst_name OR n.qualified_name = edges.dst_name
+          OR (edges.kind = 'annotates' AND ef.language = 'csharp' AND n.name = edges.dst_name || 'Attribute'))
+     AND (n.local_end_byte = 0 OR (n.file_id = edges.file_id
+          AND edges.start_byte >= n.local_start_byte AND edges.start_byte < n.local_end_byte))
+     AND ` + familySQL("ef.language", "f.language") + `
+     AND NOT (edges.kind IN ` + typeEdgeKinds + ` AND (n.id IS edges.src_node_id
+              OR n.kind NOT IN ('class','interface','struct','record','trait','type','enum')))
+     AND (ef.language <> 'rust' OR CASE edges.kind
+          WHEN 'imports' THEN n.kind NOT IN ('impl','method')
+          WHEN 'extends' THEN n.kind='trait'
+          WHEN 'references' THEN edges.syntax <> 'macro' OR (n.kind='macro' AND n.dispatch='')
+          WHEN 'annotates' THEN CASE WHEN edges.syntax='derive' THEN n.kind='trait' OR n.dispatch='derive'
+                                    ELSE n.dispatch='attribute' END
+          ELSE 1 END)
+     AND (edges.kind <> 'annotates' OR CASE ef.language
+          WHEN 'csharp' THEN n.kind = 'class'
+          WHEN 'php' THEN n.kind = 'class'
+          WHEN 'java' THEN n.kind IN ('interface','class')
+          WHEN 'kotlin' THEN n.kind IN ('interface','class')
+          WHEN 'scala' THEN n.kind IN ('interface','class')
+          ELSE 1 END)
+     AND (ef.language <> 'csharp' OR edges.kind NOT IN ('extends','annotates') OR edges.dst_recv = ''
+          OR ` + qualifiedSuffixSQL("n.qualified_name", "edges.dst_recv || '.' || n.name") + `)
+     AND NOT (ef.language = 'python' AND (edges.kind = 'imports' OR (edges.kind = 'extends' AND n.kind <> 'class')))
+   ORDER BY
+     CASE WHEN ef.language='csharp' AND edges.kind='annotates' AND n.name <> edges.dst_name THEN 0 ELSE 1 END,
+     CASE WHEN f.id = edges.file_id THEN 0 ELSE 1 END,
+     -- same top-level directory next. instr(path,'/')=0 for a root-level file, and
+     -- substr(s,1,0)='' in SQLite, so two root-level files compare equal here —
+     -- correct "same directory" semantics.
+     CASE WHEN substr(f.path,1,instr(f.path,'/')) = substr(ef.path,1,instr(ef.path,'/'))
+          THEN 0 ELSE 1 END,
+     -- Stable tiebreak (see the call-edge denormalize): reproducible across indexes.
+     f.path, n.start_byte, n.id
+   LIMIT 1`

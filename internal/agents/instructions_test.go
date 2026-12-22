@@ -48,8 +48,8 @@ func TestInstructionsExplainJustInTimeAnchoring(t *testing.T) {
 }
 
 func TestInstructionsFitBudget(t *testing.T) {
-	if n := len(recartoBlockBegin + "\n" + Instructions(nil) + "\n" + recartoBlockEnd); n > 2500 {
-		t.Errorf("instructions block is %d characters with every feature on, want at most 2500", n)
+	if n := len(recartoBlockBegin + "\n" + Instructions(nil) + "\n" + recartoBlockEnd); n > 1550 {
+		t.Errorf("instructions block is %d characters with every feature on, want at most 1550", n)
 	}
 }
 
@@ -76,6 +76,7 @@ var (
 		"get_memory", "list_memory", "complete_todo", "forget_memory", "rate_memory",
 	}
 	graphNames = []string{
+		"get_task_context", "analyze_impact",
 		"search_graph", "trace_call_path", "get_architecture", "query_graph",
 		"search_content", "get_code_snippet", "get_file_outline",
 		"find_implementations", "find_annotated", "find_references", "get_graph_delta",

@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/ledger"
@@ -17,116 +15,134 @@ import (
 // an error); only genuine faults (stale byte range, vanished file) return an error.
 type SnippetResult struct {
 	Found         bool
+	Truncated     bool
 	Path          string // repo-relative file of the returned definition ("" on a miss)
 	StartLine     int
 	EndLine       int
 	QualifiedName string
 	Snippet       string
+	Usage         SnippetUsage `json:"-"`
 }
 
-// SnippetCandidate locates one definition that matched a file-less snippet lookup
-// when the bare name is ambiguous, so the caller can disambiguate by re-querying
-// with the qualified name (or by supplying the file).
+// SnippetCandidate identifies one definition. The ref also distinguishes
+// overloads that share a name, file and starting line.
 type SnippetCandidate struct {
 	Path          string
 	StartLine     int
 	Kind          string
 	QualifiedName string
+	Ref           string
+
+	startByte, endByte, endLine int
+	id, fileHash                string
 }
 
-// maxSnippetCandidates caps the disambiguation list so a very common name cannot
-// blow the token budget; the count reported to the caller is the true total.
 const maxSnippetCandidates = 25
 
-// nameMatchCond is the condition on nodes n under which get_code_snippet, find_references and trace_call_path resolve a symbol: its bare name, its qualified name, or a qualified name ending in "."+symbol. Arguments: symbol, symbol, nameSuffix(symbol).
-const nameMatchCond = `(n.name = ? OR n.qualified_name = ? OR n.qualified_name LIKE ?)`
-
-// nameSuffix is nameMatchCond's LIKE argument. It is armed only for a dotted input so a bare name never runs a broad LIKE; "\x00" never matches.
-func nameSuffix(symbol string) string {
-	if strings.Contains(symbol, ".") {
-		return "%." + symbol
+// Nodes can keep their IDs across edits. Bind the ID to the indexed file
+// version, and check the full file hash again before using any byte offsets.
+func symbolRef(id, hash string) string {
+	if id == "" || len(hash) < 16 {
+		return ""
 	}
-	return "\x00"
+	return "ref:" + id + "@" + hash[:16]
 }
 
-// SnippetByName resolves a symbol when the file is unknown — the common case
-// right after a search returns a name. It matches name or qualified_name across
-// the worktree: exactly one definition returns its source (Found=true, no
-// candidates); several return Found=false with the candidate definitions so the
-// caller can disambiguate (a qualified name usually resolves uniquely); zero
-// return Found=false with no candidates. This removes the search→snippet
-// round-trip and the wrong-path errors of having to know the file first.
+// For a reference, route by ID even if the file changed. The actual lookup
+// can then explain why the caller needs to refresh the reference.
+func snippetMatch(path, symbol string) (string, []any) {
+	cond, args := literalSymbol(symbol)
+	if rest, ok := strings.CutPrefix(symbol, "ref:"); ok {
+		id, _, _ := strings.Cut(rest, "@")
+		cond, args = "n.id = ?", []any{id}
+	}
+	if path != "" {
+		cond += " AND f.path = ?"
+		args = append(args, path)
+	}
+	return cond, args
+}
+
+// SnippetByName resolves a name or versioned reference across the worktree.
 func (e *Engine) SnippetByName(ctx context.Context, worktree, symbol string) (SnippetResult, []SnippetCandidate, error) {
+	return e.LookupSnippet(ctx, worktree, "", symbol)
+}
+
+// LookupSnippet reads and accounts for one complete CLI or engine result.
+func (e *Engine) LookupSnippet(ctx context.Context, worktree, path, symbol string) (SnippetResult, []SnippetCandidate, error) {
+	res, candidates, err := e.ReadSnippet(ctx, worktree, path, symbol)
+	if err == nil && res.Found {
+		RecordSnippets(ctx, res.Usage)
+	}
+	return res, candidates, err
+}
+
+// ReadSnippet keeps byte ranges from one database snapshot. Callers that
+// paginate or batch should record only the snippets they actually deliver.
+func (e *Engine) ReadSnippet(ctx context.Context, worktree, path, symbol string) (SnippetResult, []SnippetCandidate, error) {
+	cands, truncated, err := definitions(ctx, e.st.DB, worktree, path, symbol)
+	if err != nil || len(cands) == 0 || truncated || (len(cands) > 1 && !isOverloadSet(cands)) {
+		return SnippetResult{Truncated: truncated}, cands, err
+	}
+	res, err := e.readDefinitions(ctx, worktree, cands)
+	return res, nil, err
+}
+
+// definitions is shared by snippets and impact analysis. A truncated set can
+// only be returned for disambiguation, never used as a complete root set.
+func definitions(ctx context.Context, db store.Conn, worktree, path, symbol string) ([]SnippetCandidate, bool, error) {
 	symbol = canonicalSymbol(symbol)
-	// A dotted input like "A.Run" (Type.Method without the namespace) is matched as
-	// a suffix of the fully qualified name — mirroring trace's nodesByName — so an
-	// identifier an LLM copied out of `graph callees`/`callers` resolves here too
-	// instead of falsely missing and forcing a whole-file read. The suffix is only
-	// armed when the input contains a dot, so a bare name never triggers a broad
-	// LIKE; an exact qualified_name match is flagged and preferred over loose hits.
-	suffix := nameSuffix(symbol)
-	rows, err := e.st.DB.QueryContext(ctx, `
-SELECT f.path, n.start_line, n.kind, n.qualified_name, (n.qualified_name = ?) AS exact
+	cond, args := snippetMatch(path, symbol)
+	args = append([]any{symbol, worktree}, args...)
+	rows, err := db.QueryContext(ctx, `
+SELECT f.path, n.start_line, n.kind, n.qualified_name, n.start_byte, n.end_byte,
+       n.end_line, f.content_hash, n.id, (n.qualified_name = ?) AS exact
   FROM nodes n JOIN files f ON f.id = n.file_id
- WHERE f.worktree = ? AND `+nameMatchCond+`
- ORDER BY exact DESC, f.path, n.start_line
- LIMIT ?`, symbol, worktree, symbol, symbol, suffix, maxSnippetCandidates+1)
+ WHERE f.worktree = ? AND `+cond+`
+ ORDER BY exact DESC, f.path, `+nodeOrderSQL+` LIMIT ?`, append(args, maxSnippetCandidates+1)...)
 	if err != nil {
-		return SnippetResult{}, nil, err
+		return nil, false, err
 	}
 	var cands []SnippetCandidate
 	var qualified bool
 	for rows.Next() {
 		var c SnippetCandidate
 		var exact bool
-		if err := rows.Scan(&c.Path, &c.StartLine, &c.Kind, &c.QualifiedName, &exact); err != nil {
+		if err := rows.Scan(&c.Path, &c.StartLine, &c.Kind, &c.QualifiedName, &c.startByte,
+			&c.endByte, &c.endLine, &c.fileHash, &c.id, &exact); err != nil {
 			rows.Close()
-			return SnippetResult{}, nil, err
-		}
-		if exact && !qualified {
-			// First exact qualified-name hit: a precise query. Discard looser
-			// same-bare-name / suffix matches and keep only the exact one(s).
-			qualified = true
-			cands = cands[:0]
+			return nil, false, err
 		}
 		if qualified && !exact {
-			continue
+			break // exact matches sort first and win over suffixes
 		}
+		qualified = exact
+		c.Ref = symbolRef(c.id, c.fileHash)
 		cands = append(cands, c)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return SnippetResult{}, nil, err
+		return nil, false, err
 	}
-	cands = collapseOwnedConstructors(cands)
-	switch {
-	case len(cands) == 0:
-		return SnippetResult{Found: false}, nil, nil
-	case len(cands) == 1:
-		res, err := e.Snippet(ctx, worktree, cands[0].Path, symbol)
-		return res, nil, err
-	case isOverloadSet(cands):
-		// Every match is the same logical symbol in one file: an overload set. Neither
-		// a qualified name nor the file can pick one out, so bouncing the caller with
-		// an "ambiguous" prompt is a dead end that forces a whole-file read. The
-		// overloads ARE the answer — return all their bodies so the agent stays in
-		// recarto.
-		return e.overloadSnippet(ctx, worktree, cands)
-	default:
-		return SnippetResult{Found: false}, cands, nil
+	if len(cands) == 0 {
+		return nil, false, nil
 	}
+	if strings.HasPrefix(symbol, "ref:") && cands[0].Ref != symbol {
+		return nil, false, errors.New("graph: stale symbol reference, search again for the current definition")
+	}
+	// A partial list cannot establish that all matches belong to one type.
+	if len(cands) > maxSnippetCandidates {
+		return cands[:maxSnippetCandidates], true, nil
+	}
+	return collapseOwnedConstructors(cands), false, nil
 }
 
 // HasSymbol reports whether worktree's graph holds a symbol the read tools
 // resolve symbol to, within file path when path is not "".
 func (e *Engine) HasSymbol(ctx context.Context, worktree, path, symbol string) (bool, error) {
-	symbol = canonicalSymbol(symbol)
-	args := []any{worktree, symbol, symbol, nameSuffix(symbol)}
-	query := `SELECT 1 FROM nodes n JOIN files f ON f.id = n.file_id WHERE f.worktree = ? AND ` + nameMatchCond
-	if path != "" {
-		query += " AND f.path = ?"
-		args = append(args, path)
-	}
+	cond, args := snippetMatch(path, canonicalSymbol(symbol))
+	args = append([]any{worktree}, args...)
+	query := `SELECT 1 FROM nodes n JOIN files f ON f.id = n.file_id WHERE f.worktree = ? AND ` + cond
 	var one int
 	err := e.st.DB.QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -138,13 +154,18 @@ func (e *Engine) HasSymbol(ctx context.Context, worktree, path, symbol string) (
 // literalSymbol returns the condition on nodes n that n is symbol as written,
 // and its arguments: n's bare name, its qualified name, or, when symbol has a
 // dot, the end of its qualified name after a dot (Type.Method). Names compare
-// byte for byte, so case counts and _ and % are plain characters, unlike
-// get_code_snippet's LIKE: a write routed on a looser match would land in a
-// repo whose symbol anchors never match it back.
+// byte for byte, including case, underscores and percent signs.
 func literalSymbol(symbol string) (cond string, args []any) {
-	if strings.Contains(symbol, ".") {
+	if dot := lastDot(symbol); dot >= 0 {
+		// buildFileGraph appends the declared name to its qualifier. Seek by
+		// the final segment first. Declarations with a dot in the name itself
+		// (notably C# namespaces) live in the small idx_nodes_dotted index.
 		suffix := "." + symbol
-		return `(n.name = ? OR n.qualified_name = ? OR substr(n.qualified_name, -length(?)) = ?)`, []any{symbol, symbol, suffix, suffix}
+		return `(n.name = ? OR n.qualified_name = ?
+			OR (n.name = ? AND substr(n.qualified_name, -length(?)) = ?)
+			OR n.rowid IN (SELECT rowid FROM nodes WHERE instr(name,'.') > 0
+				AND substr(qualified_name, -length(?)) = ?))`,
+			[]any{symbol, symbol, symbol[dot+1:], suffix, suffix, suffix, suffix}
 	}
 	// SQLite's length() stops at a NUL, so a "\x00" sentinel would not stay inert.
 	return `(n.name = ? OR n.qualified_name = ?)`, []any{symbol, symbol}
@@ -214,73 +235,84 @@ func isOverloadSet(cands []SnippetCandidate) bool {
 // overload set cannot blow the token budget.
 const maxOverloadBodies = 10
 
-// overloadSnippet concatenates the source of each overload (same qualified name),
-// each preceded by a "// path:line" header so every body stays individually
-// locatable. The result is Found=true with no candidates: the caller renders the
-// combined snippet exactly like a single hit.
-func (e *Engine) overloadSnippet(ctx context.Context, worktree string, cands []SnippetCandidate) (SnippetResult, []SnippetCandidate, error) {
+// readDefinitions reads the file once for a single definition or a set of
+// overloads. A file edited since indexing may still fit the old byte ranges.
+func (e *Engine) readDefinitions(ctx context.Context, worktree string, cands []SnippetCandidate) (SnippetResult, error) {
+	first := cands[0]
+	content, err := readSourceFile(worktree, first.Path)
+	if err != nil {
+		return SnippetResult{}, err
+	}
+	if sha256hex(content) != first.fileHash {
+		return SnippetResult{}, fmt.Errorf("graph: %s changed since indexing (reindex needed)", first.Path)
+	}
+	res := SnippetResult{Found: true, Path: first.Path, QualifiedName: first.QualifiedName, StartLine: first.StartLine}
 	var b strings.Builder
-	fmt.Fprintf(&b, "// %s — %d overloads\n", cands[0].QualifiedName, len(cands))
-	shown := cands
-	var overflow []SnippetCandidate
-	if len(cands) > maxOverloadBodies {
-		shown, overflow = cands[:maxOverloadBodies], cands[maxOverloadBodies:]
+	if len(cands) > 1 {
+		fmt.Fprintf(&b, "// %s — %d overloads\n", first.QualifiedName, len(cands))
 	}
-	startLine, endLine := 0, 0
-	for i, c := range shown {
-		body, sl, el, err := e.snippetAt(ctx, worktree, c.Path, c.StartLine)
-		if err != nil {
-			return SnippetResult{}, nil, err
+	for i, c := range cands {
+		if i >= maxOverloadBodies {
+			res.Truncated = true
+			fmt.Fprintf(&b, "// … also at %s:%d (%s)\n", c.Path, c.StartLine, c.Ref)
+			continue
 		}
-		if i == 0 {
-			startLine = sl
+		if c.startByte < 0 || c.endByte > len(content) || c.startByte > c.endByte {
+			return SnippetResult{}, fmt.Errorf("graph: stale byte range at %s:%d (reindex needed)", c.Path, c.StartLine)
 		}
-		endLine = el
-		if i > 0 {
-			b.WriteString("\n")
-		}
-		fmt.Fprintf(&b, "// %s:%d\n%s\n", c.Path, sl, body)
-	}
-	for _, c := range overflow {
-		fmt.Fprintf(&b, "// … also at %s:%d\n", c.Path, c.StartLine)
-	}
-	// Tokens saved = the whole file the agent would otherwise have read minus this
-	// combined snippet. isOverloadSet guarantees every overload shares one file, so
-	// reading it once is the correct baseline.
-	if content, err := os.ReadFile(filepath.Join(worktree, filepath.FromSlash(cands[0].Path))); err == nil {
-		if saved := ledger.EstimateTokens(string(content)) - ledger.EstimateTokens(b.String()); saved > 0 {
-			_ = e.led.Incr(ctx, "lifetime", "graph_tokens_saved", int64(saved))
+		res.EndLine = max(res.EndLine, c.endLine)
+		body := content[c.startByte:c.endByte]
+		if len(cands) == 1 {
+			res.Snippet = string(body)
+		} else {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(&b, "// %s:%d\n%s\n", c.Path, c.StartLine, body)
 		}
 	}
-	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
-	return SnippetResult{
-		Found: true, Path: cands[0].Path, StartLine: startLine, EndLine: endLine,
-		QualifiedName: cands[0].QualifiedName, Snippet: b.String(),
-	}, nil, nil
+	if len(cands) > 1 {
+		res.Snippet = b.String()
+	}
+	res.Usage = SnippetUsage{
+		ledger: e.led, path: first.Path, file: ledger.EstimateTokens(string(content)),
+		body: ledger.EstimateTokens(res.Snippet),
+	}
+	return res, nil
 }
 
-// snippetAt returns the exact source of the definition at path:startLine, using
-// its stored byte range. Unlike Snippet (keyed by name, LIMIT 1), it pins a single
-// overload by location so each member of an overload set is individually reachable.
-func (e *Engine) snippetAt(ctx context.Context, worktree, path string, startLine int) (string, int, int, error) {
-	var sb, eb int64
-	var sl, el int
-	err := e.st.DB.QueryRowContext(ctx, `
-SELECT n.start_byte, n.end_byte, n.start_line, n.end_line
-  FROM nodes n JOIN files f ON f.id = n.file_id
- WHERE f.worktree = ? AND f.path = ? AND n.start_line = ?
- LIMIT 1`, worktree, path, startLine).Scan(&sb, &eb, &sl, &el)
-	if err != nil {
-		return "", 0, 0, err
+// SnippetUsage holds only the sizes needed for the savings estimate.
+type SnippetUsage struct {
+	ledger     *ledger.Ledger
+	path       string
+	file, body int
+}
+
+// RecordSnippets compares a batch against one file read per distinct file,
+// even when several requested definitions live in it. Count the complete
+// body once on the first page so continuations cannot inflate the estimate.
+func RecordSnippets(ctx context.Context, delivered ...SnippetUsage) {
+	type source struct {
+		ledger *ledger.Ledger
+		path   string
 	}
-	content, err := os.ReadFile(filepath.Join(worktree, filepath.FromSlash(path)))
-	if err != nil {
-		return "", 0, 0, err
+	savings := make(map[source]int)
+	for _, u := range delivered {
+		if u.ledger == nil {
+			continue
+		}
+		key := source{u.ledger, u.path}
+		if _, ok := savings[key]; !ok {
+			savings[key] = u.file
+		}
+		savings[key] -= u.body
 	}
-	if sb < 0 || eb > int64(len(content)) || sb > eb {
-		return "", 0, 0, fmt.Errorf("graph: stale byte range at %s:%d (reindex needed)", path, startLine)
+	for key, saved := range savings {
+		if saved > 0 {
+			_ = key.ledger.Incr(ctx, "lifetime", "graph_tokens_saved", int64(saved))
+		}
+		_ = key.ledger.Incr(ctx, "lifetime", "graph_queries", 1)
 	}
-	return string(content[sb:eb]), sl, el, nil
 }
 
 // collapseOwnedConstructors drops a constructor candidate when one of the other
@@ -305,17 +337,22 @@ func collapseOwnedConstructors(cands []SnippetCandidate) []SnippetCandidate {
 	}
 	out := cands[:0:0]
 	for _, c := range cands {
-		if c.Kind == "impl" && typeQNs[c.QualifiedName] {
-			continue
+		if !ownedByType(c.Kind, c.QualifiedName, typeQNs) {
+			out = append(out, c)
 		}
-		if c.Kind == "constructor" {
-			if i := lastDot(c.QualifiedName); i >= 0 && typeQNs[c.QualifiedName[:i]] {
-				continue // owned by a type already in the candidate set
-			}
-		}
-		out = append(out, c)
 	}
 	return out
+}
+
+func ownedByType(kind, qualified string, types map[string]bool) bool {
+	switch kind {
+	case "impl":
+		return types[qualified]
+	case "constructor":
+		i := lastDot(qualified)
+		return i >= 0 && types[qualified[:i]]
+	}
+	return false
 }
 
 // typeLikeKinds are declaration kinds that own a constructor sharing their name.
@@ -341,44 +378,8 @@ func lastDot(s string) int {
 	return -1
 }
 
-// Snippet returns the exact source for a symbol (by name or qualified_name) in a
-// file, using its stored byte range. It records the tokens saved vs. reading the
-// whole file into the ledger.
+// Snippet is the file-scoped convenience form for callers expecting one match.
 func (e *Engine) Snippet(ctx context.Context, worktree, path, symbol string) (SnippetResult, error) {
-	symbol = canonicalSymbol(symbol)
-	var sb, eb int64
-	var sl, el int
-	var qn string
-	// Accept a dotted Type.Method suffix as well as the bare name / full qualified
-	// name, so the form resolved by SnippetByName (and by trace) resolves here too.
-	// Exact qualified_name is ordered first so a precise input never loses to a
-	// looser suffix collision within the same file.
-	suffix := nameSuffix(symbol)
-	err := e.st.DB.QueryRowContext(ctx, `
-SELECT n.start_byte, n.end_byte, n.start_line, n.end_line, n.qualified_name
-  FROM nodes n JOIN files f ON f.id = n.file_id
- WHERE f.worktree = ? AND f.path = ? AND `+nameMatchCond+`
- ORDER BY (n.qualified_name = ?) DESC, n.start_byte
- LIMIT 1`, worktree, path, symbol, symbol, suffix, symbol).Scan(&sb, &eb, &sl, &el, &qn)
-	if errors.Is(err, sql.ErrNoRows) {
-		return SnippetResult{Found: false}, nil
-	}
-	if err != nil {
-		return SnippetResult{}, err
-	}
-	content, err := os.ReadFile(filepath.Join(worktree, filepath.FromSlash(path)))
-	if err != nil {
-		return SnippetResult{}, err
-	}
-	if sb < 0 || eb > int64(len(content)) || sb > eb {
-		return SnippetResult{}, fmt.Errorf("graph: stale byte range for %q (reindex needed)", symbol)
-	}
-	snippet := string(content[sb:eb])
-
-	saved := ledger.EstimateTokens(string(content)) - ledger.EstimateTokens(snippet)
-	if saved > 0 {
-		_ = e.led.Incr(ctx, "lifetime", "graph_tokens_saved", int64(saved))
-	}
-	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
-	return SnippetResult{Found: true, Path: path, StartLine: sl, EndLine: el, QualifiedName: qn, Snippet: snippet}, nil
+	res, _, err := e.LookupSnippet(ctx, worktree, path, symbol)
+	return res, err
 }

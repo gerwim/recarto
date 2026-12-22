@@ -96,7 +96,7 @@ func (b *barrierSource) Read(string) ([]byte, error) {
 }
 
 func TestReconcileParsesFilesConcurrently(t *testing.T) {
-	if runtime.NumCPU() < 2 {
+	if min(runtime.NumCPU(), runtime.GOMAXPROCS(0)) < 2 {
 		t.Skip("needs >= 2 CPUs to observe concurrency")
 	}
 	e := newTestEngine(t)

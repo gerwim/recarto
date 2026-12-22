@@ -1,0 +1,5 @@
+{
+  "language": "graphql",
+  "comment": "#",
+  "source_exts": [".graphql", ".gql"]
+}

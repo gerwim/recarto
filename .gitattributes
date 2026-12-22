@@ -1,2 +1,3 @@
 internal/embedding/assets/* binary
+internal/embedding/minilm/assets/* binary
 internal/licenses/*.txt -text

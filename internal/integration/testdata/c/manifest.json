@@ -1,0 +1,5 @@
+{
+  "language": "c",
+  "comment": "//",
+  "source_exts": [".h", ".c"]
+}

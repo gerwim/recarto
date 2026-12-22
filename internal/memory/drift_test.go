@@ -267,26 +267,38 @@ func TestRecallApplies085xDriftDemotion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res.hashes["stale.go"] = "3333333333333333"
-	set, err := e.Recall(ctx, RecallQuery{TaskHint: "shared recall token", Worktree: "/wt", TokenBudget: 100000})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fresh, stale RecallResult
-	for _, r := range set.Results {
-		switch r.Record.Title {
-		case "fresh":
-			fresh = r
-		case "stale":
-			stale = r
+	// The titles and bodies can have different textual relevance. Measure
+	// each note against itself while changing only the second file's hash.
+	q := RecallQuery{TaskHint: "shared recall token", Worktree: "/wt", TokenBudget: 100000}
+	lookup := func() (RecallResult, RecallResult) {
+		t.Helper()
+		set, err := e.Recall(ctx, q)
+		if err != nil {
+			t.Fatal(err)
 		}
+		var fresh, stale RecallResult
+		for _, r := range set.Results {
+			switch r.Record.Title {
+			case "fresh":
+				fresh = r
+			case "stale":
+				stale = r
+			}
+		}
+		if fresh.Record == nil || stale.Record == nil || fresh.Score <= 0 || stale.Score <= 0 {
+			t.Fatalf("expected both scored records, got %+v", set.Results)
+		}
+		return fresh, stale
 	}
-	if fresh.Record == nil || stale.Record == nil {
-		t.Fatalf("expected both results, got %d", len(set.Results))
+	control, before := lookup()
+	res.hashes["stale.go"] = "3333333333333333"
+	fresh, stale := lookup()
+	if fresh.Score != control.Score {
+		t.Fatalf("unchanged record's score changed from %f to %f", control.Score, fresh.Score)
 	}
-	ratio := stale.Score / fresh.Score
+	ratio := stale.Score / before.Score
 	if math.Abs(ratio-0.85) > 1e-6 {
-		t.Fatalf("score ratio = %.6f, want 0.85 (fresh=%.6f stale=%.6f)", ratio, fresh.Score, stale.Score)
+		t.Fatalf("score ratio = %.6f, want 0.85 (before=%f after=%f)", ratio, before.Score, stale.Score)
 	}
 	if !strings.Contains(stale.Caveat(), "anchored code changed since last verified: stale.go") {
 		t.Fatalf("unexpected drift caveat: %q", stale.Caveat())

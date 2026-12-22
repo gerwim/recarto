@@ -58,7 +58,7 @@ func TestReindexFileIncrementalKeepsUnrelatedCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.ReindexFileIncremental(ctx, wt, "a.go", content, info.ModTime().UnixMilli(), info.Size()); err != nil {
+	if err := e.ReindexFileIncremental(ctx, wt, "a.go", content, info.ModTime().UnixNano(), info.Size()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -133,7 +133,7 @@ func TestReindexFileIncrementalRescopesOnExtendsChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.ReindexFileIncremental(ctx, wt, "i.cs", next, info.ModTime().UnixMilli(), info.Size()); err != nil {
+	if err := e.ReindexFileIncremental(ctx, wt, "i.cs", next, info.ModTime().UnixNano(), info.Size()); err != nil {
 		t.Fatal(err)
 	}
 

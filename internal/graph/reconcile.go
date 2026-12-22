@@ -2,7 +2,6 @@ package graph
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"io/fs"
 	"path/filepath"
@@ -43,9 +42,6 @@ type parsedFile struct {
 	listed      listedVersion
 }
 
-// Reconcile makes the worktree's graph match src: it (re)indexes new and changed
-// files (mtime/size pre-check, then content-hash confirm), deletes removed files,
-// and resolves name references. Unchanged files are skipped cheaply.
 // graphTokenKey prefixes the meta key holding a worktree's freshness token.
 const graphTokenKey = "graph_token:"
 
@@ -81,11 +77,11 @@ func (e *Engine) markBeforeWrites(ctx context.Context, worktree string, writes, 
 }
 
 // resolvePending reports whether worktree has an interrupted reconcile to finish.
-func (e *Engine) resolvePending(ctx context.Context, worktree string) bool {
-	var v string
-	_ = e.st.DB.QueryRowContext(ctx,
-		`SELECT value FROM meta WHERE key=?`, resolvePendingKey(worktree)).Scan(&v)
-	return v != ""
+func (e *Engine) resolvePending(ctx context.Context, worktree string) (bool, error) {
+	var pending bool
+	err := e.st.DB.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM meta WHERE key=? AND value <> '')`, resolvePendingKey(worktree)).Scan(&pending)
+	return pending, err
 }
 
 func (e *Engine) setResolvePending(ctx context.Context, worktree string) error {
@@ -136,7 +132,7 @@ func (e *Engine) indexedFiles(ctx context.Context, worktree string) (map[string]
 // worklistOf splits entries into the files that may have changed since they
 // were indexed, and returns the listed paths. A file with a pending edit is
 // read even when its stat matches: the edit may have kept its size and its
-// mtime to the millisecond.
+// mtime at the filesystem's precision.
 func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[string][]pendingEdit) (worklist []FileEntry, seen map[string]bool) {
 	// A cheap mtime/size pre-check: the worklist is reported as the progress
 	// total, and reading + hashing happens in pass 2.
@@ -219,6 +215,24 @@ func (e *Engine) absentAt(worktree, path string, edits []pendingEdit, listedAt i
 	return listedAt, nil
 }
 
+// changedPaths includes new and modified files and any previously indexed
+// paths that disappeared from the listing.
+func changedPaths(worklist []FileEntry, have map[string]indexedFile, seen map[string]bool) []string {
+	paths := make([]string, 0, len(worklist))
+	for _, fe := range worklist {
+		paths = append(paths, fe.Path)
+	}
+	for path := range have {
+		if !seen[path] {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+// Reconcile makes the worktree's graph match src: it (re)indexes new and changed
+// files (mtime/size pre-check, then content-hash confirm), deletes removed files,
+// and resolves name references. Unchanged files are skipped cheaply.
 func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opts ...ReconcileOption) error {
 	var o reconcileOptions
 	o.resolve(opts)
@@ -227,7 +241,10 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	// indexes are physically missing (aborted bulk load, possibly under an older
 	// binary that wrote no marker), or an explicit WithForce all force the
 	// rebuild-indexes + full-resolve path below even when no file changed.
-	marked := e.resolvePending(ctx, worktree)
+	marked, err := e.resolvePending(ctx, worktree)
+	if err != nil {
+		return err
+	}
 	pending := o.force || marked || e.graphIndexesMissing(ctx)
 
 	listedAt := e.clk.Now().UnixNano()
@@ -246,85 +263,30 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	}
 	worklist, seen := worklistOf(entries, have, edits)
 
-	// The dirty set drives incremental resolve: the paths this reconcile rewrites
-	// (worklist) plus the paths it deletes. A reconcile over an already-indexed
-	// worktree (have non-empty) that touches only a bounded number of files can
-	// re-resolve just the affected edges instead of the whole worktree (see
-	// ResolveIncremental); a first index, or a sweeping change, takes the full path.
-	dirtyPaths := make([]string, 0, len(worklist))
-	for _, fe := range worklist {
-		dirtyPaths = append(dirtyPaths, fe.Path)
-	}
-	deletions := 0
-	for p := range have {
-		if !seen[p] {
-			dirtyPaths = append(dirtyPaths, p)
-			deletions++
-		}
-	}
-	// Incremental resolve trusts the store's existing resolution as its baseline;
-	// a pending recovery means that baseline is incomplete (Resolve nulls call
-	// edges before rebuilding them), so recovery always takes the full path.
-	incremental := !pending && len(have) > 0 && len(dirtyPaths) > 0 && len(dirtyPaths) <= maxIncrementalDirty
-	// Pre-edit signals, captured BEFORE the rewrite deletes the old rows: the name
-	// sequences of a dirty file (so a removed/renamed symbol still re-resolves the
-	// edges that pointed at it), the targets of the bases the rewrite re-creates or
-	// unlinks (so a call inherited through one that moves re-resolves too), and its
-	// `extends` edges (so structureChanged can re-scope a changed base's methods or
-	// resolve fully — see ResolveIncremental).
-	var old dirtyState
-	var oldExtends map[string]struct{}
-	if incremental {
-		var err error
-		if old, err = e.captureDirty(ctx, worktree, dirtyPaths); err != nil {
-			return err
-		}
-		if oldExtends, err = e.extendsSigForPaths(ctx, worktree, dirtyPaths); err != nil {
+	// Only small updates to a complete index have a trustworthy baseline.
+	// Capture names and inheritance before writing or deleting any files.
+	dirty := changedPaths(worklist, have, seen)
+	var before dirtyState
+	if !pending && len(have) != 0 && len(dirty) != 0 && len(dirty) <= maxIncrementalDirty {
+		before, err = e.captureDirty(ctx, worktree, dirty)
+		if err != nil {
 			return err
 		}
 	}
 
-	// Pass 2: read + parse worklist files concurrently (tree-sitter parsing is
-	// CPU-bound and embarrassingly parallel), then write the extracted graph in
-	// serialized batches. A worker pool feeds a single writer, since SQLite has one
-	// writer; this keeps every core busy parsing while the lock is held only for
-	// inserts. mutated records whether the graph actually changed (so an unchanged
-	// worktree can skip the expensive Resolve pass).
-	// A fresh index of a large repo bulk-writes ~1M rows. Dropping the secondary
-	// indexes first and rebuilding them once over the finished tables (below, before
-	// Resolve) avoids per-row index maintenance across all those inserts — ~40%
-	// faster writes / ~12% faster first index on graphql-platform. Gated to a true
-	// first index (no rows yet) of a large repo, so incremental reindexes — which
-	// would pay a full rebuild to touch a few files — keep maintaining indexes inline.
 	// Set the pending marker durably BEFORE the first destructive step (the bulk
 	// index drop, or the first batch write inside indexWorklist), so an abort at
 	// any later point is detectable next run. A worklist of only-touched files
 	// that all skip on content hash still pays the marker (it is cleared, without
 	// a resolve, at the end); actual mutation cannot be known before parsing.
-	willMutate := len(worklist) > 0 || deletions > 0
+	willMutate := len(dirty) > 0
 	// A forced run or an index rebuild rewrites the resolution even when no file changed, so it marks too.
 	if err := e.markBeforeWrites(ctx, worktree, willMutate || pending, marked); err != nil {
 		return err
 	}
 
-	// Bulk-load only when the WHOLE store is empty, not just this worktree: the
-	// secondary indexes are shared by every worktree in the per-repo store, so
-	// dropping them during the first index of an ADDITIONAL worktree would make
-	// every other worktree's queries full-scan for the entire run — and the
-	// rebuild would pay for all worktrees' rows, not just this one's. (The ~40%
-	// write win was measured on a truly empty store.)
-	storeEmpty := false
-	if len(have) == 0 {
-		var one int
-		storeEmpty = errors.Is(
-			e.st.DB.QueryRowContext(ctx, `SELECT 1 FROM files LIMIT 1`).Scan(&one),
-			sql.ErrNoRows)
-	}
-	bulkLoad := storeEmpty && len(worklist) > bulkLoadMinFiles
-	if bulkLoad {
-		if err := e.dropGraphSecondaryIndexes(ctx); err != nil {
-			return err
-		}
+	if err := e.prepareBulkLoad(ctx, len(have), len(worklist)); err != nil {
+		return err
 	}
 
 	o.progress.Start(len(worklist))
@@ -360,34 +322,7 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 		if err := e.createGraphSecondaryIndexes(ctx); err != nil {
 			return err
 		}
-		// Incremental resolve is exact while a dirty file's interface/base structure
-		// is unchanged (ResolveIncremental); a changed non-Python `extends` edge
-		// re-scopes the dispatch through that class by its methods (structureChanged's
-		// derived), and a changed Python base or a Python module others name resolves
-		// fully.
-		useIncremental := incremental
-		var derived []string
-		if useIncremental {
-			newExtends, err := e.extendsSigForPaths(ctx, worktree, dirtyPaths)
-			if err != nil {
-				return err
-			}
-			full, d, err := e.structureChanged(ctx, worktree, oldExtends, newExtends)
-			if err != nil {
-				return err
-			}
-			useIncremental, derived = !full, d
-		}
-		if useIncremental {
-			// The incremental path has no sub-phases of its own; announce the base
-			// "resolving references" label so observers (progress bar, MCP freshness
-			// hint, the crash-safety cancel hook) still see the resolve stage begin.
-			// A full Resolve emits the base label (and its sub-phases) itself.
-			o.progress.Phase("resolving references")
-			if err := e.ResolveIncremental(ctx, worktree, dirtyPaths, old, derived); err != nil {
-				return err
-			}
-		} else if err := e.Resolve(ctx, worktree, o.progress); err != nil {
+		if err := e.resolveChanges(ctx, worktree, before, o.progress); err != nil {
 			return err
 		}
 	}
@@ -464,13 +399,15 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		// Build the full graph here, in the parse worker, so the serial writer only
 		// binds and inserts (graph construction is otherwise the writer's CPU floor).
 		return outcome{pf: parsedFile{
-			path: fe.Path, lang: lang, graph: buildFileGraph(content, res),
-			hash: hash, anchorHash: NormalizedFileHash(content), mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
+			path: fe.Path, lang: res.Language, graph: buildFileGraph(content, res),
+			hash: hash, anchorHash: anchorHashFor(content, hash), mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
 			listed: listed,
 		}}
 	}
 
-	nworkers := max(1, min(runtime.NumCPU(), len(worklist)))
+	// Tree-sitter runs in C, outside the Go scheduler. Bound the worker
+	// count by the runtime CPU budget too, including Linux cgroup quotas.
+	nworkers := max(1, min(runtime.GOMAXPROCS(0), runtime.NumCPU(), len(worklist)))
 
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -516,28 +453,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		if len(batch) == 0 {
 			return nil
 		}
-		now := e.clk.Now().UnixMilli()
-		ats, done, err := e.creditBatch(worktree, batch, now)
-		if err != nil {
-			return err
-		}
-		if err := e.st.WriteTx(ctx, func(c store.Conn) error {
-			st, err := prepareWriteStmts(ctx, c)
-			if err != nil {
-				return err
-			}
-			defer st.Close()
-			for i, pf := range batch {
-				if err := e.writeFileGraph(ctx, c, st, worktree, pf.path, pf.lang,
-					pf.graph, pf.hash, pf.anchorHash, pf.mtime, pf.size, stamp{at: ats[i], seen: msOf(pf.readFrom), now: now}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		if err := e.removeEdits(worktree, done); err != nil {
+		if err := e.writeIndexBatch(ctx, worktree, batch); err != nil {
 			return err
 		}
 		sinceCheckpoint += len(batch)
@@ -588,6 +504,37 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	return wrote, e.touchFiles(ctx, worktree, touched)
 }
 
+// writeIndexBatch applies all parsed graphs in one writer transaction. Only
+// after it commits can the corresponding deferred edits be acknowledged.
+func (e *Engine) writeIndexBatch(ctx context.Context, worktree string, batch []parsedFile) error {
+	now := e.clk.Now().UnixMilli()
+	ats, done, err := e.creditBatch(worktree, batch, now)
+	if err != nil {
+		return err
+	}
+	var count int64
+	for i := range batch {
+		count += batch[i].graph.internalIDs()
+	}
+	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		st, err := prepareWriteStmts(ctx, c, count)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		for i, pf := range batch {
+			if err := e.writeFileGraph(ctx, c, st, worktree, pf.path, pf.lang,
+				pf.graph, pf.hash, pf.anchorHash, pf.mtime, pf.size, stamp{at: ats[i], seen: msOf(pf.readFrom), now: now}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return e.removeEdits(worktree, done)
+}
+
 // touchFiles stores the new stat of files whose content is unchanged.
 func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []parsedFile) error {
 	if len(touched) == 0 {
@@ -615,10 +562,9 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 //
 // The git token (see WorktreeToken) folds in the mtime+size of every dirty file,
 // making it exactly as precise as Reconcile's own mtime/size pre-check: even
-// re-editing an ALREADY-dirty file (whose porcelain line stays "M <path>") bumps
-// the token and triggers a reconcile. The only residual gap is a re-edit that
-// leaves both mtime and size byte-for-byte identical, which a real write does not
-// produce.
+// another edit to an already-dirty file triggers a reconcile. A tool that
+// restores the timestamp and preserves size can still defeat the stat check.
+// Post-edit hooks bypass that shortcut for files they report.
 //
 // While another process indexes the worktree it waits for that process, then
 // re-checks freshness, so the work is done once. Before it returns it takes in

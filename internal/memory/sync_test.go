@@ -1477,10 +1477,10 @@ func TestSyncCRDTOrderIndependentReplacementAndAlias(t *testing.T) {
 	}
 	clk.Advance(time.Second)
 	repRes, err := origin.Rate(ctx, RateInput{
-		ID:      origID,
+		ID:        origID,
 		SessionID: "s1",
-		Verdict: VerdictOutdated,
-		Reason:  "local pipeline",
+		Verdict:   VerdictOutdated,
+		Reason:    "local pipeline",
 		Replacement: &RateReplacement{
 			Body:  "always pass timeout flag when running integration tests in local pipeline",
 			Title: "local timeout",

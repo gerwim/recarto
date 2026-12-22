@@ -33,7 +33,7 @@ type CallNode struct {
 	Kind       string // node kind (method, class, interface, …); set on the root
 	Path       string
 	Line       int
-	Resolution string // how the edge into this hop resolved: self|typed|static|iface|name ("" for root)
+	Resolution string // local|self|typed|static|iface|name|ctor ("" for root)
 	Confidence string // high|medium|low ("" for root)
 	Receiver   string // receiver expression for an ambiguous hop, else ""
 }
@@ -65,8 +65,8 @@ func confLabel(c float64) string {
 // TraceCallPath returns call chains starting at symbol. direction "callees"
 // follows outgoing calls (what this calls); "callers" follows incoming calls
 // (who calls this). Chains are bounded by depth and a per-node fan-out cap to
-// avoid explosion. Edges resolved by dst_node_id are followed directly;
-// unresolved edges fall back to matching dst_name to a node name.
+// avoid explosion. Each hop follows the call site's ranked candidates.
+// Calls without an indexed target stop the traversal.
 func (e *Engine) TraceCallPath(ctx context.Context, worktree, symbol, direction string, depth int) ([][]CallNode, error) {
 	chains, _, err := e.TraceCallPathFiltered(ctx, worktree, symbol, direction, depth, 0)
 	return chains, err
@@ -219,15 +219,16 @@ func commonKind(nodes []CallNode) string {
 func (e *Engine) nodesByName(ctx context.Context, worktree, name string) ([]CallNode, error) {
 	// A dotted input like "Svc.M" (Type.Method without the namespace) is matched
 	// as a suffix of the fully qualified name — but only when it contains a dot,
-	// so a bare name never triggers a broad LIKE. An exact qualified_name match is
+	// so a bare name never triggers a suffix scan. An exact qualified_name match is
 	// still flagged and preferred over any looser hit.
-	suffix := nameSuffix(name)
+	cond, args := literalSymbol(name)
+	args = append([]any{name, worktree}, args...)
 	rows, err := e.st.DB.QueryContext(ctx, `
 SELECT n.id, n.name, n.kind, f.path, n.start_line, (n.qualified_name = ?) AS exact
   FROM nodes n JOIN files f ON f.id = n.file_id
- WHERE f.worktree = ? AND `+nameMatchCond+`
+ WHERE f.worktree = ? AND `+cond+`
  ORDER BY exact DESC, f.path, n.start_byte
- LIMIT ?`, name, worktree, name, name, suffix, maxAmbiguousStarts)
+ LIMIT ?`, append(args, maxAmbiguousStarts)...)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +279,7 @@ SELECT ed.id, n.id, n.name, f.path, n.start_line, ec.confidence, ec.method, ed.d
   CROSS JOIN nodes n  ON n.id = ed.src_node_id
   CROSS JOIN files f  ON f.id = n.file_id
  WHERE ed.kind='calls' AND ec.dst_node_id IN (` + ph + `) AND f.worktree = ?
- ORDER BY f.path, ed.line, ed.dst_name, ed.id, ec.confidence DESC, ec.method`
+ ORDER BY f.path, ed.line, ed.dst_name, ed.start_byte, ed.id, ec.confidence DESC, ec.method`
 	}
 	return `
 SELECT ed.id, n.id, n.name, f.path, n.start_line, ec.confidence, ec.method, ed.dst_recv
@@ -288,7 +289,7 @@ SELECT ed.id, n.id, n.name, f.path, n.start_line, ec.confidence, ec.method, ed.d
   CROSS JOIN nodes n ON n.id = ec.dst_node_id
   CROSS JOIN files f ON f.id = n.file_id
  WHERE ed.kind='calls' AND ed.src_node_id IN (` + ph + `) AND f.worktree = ?
- ORDER BY ef.path, ed.line, ed.dst_name, ed.id, ec.confidence DESC, f.path, n.start_byte`
+ ORDER BY ef.path, ed.line, ed.dst_name, ed.start_byte, ed.id, ec.confidence DESC, f.path, n.start_byte`
 }
 
 // callNeighbors returns next-hop nodes for cur in the given direction, reading

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/gerwim/recarto/internal/memtext"
 	"github.com/gerwim/recarto/internal/store"
 )
 
@@ -21,7 +22,7 @@ type LexResult struct {
 type Lexical interface {
 	Index(ctx context.Context, c store.Conn, id, searchText string) error
 	Delete(ctx context.Context, c store.Conn, id string) error
-	Search(ctx context.Context, query string, limit int) ([]LexResult, error)
+	Search(ctx context.Context, query string, kind Kind, limit int) ([]LexResult, error)
 }
 
 // ftsLexical is the FTS5-backed implementation over the memories_fts vtable.
@@ -44,7 +45,7 @@ func (f *ftsLexical) Delete(ctx context.Context, c store.Conn, id string) error 
 // matchQuery builds a safe FTS5 MATCH expression: each query token is quoted
 // and OR-combined, so arbitrary punctuation cannot trigger an FTS5 syntax error.
 func matchQuery(query string) string {
-	toks := tokenize(query)
+	toks := memtext.Tokenize(query)
 	if len(toks) == 0 {
 		return ""
 	}
@@ -55,18 +56,28 @@ func matchQuery(query string) string {
 	return strings.Join(quoted, " OR ")
 }
 
-func (f *ftsLexical) Search(ctx context.Context, query string, limit int) ([]LexResult, error) {
+func (f *ftsLexical) Search(ctx context.Context, query string, kind Kind, limit int) ([]LexResult, error) {
 	m := matchQuery(query)
 	if m == "" {
 		return nil, nil
 	}
-	// NOTE: FTS5 bm25() returns NEGATIVE scores; more negative = more relevant.
-	rows, err := f.st.DB.QueryContext(ctx,
-		`SELECT memory_id, bm25(memories_fts) AS s
-		   FROM memories_fts
-		  WHERE memories_fts MATCH ?
-		  ORDER BY s ASC
-		  LIMIT ?`, m, limit)
+	// A broad match from another kind must not consume part of a
+	// filtered search's candidate window. The unfiltered index contains
+	// active documents only and needs no join.
+	stmt := `SELECT memory_id, bm25(memories_fts) AS score
+             FROM memories_fts WHERE memories_fts MATCH ?`
+	args := []any{m}
+	if kind != "" {
+		stmt += ` AND EXISTS (
+            SELECT 1 FROM memories AS m
+             WHERE m.id=memories_fts.memory_id AND m.status='active' AND m.kind=?
+        )`
+		args = append(args, kind)
+	}
+	// More negative BM25 scores are stronger. Stabilize ties across
+	// rebuilds or imports that insert the same documents in a new order.
+	stmt += ` ORDER BY score, memory_id LIMIT ?`
+	rows, err := f.st.DB.QueryContext(ctx, stmt, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

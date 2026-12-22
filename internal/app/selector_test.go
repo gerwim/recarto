@@ -68,10 +68,17 @@ func TestSelector(t *testing.T) {
 }
 
 func TestSelectorPathsDifferingInCase(t *testing.T) {
-	a, base := servedFrom(t, "_scratch", "RECARTO", "recarto")
-	if _, err := os.Stat(filepath.Join(base, "Recarto")); err == nil {
-		t.Skip("case-insensitive file system")
+	// Check before initializing two repositories at the same path.
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "RECARTO"), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := os.Stat(filepath.Join(base, "recarto")); err == nil {
+		t.Skip("case-insensitive file system")
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	a, _ := servedFrom(t, "_scratch", "RECARTO", "recarto")
 	if len(a.Repos) != 2 {
 		t.Fatalf("served %d repos", len(a.Repos))
 	}

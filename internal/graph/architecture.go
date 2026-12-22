@@ -187,15 +187,30 @@ func genDominatedEdge(e ModuleEdge) bool {
 	return e.GeneratedFrom*2 > e.Count
 }
 
+func projectMarker(name string) bool {
+	switch name {
+	case "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "setup.py",
+		"pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "Package.swift",
+		"Gemfile", "composer.json", "mix.exs", "pubspec.yaml", "build.zig",
+		"Project.toml", "CMakeLists.txt", "rebar.config", "dune-project", "buf.yaml":
+		return true
+	}
+	switch filepath.Ext(name) {
+	case ".csproj", ".fsproj", ".cabal", ".gemspec", ".opam":
+		return true
+	}
+	return false
+}
+
 // projectRoots returns directories (relative to worktree, slash-separated,
-// longest-first) that hold a project marker (.csproj / package.json / go.mod /
-// Cargo.toml / pyproject.toml / setup.py).
+// longest-first) that hold a project marker.
 // They let a monorepo be grouped at project granularity instead of collapsing
 // every nested project under one top-level directory. A non-existent worktree
 // (e.g. a synthetic test path) yields no roots, so moduleOf falls back to the
 // first path segment.
 func projectRoots(worktree string) []string {
 	var roots []string
+	seen := make(map[string]bool)
 	_ = filepath.WalkDir(worktree, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -207,10 +222,9 @@ func projectRoots(worktree string) []string {
 			}
 			return nil
 		}
-		name := d.Name()
-		if name == "package.json" || name == "go.mod" || name == "Cargo.toml" || name == "pyproject.toml" ||
-			name == "setup.py" || strings.HasSuffix(name, ".csproj") {
-			if rel, relErr := filepath.Rel(worktree, filepath.Dir(p)); relErr == nil {
+		if projectMarker(d.Name()) {
+			if rel, relErr := filepath.Rel(worktree, filepath.Dir(p)); relErr == nil && !seen[rel] {
+				seen[rel] = true
 				roots = append(roots, filepath.ToSlash(rel))
 			}
 		}

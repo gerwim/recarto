@@ -47,7 +47,7 @@ func (e *Engine) ImportMemory(ctx context.Context, im ImportMemory) (ImportOutco
 		Branch: im.Branch, Author: im.Author, Source: im.Source,
 		Pinned: im.Pinned, Extra: im.Extra,
 	}
-	searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	searchText := nm.searchText()
 	set := shingleSet(nm.Body)
 	bands := bandHashes(minHashSignature(set))
 	sim := simHash64(set)

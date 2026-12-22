@@ -1,0 +1,5 @@
+{
+  "language": "lua",
+  "comment": "--",
+  "source_exts": [".lua"]
+}

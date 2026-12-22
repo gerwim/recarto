@@ -1,14 +1,13 @@
 package memory
 
 import (
+	"cmp"
+	"container/heap"
 	"context"
-	"encoding/binary"
-	"math"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/embedding"
-	"github.com/gerwim/recarto/internal/store"
 )
 
 // Embedder turns text into an L2-normalized vector. ID identifies the vector
@@ -19,7 +18,10 @@ type Embedder interface {
 }
 
 // SetEmbedder installs the semantic backend; nil disables semantic recall.
-func (e *Engine) SetEmbedder(emb Embedder) { e.emb = emb }
+func (e *Engine) SetEmbedder(emb Embedder) {
+	e.emb = emb
+	e.vectors.Store(nil)
+}
 
 // SemanticEnabled reports whether local semantic embeddings are active on e.
 func (e *Engine) SemanticEnabled() bool { return e.emb != nil }
@@ -29,7 +31,7 @@ type semanticHits struct {
 	cos    map[string]float64
 }
 
-func (e *Engine) semanticArm(ctx context.Context, q RecallQuery, n int) *semanticHits {
+func (e *Engine) semanticArm(ctx context.Context, q RecallQuery, n int, lex []LexResult) *semanticHits {
 	if e.emb == nil || q.LexicalOnly || strings.TrimSpace(q.TaskHint) == "" {
 		return nil
 	}
@@ -41,176 +43,81 @@ func (e *Engine) semanticArm(ctx context.Context, q RecallQuery, n int) *semanti
 	if err != nil {
 		return nil
 	}
-	hits := &semanticHits{cos: make(map[string]float64, len(vecs))}
-	for id, vec := range vecs {
-		if len(vec) != len(qv) {
+	return rankSemantic(qv, vecs, n, lex)
+}
+
+type vectorMatch struct {
+	id    string
+	score float64
+}
+
+func compareVectorMatch(a, b vectorMatch) int {
+	if a.score != b.score {
+		return cmp.Compare(b.score, a.score)
+	}
+	return cmp.Compare(a.id, b.id)
+}
+
+// The root holds the least relevant retained result, including the
+// deterministic ID tie-break. Only the best k need a final sort.
+type vectorHeap []vectorMatch
+
+func (h vectorHeap) Len() int           { return len(h) }
+func (h vectorHeap) Less(i, j int) bool { return compareVectorMatch(h[i], h[j]) > 0 }
+func (h vectorHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *vectorHeap) Push(x any)        { *h = append(*h, x.(vectorMatch)) }
+func (h *vectorHeap) Pop() any {
+	i := len(*h) - 1
+	v := (*h)[i]
+	*h = (*h)[:i]
+	return v
+}
+
+func rankSemantic(query []float32, vectors map[string][]float32, limit int, lex []LexResult) *semanticHits {
+	k := min(limit, len(vectors))
+	if limit < 0 {
+		k = len(vectors)
+	}
+	best := make(vectorHeap, 0, k)
+	for id, v := range vectors {
+		if k == 0 || len(v) != len(query) {
 			continue
 		}
-		var dot float64
-		for i, x := range qv {
-			dot += float64(x) * float64(vec[i])
+		hit := vectorMatch{id, dotProduct(query, v)}
+		if len(best) < k {
+			best = append(best, hit)
+			if len(best) == k && k < len(vectors) {
+				heap.Init(&best)
+			}
+		} else if compareVectorMatch(hit, best[0]) < 0 {
+			best[0] = hit
+			heap.Fix(&best, 0)
 		}
-		hits.cos[id] = dot
 	}
-	hits.ranked = make([]string, 0, len(hits.cos))
-	for id := range hits.cos {
-		hits.ranked = append(hits.ranked, id)
+	slices.SortFunc(best, compareVectorMatch)
+	hits := &semanticHits{ranked: make([]string, len(best)), cos: make(map[string]float64, len(best)+len(lex))}
+	for i, hit := range best {
+		hits.ranked[i] = hit.id
+		hits.cos[hit.id] = hit.score
 	}
-	sort.Slice(hits.ranked, func(i, j int) bool {
-		a, b := hits.ranked[i], hits.ranked[j]
-		if hits.cos[a] != hits.cos[b] {
-			return hits.cos[a] > hits.cos[b]
+	// The relevance floor also tests lexical candidates outside the
+	// semantic shortlist. Retain their scores without ranking them twice.
+	for _, match := range lex {
+		if _, ok := hits.cos[match.ID]; !ok {
+			if v := vectors[match.ID]; len(v) == len(query) {
+				hits.cos[match.ID] = dotProduct(query, v)
+			}
 		}
-		return a < b
-	})
-	if n >= 0 && len(hits.ranked) > n {
-		hits.ranked = hits.ranked[:n]
 	}
 	return hits
 }
 
-type vectorSource struct {
-	id        string
-	updatedAt int64
-	title     string
-	body      string
-	vec       []byte
-}
-
-func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]float32, error) {
-	return e.loadMemoryVectors(ctx, kind, true)
-}
-
-func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool) (map[string][]float32, error) {
-	// ponytail: this brute-force scan re-reads every active vector (~5–8 ms at
-	// 1k memories); add an in-process cache or vec0 KNN only past ~5k memories.
-	query := `SELECT m.id, m.updated_at, v.model, v.source_at, v.vec
-		FROM memories m LEFT JOIN memory_vectors v ON v.memory_id=m.id
-		WHERE m.status='active'`
-	args := []any{}
-	if kind != "" {
-		query += ` AND m.kind=?`
-		args = append(args, kind)
+func dotProduct(a, b []float32) float64 {
+	var dot float64
+	for i, x := range a {
+		dot += float64(x) * float64(b[i])
 	}
-	rows, err := e.st.DB.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	type storedVector struct {
-		id        string
-		updatedAt int64
-		model     *string
-		sourceAt  *int64
-		vec       []byte
-	}
-	var stored []storedVector
-	for rows.Next() {
-		var row storedVector
-		var model *string
-		var sourceAt *int64
-		if err := rows.Scan(&row.id, &row.updatedAt, &model, &sourceAt, &row.vec); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		row.model, row.sourceAt = model, sourceAt
-		stored = append(stored, row)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	vecs := make(map[string][]float32, len(stored))
-	var stale []vectorSource
-	for _, row := range stored {
-		if row.model != nil && row.sourceAt != nil && *row.model == e.emb.ID() && *row.sourceAt == row.updatedAt {
-			if vec := decodeVec(row.vec); vec != nil {
-				vecs[row.id] = vec
-			}
-			continue
-		}
-		stale = append(stale, vectorSource{id: row.id, updatedAt: row.updatedAt})
-	}
-	var toPersist []vectorSource
-	for start := 0; start < len(stale); start += 500 {
-		end := min(start+500, len(stale))
-		chunk := stale[start:end]
-		placeholders := make([]string, len(chunk))
-		args := make([]any, len(chunk))
-		for i, item := range chunk {
-			placeholders[i] = "?"
-			args[i] = item.id
-		}
-		rows, err := e.st.DB.QueryContext(ctx,
-			`SELECT id, title, body, updated_at FROM memories WHERE status='active' AND id IN (`+strings.Join(placeholders, ",")+")", args...)
-		if err != nil {
-			return nil, err
-		}
-		var current []vectorSource
-		for rows.Next() {
-			var item vectorSource
-			if err := rows.Scan(&item.id, &item.title, &item.body, &item.updatedAt); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			current = append(current, item)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-		if len(current) == 0 {
-			continue
-		}
-		for _, item := range current {
-			vec := e.emb.Embed(item.title + "\n" + item.body)
-			vecs[item.id] = vec
-			if persist {
-				item.vec = encodeVec(vec)
-				toPersist = append(toPersist, item)
-			}
-		}
-	}
-	if persist && len(toPersist) > 0 {
-		// Best effort: the current recall uses its in-memory vectors even when a
-		// concurrent delete or a transient write failure prevents persistence.
-		_ = e.st.WriteTx(ctx, func(c store.Conn) error {
-			for _, item := range toPersist {
-				if _, err := c.ExecContext(ctx, `INSERT INTO memory_vectors(memory_id, model, source_at, vec)
-					SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM memories WHERE id=?)
-					ON CONFLICT(memory_id) DO UPDATE SET model=excluded.model, source_at=excluded.source_at, vec=excluded.vec`,
-					item.id, e.emb.ID(), item.updatedAt, item.vec, item.id); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	}
-	return vecs, nil
-}
-
-func encodeVec(vec []float32) []byte {
-	if len(vec) == 0 {
-		return []byte{}
-	}
-	out := make([]byte, len(vec)*4)
-	for i, x := range vec {
-		binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(x))
-	}
-	return out
-}
-
-func decodeVec(data []byte) []float32 {
-	if len(data) == 0 || len(data)%4 != 0 {
-		return nil
-	}
-	out := make([]float32, len(data)/4)
-	for i := range out {
-		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
-	}
-	return out
+	return dot
 }
 
 var _ Embedder = (*embedding.Model)(nil)

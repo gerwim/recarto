@@ -722,3 +722,43 @@ func TestStopContinuationLoopGuardTerminationReasonsAndSync(t *testing.T) {
 		t.Fatalf("conv-cancel session not closed: endedAt=%d err=%v", endedAt, err)
 	}
 }
+
+func TestTaskContextAndDeferredHintsSharePreInvocation(t *testing.T) {
+	neutralizeEnv(t)
+	repo := t.TempDir()
+	const code = "package main\nfunc BuildIndex() {}\n"
+	initTestRepo(t, repo, map[string]string{"main.go": code})
+	a := openRepoApp(t, repo, nil)
+	ad := &Adapter{Clock: a.Clock}
+	ctx := context.Background()
+	if err := a.Graph.IndexFile(ctx, a.Git.Worktree, "main.go", []byte(code), 1, int64(len(code))); err != nil {
+		t.Fatal(err)
+	}
+	if err := ad.enqueuePending("test", pendingItem{Kind: "hint", Text: "earlier edit"}); err != nil {
+		t.Fatal(err)
+	}
+	opened := 0
+	open := func(ev agents.Event) (*app.App, error) {
+		opened++
+		if ev.WorkDir != repo || ev.Kind != agents.KindTaskContext || ev.SessionID != "test" {
+			t.Fatalf("open event: %+v", ev)
+		}
+		return a, nil
+	}
+	run := func(n int) string {
+		t.Helper()
+		in, _ := json.Marshal(map[string]any{"workspacePaths": []string{repo}, "conversationId": "test", "lastUserInput": "Fix BuildIndex()", "invocationNum": n})
+		var out bytes.Buffer
+		if err := ad.PreInvocation(ctx, open, bytes.NewReader(in), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	first := decodeInjectedMessage(t, run(0))
+	if !strings.Contains(first, "BuildIndex") || !strings.Contains(first, "earlier edit") || opened != 1 {
+		t.Fatalf("first: %q opens=%d", first, opened)
+	}
+	if again := run(1); strings.TrimSpace(again) != "{}" || opened != 1 {
+		t.Fatalf("continuation: %q opens=%d", again, opened)
+	}
+}

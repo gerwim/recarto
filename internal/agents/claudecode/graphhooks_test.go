@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gerwim/recarto/internal/agents"
 	"github.com/gerwim/recarto/internal/memory"
 )
 
@@ -215,5 +216,34 @@ func TestAugmentHonoursGrepPath(t *testing.T) {
 	}
 	if got := grep(map[string]string{"pattern": "Serve"}); !strings.Contains(got, "Serve  s.go:2") {
 		t.Errorf("Grep without a path: %q", got)
+	}
+}
+
+func TestUserPromptSubmit(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := context.Background()
+	src := []byte("package p\nfunc FindWidget() {}\n")
+	if err := a.Graph.IndexFile(ctx, a.Git.Worktree, "widget.go", src, 1, int64(len(src))); err != nil {
+		t.Fatal(err)
+	}
+	run := func(in string) string {
+		var out bytes.Buffer
+		if err := agents.RunHook(ctx, agents.Opened(a), Adapter{}, agents.KindTaskContext, strings.NewReader(in), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	got := run(`{"session_id":"one","prompt":"Fix FindWidget and do not echo these words"}`)
+	var envelope struct {
+		HookSpecificOutput struct{ HookEventName, AdditionalContext string }
+	}
+	if err := json.Unmarshal([]byte(got), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.HookSpecificOutput.HookEventName != "UserPromptSubmit" || !strings.Contains(envelope.HookSpecificOutput.AdditionalContext, "FindWidget") || strings.Contains(got, "these words") {
+		t.Fatalf("hook: %s", got)
+	}
+	if got := run(`{"session_id":"one","prompt":"Thank you"}`); got != "" {
+		t.Fatalf("empty hit: %s", got)
 	}
 }

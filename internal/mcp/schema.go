@@ -8,6 +8,7 @@ import (
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/parse/grammar"
 )
 
 // inputSchema builds the input schema for In that a server offering sv has,
@@ -22,6 +23,10 @@ func inputSchema[In any](sv app.Served) *jsonschema.Schema {
 	// would cost every tool definition context for nothing.
 	if !sv.Repos {
 		dropProperty(s, "repo")
+	}
+	// All three graph filters accept the IDs produced by the parser registry.
+	if s.Properties["language"] != nil {
+		withEnum(s, "language", grammar.IDs()...)
 	}
 	return s
 }

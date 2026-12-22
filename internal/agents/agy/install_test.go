@@ -59,7 +59,7 @@ func TestInstallRepoScopeAndIdempotency(t *testing.T) {
 		t.Fatalf("command = %v", rec["command"])
 	}
 	tools := rec["tools"].(map[string]any)
-	wantEager := []string{"recall_memory", "record_memory", "record_bug", "search_graph", "search_content", "get_code_snippet"}
+	wantEager := []string{"recall_memory", "record_memory", "record_bug", "get_task_context", "search_graph", "search_content", "get_code_snippet"}
 	if len(tools) != len(wantEager) {
 		t.Fatalf("tools len = %d, want %d: %v", len(tools), len(wantEager), tools)
 	}

@@ -1,0 +1,5 @@
+{
+  "language": "erlang",
+  "comment": "%",
+  "source_exts": [".erl"]
+}

@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -23,7 +24,9 @@ type hookSpec struct {
 	ifRule                  string
 }
 
-// hookSpecs are the advisory hooks. SessionStart and Stop run unconditionally
+var simpleExecutable = regexp.MustCompile(`^[a-zA-Z0-9_./:+-]+$`)
+
+// hookSpecs are the advisory hooks. SessionStart, UserPromptSubmit and Stop run unconditionally
 // (no matcher); post-read, post-edit, and augment are scoped to their tools. Each
 // command carries `--agent claude` so the dispatcher selects the Claude adapter.
 //
@@ -39,6 +42,9 @@ type hookSpec struct {
 // 2.1.139+) starts the binary directly, with no shell and no quoting. See
 // docs/validation/2026-11-17-windows-hook-launch.md.
 func hookSpecs(binary string) []hookSpec {
+	if goos != "windows" && !simpleExecutable.MatchString(binary) {
+		binary = "'" + strings.ReplaceAll(binary, "'", `'\''`) + "'"
+	}
 	hook := func(event, matcher, ifRule string, words ...string) hookSpec {
 		args := append([]string{"hook"}, words...)
 		if goos == "windows" {
@@ -48,6 +54,7 @@ func hookSpecs(binary string) []hookSpec {
 	}
 	specs := []hookSpec{
 		hook("SessionStart", "", "", "session-start", "--agent", "claude"),
+		hook("UserPromptSubmit", "", "", "task-context", "--agent", "claude"),
 		hook("PostToolUse", "Read", "", "post-read", "--agent", "claude"),
 		hook("PostToolUse", "Edit|Write", "", "post-edit", "--agent", "claude"),
 		hook("PostToolUse", "Grep|Glob", "", "augment", "--agent", "claude"),

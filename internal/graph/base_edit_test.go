@@ -22,7 +22,7 @@ func reindexFile(t *testing.T, e *Engine, dir, rel string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.ReindexFileIncremental(context.Background(), dir, rel, content, info.ModTime().UnixMilli(), info.Size()); err != nil {
+	if err := e.ReindexFileIncremental(context.Background(), dir, rel, content, info.ModTime().UnixNano(), info.Size()); err != nil {
 		t.Fatalf("reindex %s: %v", rel, err)
 	}
 }
@@ -63,6 +63,17 @@ func TestBaseEditMatchesFromScratch(t *testing.T) {
 		full     bool
 		dispatch map[string][]string
 	}{
+		{
+			name: "C# inherited method changes without any override",
+			init: map[string]string{
+				"bases.cs":  "namespace N; class First { public void Run() {} } class Second { public void Run() {} }",
+				"middle.cs": "namespace N; class Middle : First {}",
+				"child.cs":  "namespace N; class Child : Middle { void Check() { base.Run(); this.Run(); Run(); } }",
+				"caller.cs": "namespace N; class Use { void Call(Child item, N.Middle mid) { item.Run(); mid.Run(); } }",
+			},
+			edits: []string{"middle.cs"},
+			edit:  map[string]string{"middle.cs": "namespace N; class Middle : Second {}"},
+		},
 		{
 			name: "cs one file",
 			init: map[string]string{
@@ -130,6 +141,19 @@ func TestBaseEditMatchesFromScratch(t *testing.T) {
 			dispatch: map[string][]string{"a.m": nil, "a.n": {"X.n"}},
 		},
 		{
+			name: "C# base qualification changes with the same leaf name",
+			init: map[string]string{
+				"i.cs": "namespace A { interface I { void M(); } } namespace B { interface I { void M(); } }",
+				"x.cs": "class X : A.I { public void M() {} }",
+				"c.cs": "class C { void Go(A.I a, B.I b) { a.M(); b.M(); } }",
+			},
+			edits: []string{"x.cs"},
+			edit: map[string]string{
+				"x.cs": "class X : B.I { public void M() {} }",
+			},
+			dispatch: map[string][]string{"a.M": nil, "b.M": {"X.M"}},
+		},
+		{
 			name: "cs class gains a base",
 			init: map[string]string{
 				"i.cs": "namespace App;\ninterface IA { void M(); }\n",
@@ -153,7 +177,18 @@ func TestBaseEditMatchesFromScratch(t *testing.T) {
 			edit: map[string]string{
 				"x.ts": "class X extends B { m() {} }\n",
 			},
-			dispatch: map[string][]string{"a.m": nil},
+			dispatch: map[string][]string{"a.m": {"X.m"}},
+		},
+		{
+			name: "TypeScript class implements a generic interface",
+			init: map[string]string{
+				"b.ts": "interface B<T> { m(): T }\n",
+				"x.ts": "class X { m() { return 1 } }\n",
+				"c.ts": "function go(a: B<number>) { a.m(); }\n",
+			},
+			edits:    []string{"x.ts"},
+			edit:     map[string]string{"x.ts": "class X implements B<number> { m() { return 1 } }\n"},
+			dispatch: map[string][]string{"a.m": {"X.m"}},
 		},
 		{
 			name: "JavaScript class gains a base",
@@ -167,6 +202,17 @@ func TestBaseEditMatchesFromScratch(t *testing.T) {
 				"x.js": "class X extends B { m() {} }\n",
 			},
 			dispatch: map[string][]string{".m": nil},
+		},
+		{
+			name: "Rust generic changes its bound",
+			init: map[string]string{
+				"traits.rs": "trait Read { fn run(&self); } trait Write { fn run(&self); }\n",
+				"impls.rs":  "struct A; impl Read for A { fn run(&self) {} } struct B; impl Write for B { fn run(&self) {} }\n",
+				"caller.rs": "fn execute<T: Read>(x: &T) { check!(outer(inner(x.run()))); }\n",
+			},
+			edits:    []string{"caller.rs"},
+			edit:     map[string]string{"caller.rs": "fn execute<T>(x: &T) where T: Write { check!(outer(inner(x.run()))); }\n"},
+			dispatch: map[string][]string{"x.run": {"B.run"}},
 		},
 		{
 			name: "Rust impl gains a trait",

@@ -196,10 +196,14 @@ func runLSPCrossCheck(t *testing.T, fx *fixture) {
 }
 
 // pickProbe selects a readiness probe: a unique definition whose marked usages
-// span at least two top-level directories (projects).
+// span at least two top-level directories (projects). A fixture can nominate
+// a specific symbol when ordinary references are available too early.
 func pickProbe(t *testing.T, fx *fixture) def {
 	t.Helper()
 	for _, d := range fx.defs {
+		if name := fx.man.LSPProbe; name != "" && d.name() != name {
+			continue
+		}
 		if d.Kind == "namespace" {
 			continue
 		}
@@ -214,7 +218,7 @@ func pickProbe(t *testing.T, fx *fixture) def {
 			return d
 		}
 	}
-	t.Fatal("no suitable readiness probe (need a unique symbol used across two projects)")
+	t.Fatalf("no suitable readiness probe (lsp_probe=%q, need a unique symbol used across two projects)", fx.man.LSPProbe)
 	return def{}
 }
 

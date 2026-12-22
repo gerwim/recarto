@@ -74,3 +74,22 @@ func TestCallNeighborsPlanDrivesFromConstrainedTable(t *testing.T) {
 		t.Fatalf("callees neighbor query must drive from edges (ed), got first step: %s", callees)
 	}
 }
+
+// The first index runs before ANALYZE. For each non-call edge SQLite
+// must probe symbol names. Starting from all files in the worktree and
+// reading all their nodes made a clean Tokio index take over 20x longer.
+func TestNonCallTargetPlanUsesNamesBeforeAnalyze(t *testing.T) {
+	e := newTestEngine(t)
+	plan := explainPlan(t, e.st.DB, `SELECT (`+nonCallTarget+`) FROM edges WHERE kind <> 'calls'`, "/wt")
+	var simple, qualified bool
+	for _, step := range plan {
+		if strings.HasPrefix(step, "SCAN n") || strings.Contains(step, "idx_nodes_file") {
+			t.Fatalf("non-call lookup enumerates declarations: %v", plan)
+		}
+		simple = simple || strings.Contains(step, "SEARCH n ") && strings.Contains(step, "(name=?")
+		qualified = qualified || strings.Contains(step, "SEARCH n ") && strings.Contains(step, "(qualified_name=?")
+	}
+	if !simple || !qualified {
+		t.Errorf("want indexed probes for simple and qualified names: %v", plan)
+	}
+}

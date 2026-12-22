@@ -45,30 +45,15 @@
 (_ . [
   (identifier) @bind.name
   (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
-] type: (type [
-  (identifier) @bind.type
-  (attribute attribute: (identifier) @bind.type)
-  (string (string_content) @bind.type)
-  (generic_type (identifier) @bind.type)
-  (generic_type (identifier) @_optional (type_parameter . (type [
-    (identifier) @bind.type
-    (attribute attribute: (identifier) @bind.type)
-    (string (string_content) @bind.type)]) .))
-  (subscript value: [(identifier) @bind.type (attribute attribute: (identifier) @bind.type)])
-  (subscript value: (attribute attribute: (identifier) @_optional) subscript: [
-    (identifier) @bind.type
-    (attribute attribute: (identifier) @bind.type)
-    (string (string_content) @bind.type)])
-  (binary_operator left: [(identifier) @bind.type (attribute attribute: (identifier) @bind.type)] right: (none))
-]) (#eq? @_self "self") (#eq? @_optional "Optional") (#not-eq? @bind.type "Optional"))
+] type: (type) @bind.type (#eq? @_self "self"))
 ; x = T(..) and self.x = T(..) for a CapWords callee (a class, by PEP 8)
-(assignment left: [
+(assignment !type left: [
   (identifier) @bind.name
   (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
 ] right: (call function: [(identifier) @bind.type (attribute attribute: (identifier) @bind.type)])
-  (#eq? @_self "self") (#match? @bind.type "^[A-Z]"))
+  (#eq? @_self "self"))
 ; self.x = param: the attribute takes the parameter's annotated type (ParseFile)
-(assignment left: (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
+(assignment !type left: (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
   right: (identifier) @bind.from (#eq? @_self "self"))
 ; a method's first parameter, self or cls, is its class (scoped to the method);
 ; ParseFile names the class by the rule that makes the def a method, so a def

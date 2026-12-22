@@ -155,6 +155,8 @@ func TestParsePythonBindingShapes(t *testing.T) {
 		"Area", "geo.Area", `"Area"`, "Area[int]", "geo.Area[int]", "Optional[Area]",
 		"Optional[geo.Area]", `Optional["Area"]`, "typing.Optional[Area]", "typing.Optional[geo.Area]",
 		`typing.Optional["Area"]`, "Area | None", "geo.Area | None",
+		"None | Area", "(None | geo.Area)", "Optional[Area[int]]", "typing.Annotated[Area, 'trace']",
+		"Annotated[geo.Area, 1]", "'geo.Area'", "'Area | None'",
 	} {
 		for _, c := range []struct{ src, want string }{
 			{"def f(x: " + ty + "): pass", "x:Area"},
@@ -177,10 +179,18 @@ func TestParsePythonBindingShapes(t *testing.T) {
 	}
 	// Neither a lowercase callee (a function, by PEP 8) nor a bare Optional, nor a
 	// list of T, says what x is.
-	for _, src := range []string{"x = make()", "x = Area.create()", "def f(x: Optional): pass", "def f(x: Optional[A, B]): pass", "def f(*x: Area): pass"} {
+	for _, src := range []string{"x = make()", "x = Area.create()", "def f(x: Optional): pass", "def f(x: Optional[A, B]): pass", "def f(*x: Area): pass",
+		"def f(x: A | B): pass", "def f(x: 'A | B'): pass", "def f(x: typing.Optional[A, B]): pass"} {
 		if b := parsePy(src).Bindings; len(b) != 0 {
 			t.Errorf("%q: bindings %v, want none", src, b)
 		}
+	}
+	var got []string
+	for _, b := range parsePy("x: Area = SubArea()\ny = Über()").Bindings {
+		got = append(got, b.Name+":"+b.TypeName)
+	}
+	if !slices.Equal(got, []string{"x:Area", "y:Über"}) {
+		t.Errorf("annotated and inferred bindings: %v", got)
 	}
 }
 

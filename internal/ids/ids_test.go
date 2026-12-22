@@ -3,6 +3,8 @@ package ids
 import (
 	"sort"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestNewFormatAndUniqueness(t *testing.T) {
@@ -32,6 +34,25 @@ func TestNewIsTimeOrdered(t *testing.T) {
 		if got[i] != sorted[i] {
 			t.Fatalf("UUIDv7 not lexicographically time-ordered at %d", i)
 		}
+	}
+}
+
+func TestNewNodePreservesUUIDAndSortOrder(t *testing.T) {
+	var previous string
+	for range 4096 {
+		id := NewNode()
+		if len(id) != 22 || id <= previous {
+			t.Fatalf("unexpected node ID %q following %q", id, previous)
+		}
+		raw, err := ordered64.DecodeString(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := uuid.FromBytes(raw)
+		if err != nil || u.Version() != 7 || u.Variant() != uuid.RFC4122 {
+			t.Fatalf("node ID %q decoded to %v, %v", id, u, err)
+		}
+		previous = id
 	}
 }
 

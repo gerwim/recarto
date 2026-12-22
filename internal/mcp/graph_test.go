@@ -348,6 +348,21 @@ func TestGetCodeSnippetBySymbol(t *testing.T) {
 	if len(amb.Candidates) != 2 {
 		t.Fatalf("ambiguous Dup candidates = %d, want 2: %+v", len(amb.Candidates), amb.Candidates)
 	}
+	for _, c := range amb.Candidates {
+		pinned, err := getCodeSnippet(ctx, a, GetCodeSnippetInput{Symbol: c.Ref})
+		if err != nil || !pinned.Found || pinned.Path != c.Path {
+			t.Errorf("candidate ref for %s: %+v %v", c.Path, pinned, err)
+		}
+	}
+	found, err := searchGraph(ctx, a, SearchGraphInput{Query: "Uniq", IncludeRefs: true})
+	if err != nil || found.Count == 0 || found.Results[0].Ref == "" {
+		t.Fatalf("search refs = %+v, %v", found, err)
+	}
+	batch, err := getCodeSnippet(ctx, a, GetCodeSnippetInput{Symbols: []string{found.Results[0].Ref, amb.Candidates[1].Ref}})
+	if err != nil || len(batch.Snippets) != 2 || batch.Snippets[0].Path != "a.go" || batch.Snippets[1].Path != amb.Candidates[1].Path {
+		t.Fatalf("batch refs = %+v, %v", batch, err)
+	}
+
 }
 
 func TestSearchGraphCandidateSymbolsAndHint(t *testing.T) {

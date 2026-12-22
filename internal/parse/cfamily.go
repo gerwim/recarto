@@ -1,0 +1,118 @@
+package parse
+
+import (
+	"strings"
+
+	sitter "github.com/tree-sitter/go-tree-sitter"
+)
+
+// cName follows declarators, never parameter lists or type arguments. For
+// C++ names it also returns the enclosing path: io::Reader<T>::read yields
+// ("io.Reader", "read"). The node retains the leaf's exact source location.
+func cName(n *sitter.Node, src []byte) (string, *sitter.Node) {
+	var scope []string
+	for n != nil {
+		switch n.Kind() {
+		case "identifier", "type_identifier", "field_identifier", "namespace_identifier", "destructor_name", "operator_name":
+			return strings.Join(scope, "."), n
+		case "function_declarator", "pointer_declarator", "array_declarator", "init_declarator", "attributed_declarator":
+			n = n.ChildByFieldName("declarator")
+		case "reference_declarator", "parenthesized_declarator":
+			n = n.NamedChild(0)
+		case "qualified_identifier":
+			if part := n.ChildByFieldName("scope"); part != nil {
+				if part.Kind() == "template_type" {
+					part = part.ChildByFieldName("name")
+				}
+				if part != nil {
+					scope = append(scope, part.Utf8Text(src))
+				}
+			}
+			n = n.ChildByFieldName("name")
+		case "template_type", "template_function", "template_method", "struct_specifier", "class_specifier", "enum_specifier", "union_specifier":
+			n = n.ChildByFieldName("name")
+		default:
+			return "", nil
+		}
+	}
+	return "", nil
+}
+
+func (f *extraction) cDefinition(m *match, s *Symbol) *sitter.Node {
+	n := m.node
+	switch s.Kind {
+	case "namespace":
+		s.Name = strings.ReplaceAll(s.Name, "::", ".")
+	case "function", "type":
+		scope, name := cName(m.name, f.src)
+		if name == nil {
+			return nil
+		}
+		f.setName(s, name)
+		if s.Kind == "function" {
+			s.RecvType = scope
+			if scope != "" || insideClass(n) {
+				s.Kind = "method"
+				if n.ChildByFieldName("type") == nil && name.Kind() == "identifier" {
+					s.Kind = "constructor"
+				}
+			}
+		} else if t := n.ChildByFieldName("type"); t != nil && t.ChildByFieldName("body") != nil {
+			// typedef struct Node {...} Node; is one definition, not two.
+			// An anonymous tag takes its name from the alias.
+			tag := f.text(t.ChildByFieldName("name"))
+			if tag == "" || tag == s.Name {
+				s.Kind = strings.TrimSuffix(t.Kind(), "_specifier")
+			}
+		}
+	case "struct", "class", "union", "enum":
+		if p := n.Parent(); p != nil && p.Kind() == "type_definition" && f.text(p.ChildByFieldName("declarator")) == s.Name {
+			return nil
+		}
+	case "declaration":
+		// A pure virtual declaration is also the method on its interface.
+		if value := n.ChildByFieldName("default_value"); f.text(value) == "0" {
+			s.Kind = "method"
+		}
+	}
+	for p := n.Parent(); p != nil && p.Kind() == "template_declaration"; p = p.Parent() {
+		n = p
+	}
+	return n
+}
+
+func insideClass(n *sitter.Node) bool {
+	p := n.Parent()
+	for p != nil && p.Kind() == "template_declaration" {
+		p = p.Parent()
+	}
+	return p != nil && p.Kind() == "field_declaration_list"
+}
+
+func (f *extraction) cReference(m *match, e *Edge) {
+	switch {
+	case m.reference == "import":
+		if m.name.Kind() == "system_lib_string" {
+			e.DstName = strings.Trim(e.DstName, "<>")
+		}
+	case m.typ != nil:
+		_, name := cName(m.typ, f.src)
+		e.DstName = f.text(name)
+	case m.name.Kind() == "qualified_identifier":
+		scope, name := cName(m.name, f.src)
+		e.DstName, e.Recv = f.text(name), scope
+	default:
+		e.Recv = strings.TrimPrefix(e.Recv, "this->")
+	}
+}
+
+func (f *extraction) cBinding(m *match, b *TypeBinding) {
+	switch m.binding.Kind() {
+	case "function_declarator", "array_declarator":
+		b.Name = ""
+		return
+	}
+	_, name := cName(m.binding, f.src)
+	_, typ := cName(m.typ, f.src)
+	b.Name, b.TypeName = f.text(name), f.text(typ)
+}

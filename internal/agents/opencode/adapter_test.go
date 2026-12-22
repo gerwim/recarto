@@ -77,7 +77,7 @@ func TestPluginJSContainsHooksAndBinary(t *testing.T) {
 		`ctx.tool.hook("execute.after"`,
 		"session.execution.succeeded",
 		// OpenCode 1
-		"experimental.chat.system.transform",
+		"experimental.chat.messages.transform",
 		`"file.edited"`,
 		`"tool.execute.after"`,
 		`["hook", event, "--agent", "opencode"]`,

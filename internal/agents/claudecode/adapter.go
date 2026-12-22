@@ -22,6 +22,7 @@ type Adapter struct{}
 // in a subagent carries its agent_id.
 func (Adapter) Decode(kind agents.EventKind, in io.Reader) (agents.Event, error) {
 	var p struct {
+		Prompt    string `json:"prompt"`
 		SessionID string `json:"session_id"`
 		AgentID   string `json:"agent_id"`
 		Source    string `json:"source"`
@@ -52,6 +53,7 @@ func (Adapter) Decode(kind agents.EventKind, in io.Reader) (agents.Event, error)
 	}
 	ev := agents.Event{
 		Kind:       kind,
+		Prompt:     p.Prompt,
 		Agent:      "claude-code",
 		SessionID:  p.SessionID,
 		AgentID:    p.AgentID,
@@ -102,7 +104,9 @@ func (Adapter) Encode(kind agents.EventKind, out io.Writer, res agents.Result) e
 		return nil // nothing to inject
 	}
 	event := "SessionStart"
-	if kind != agents.KindSessionStart {
+	if kind == agents.KindTaskContext {
+		event = "UserPromptSubmit"
+	} else if kind != agents.KindSessionStart {
 		event = "PostToolUse"
 	}
 	return json.NewEncoder(out).Encode(map[string]any{

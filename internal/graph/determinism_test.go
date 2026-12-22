@@ -85,7 +85,7 @@ func TestQueryOutputsStableAcrossIndexOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := e.IndexFile(ctx, wt, p, content, info.ModTime().UnixMilli(), info.Size()); err != nil {
+			if err := e.IndexFile(ctx, wt, p, content, info.ModTime().UnixNano(), info.Size()); err != nil {
 				t.Fatal(err)
 			}
 		}

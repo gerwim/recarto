@@ -870,8 +870,8 @@ func TestRepairSalvagesFromAnOlderSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(
-		`INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at,status)
-		 VALUES ('old-1','learning','ancient','body','ancient body','1','1','active')`); err != nil {
+		`INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at,status,extra)
+		 VALUES ('old-1','bug','ancient','body','ancient body','1','1','active','{"root_cause":"HistoricalRegression"}')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(
@@ -913,7 +913,7 @@ func TestRepairSalvagesFromAnOlderSchema(t *testing.T) {
 	if got := scalar(t, st.DB, `SELECT recall_count FROM memories WHERE id='old-1'`); got != 0 {
 		t.Errorf("recall_count = %d, want the schema default 0", got)
 	}
-	if got := scalar(t, st.DB, `SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'ancient'`); got != 1 {
+	if got := scalar(t, st.DB, `SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'ancient AND historicalregression'`); got != 1 {
 		t.Errorf("FTS rebuild found %d rows, want 1", got)
 	}
 }

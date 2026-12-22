@@ -31,6 +31,8 @@ type Adapter struct {
 }
 
 type payload struct {
+	LastUserInput  string   `json:"lastUserInput"`
+	InvocationNum  int      `json:"invocationNum"`
 	ConversationID string   `json:"conversationId"`
 	CWD            string   `json:"cwd"`
 	WorkspacePaths []string `json:"workspacePaths"`
@@ -236,7 +238,7 @@ func (a *Adapter) EnqueueRead(in io.Reader, out io.Writer) error {
 	return enqueueErr
 }
 
-// PreInvocation drains all pending hints and reads for the conversation,
+// PreInvocation combines task hints on the first invocation with pending hints,
 // enriches reads from the flushed transcript, runs PostRead handling, and
 // injects the combined advisory context via injectSteps.
 func (a *Adapter) PreInvocation(ctx context.Context, open func(agents.Event) (*app.App, error), in io.Reader, out io.Writer) error {
@@ -253,26 +255,18 @@ func (a *Adapter) PreInvocation(ctx context.Context, open func(agents.Event) (*a
 		_ = writeEmpty(out)
 		return err
 	}
-	if len(items) == 0 {
+	task := p.InvocationNum == 0 && agents.HasTaskClues(p.LastUserInput)
+	if len(items) == 0 && !task {
 		return writeEmpty(out)
 	}
-
-	hasReads := false
-	for _, it := range items {
-		if it.Kind == "read" {
-			hasReads = true
-			break
-		}
-	}
-	if !hasReads || !agents.Wanted(agents.KindPostRead, features.Load()) {
-		return emitCombined(out, collectHints(items))
-	}
-
+	f := features.Load()
+	task = task && agents.Wanted(agents.KindTaskContext, f)
+	reads := agents.Wanted(agents.KindPostRead, f)
 	wantedSteps := map[int]bool{}
 	transcriptPath := p.TranscriptPath
 	workDir := resolveWorkDir(p.CWD, p.WorkspacePaths)
 	for _, it := range items {
-		if it.Kind == "read" {
+		if reads && it.Kind == "read" {
 			wantedSteps[it.StepIdx] = true
 			if transcriptPath == "" && it.TranscriptPath != "" {
 				transcriptPath = it.TranscriptPath
@@ -283,13 +277,13 @@ func (a *Adapter) PreInvocation(ctx context.Context, open func(agents.Event) (*a
 		}
 	}
 
-	steps := loadTranscriptSteps(transcriptPath, wantedSteps)
-	appInst, openErr := open(agents.Event{
-		Kind:      agents.KindPostRead,
-		Agent:     "agy",
-		SessionID: p.ConversationID,
-		WorkDir:   workDir,
-	})
+	ev := agents.Event{Kind: agents.KindPostRead, Agent: "agy", SessionID: p.ConversationID, WorkDir: workDir}
+	if task {
+		ev.Kind, ev.Prompt = agents.KindTaskContext, p.LastUserInput
+	} else if len(wantedSteps) == 0 {
+		return emitCombined(out, collectHints(items))
+	}
+	appInst, openErr := open(ev)
 	if openErr != nil || appInst == nil {
 		// Preserve any already-computed post-edit/shell hints even if the store failed to open.
 		if emitErr := emitCombined(out, collectHints(items)); emitErr != nil {
@@ -298,6 +292,23 @@ func (a *Adapter) PreInvocation(ctx context.Context, open func(agents.Event) (*a
 		return openErr
 	}
 
+	var steps map[int]string
+	if len(wantedSteps) > 0 {
+		steps = loadTranscriptSteps(transcriptPath, wantedSteps)
+	}
+	var parts []string
+	if task {
+		if res, err := agents.Handle(ctx, appInst, ev); err == nil && res.Context != "" {
+			parts = append(parts, res.Context)
+		}
+	}
+	parts = append(parts, pendingHints(ctx, appInst, ev, items, steps, reads)...)
+	return emitCombined(out, parts)
+}
+
+// Preserve the order of queued hints and reads. Reads can only be enriched
+// once Antigravity has flushed the corresponding transcript steps.
+func pendingHints(ctx context.Context, appInst *app.App, ev agents.Event, items []pendingItem, steps map[int]string, reads bool) []string {
 	var parts []string
 	for _, it := range items {
 		switch it.Kind {
@@ -306,13 +317,16 @@ func (a *Adapter) PreInvocation(ctx context.Context, open func(agents.Event) (*a
 				parts = append(parts, it.Text)
 			}
 		case "read":
+			if !reads {
+				continue
+			}
 			readEv := agents.Event{
 				Kind:       agents.KindPostRead,
 				Agent:      "agy",
-				SessionID:  p.ConversationID,
+				SessionID:  ev.SessionID,
 				FilePath:   it.FilePath,
 				ReadRanged: it.ReadRanged,
-				WorkDir:    workDir,
+				WorkDir:    ev.WorkDir,
 				ReadFileStamp: agents.FileStamp{
 					Known:   true,
 					Valid:   it.HasFileStamp,
@@ -333,7 +347,7 @@ func (a *Adapter) PreInvocation(ctx context.Context, open func(agents.Event) (*a
 			}
 		}
 	}
-	return emitCombined(out, parts)
+	return parts
 }
 
 func collectHints(items []pendingItem) []string {

@@ -90,7 +90,7 @@ func TestIndexAttemptsMarkTheirGitCalls(t *testing.T) {
 		t.Errorf("discovery: markers = %q, want only unmarked calls", m)
 	}
 
-	token := WorktreeToken(repo, "")
+	token := WorktreeToken(ctx, repo, "")
 	before := len(r.Calls(t))
 	if err := e.ReconcileIfStale(ctx, repo, NewSource(repo), token); err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestIndexAttemptsMarkTheirGitCalls(t *testing.T) {
 
 	writeFile(t, repo, "a.go", "package a\nfunc A() {}\nfunc B() {}\n")
 	before = len(r.Calls(t))
-	if err := e.ReconcileIfIdle(ctx, repo, NewSource(repo), func(a string) string { return WorktreeToken(repo, a) }); err != nil {
+	if err := e.ReconcileIfIdle(ctx, repo, NewSource(repo), func(a string) string { return WorktreeToken(ctx, repo, a) }); err != nil {
 		t.Fatal(err)
 	}
 	calls := r.Calls(t)[before:]
@@ -110,7 +110,7 @@ func TestIndexAttemptsMarkTheirGitCalls(t *testing.T) {
 	if len(m2) != 1 || m2[0] == "" || m2[0] == m1[0] {
 		t.Fatalf("ReconcileIfIdle: markers = %q, want one marker of its own (not %q)", m2, m1[0])
 	}
-	for _, want := range []string{"rev-parse HEAD", "status --porcelain", "ls-files"} {
+	for _, want := range []string{"status --porcelain=v2 --branch", "ls-files"} {
 		if !slices.ContainsFunc(calls, func(c gitwrap.Call) bool { return strings.Contains(c.Args, want) }) {
 			t.Errorf("ReconcileIfIdle made no marked %q call: %v", want, calls)
 		}
@@ -225,5 +225,15 @@ esac`)+string(os.PathListSeparator)+os.Getenv("PATH"))
 		}
 	case <-time.After(time.Minute):
 		t.Fatal("HasCode waited for the wrapper's child after its deadline")
+	}
+}
+
+func TestWorktreeTokenFailedStatusForcesReconcile(t *testing.T) {
+	root := committedRepo(t, map[string]string{"a.go": "package p"})
+	t.Setenv("PATH", gitwrap.Script(t, `case " $* " in
+*" status "*) exit 1 ;;
+esac`)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if token := WorktreeToken(t.Context(), root, ""); token != "" {
+		t.Fatalf("git status failed, got a potentially stale token %q", token)
 	}
 }

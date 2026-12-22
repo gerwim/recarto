@@ -4,6 +4,8 @@ import (
 	"hash/fnv"
 	"math"
 	"strings"
+
+	"github.com/gerwim/recarto/internal/memtext"
 )
 
 const (
@@ -27,7 +29,7 @@ const (
 // than shingleSize distinct tokens (tokenize deduplicates) fall back to the set
 // of individual words.
 func shingleSet(text string) map[string]struct{} {
-	words := tokenize(text)
+	words := memtext.Tokenize(text)
 	set := map[string]struct{}{}
 	if len(words) < shingleSize {
 		for _, w := range words {

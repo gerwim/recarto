@@ -21,6 +21,7 @@ var coreTools = []coreTool{
 	{"recall_memory", features.MemoryTools},
 	{"record_memory", features.MemoryTools},
 	{"record_bug", features.MemoryTools},
+	{"get_task_context", features.GraphTools},
 	{"search_graph", features.GraphTools},
 	{"search_content", features.GraphTools},
 	{"get_code_snippet", features.GraphTools},
@@ -112,7 +113,7 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
 	return changed
 }
 
-// syncCoreTools updates rec["tools"] for the 6 core tools according to f,
+// syncCoreTools updates rec["tools"] for the core tools according to f,
 // preserving any custom user entries or extra per-tool keys.
 func syncCoreTools(rec map[string]any, f features.Set) bool {
 	rawTools, hasTools := rec["tools"]

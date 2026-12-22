@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -38,5 +39,58 @@ func TestNameFallbackSkipsHyperCommonNames(t *testing.T) {
 	}
 	if got := nameCands("Rare"); got < 1 {
 		t.Errorf("Rare (1 def) got %d name candidates, want >=1", got)
+	}
+}
+
+// A different worktree, an unrelated language and ineligible methods must
+// never change how a bare function call resolves. Check the boundary as the
+// number of genuinely eligible definitions crosses it in both directions.
+func TestNameFallbackCountsOnlyEligibleTargets(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	index := func(wt, path, src string) {
+		t.Helper()
+		if err := e.IndexFile(ctx, wt, path, []byte(src), 1, int64(len(src))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var goMethods, jsFunctions, otherRepo strings.Builder
+	goMethods.WriteString("package p\n")
+	otherRepo.WriteString("package q\n")
+	for i := 0; i <= maxFallbackTargets; i++ {
+		fmt.Fprintf(&goMethods, "type T%d struct{}\nfunc (T%d) Run() {}\n", i, i)
+		fmt.Fprintf(&jsFunctions, "class Class%d { Run() {} }\n", i)
+		otherRepo.WriteString("func Run() {}\n")
+	}
+	index("/wt", "foreign.js", jsFunctions.String())
+	index("/wt", "methods.go", goMethods.String())
+	index("/other", "unrelated.go", otherRepo.String())
+	index("/wt", "caller.go", "package p\nfunc Call() { Run() }\n")
+	const target = "func Run() {}\n"
+	const filename = "targets.go"
+	index("/wt", filename, "package p\n"+target)
+	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		var count int
+		err := e.st.DB.QueryRow(`SELECT count(*) FROM edge_candidates ec
+			JOIN edges ed ON ed.id=ec.edge_id WHERE ed.kind='calls' AND ed.dst_name='Run'`).Scan(&count)
+		if err != nil || count != want {
+			t.Fatalf("got %d candidates, want %d (error %v)", count, want, err)
+		}
+	}
+	check(1)
+	for _, tc := range []struct{ defs, candidates int }{{maxFallbackTargets, 10}, {maxFallbackTargets + 1, 0}, {1, 1}} {
+		src := []byte("package p\n" + strings.Repeat(target, tc.defs))
+		if err := e.ReindexFileIncremental(ctx, "/wt", filename, src, 2, int64(len(src))); err != nil {
+			t.Fatal(err)
+		}
+		check(tc.candidates)
+		if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
+			t.Fatal(err)
+		}
+		check(tc.candidates)
 	}
 }

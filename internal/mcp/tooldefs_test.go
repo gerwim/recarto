@@ -78,18 +78,18 @@ func measure(t *testing.T, tools map[string]*sdk.Tool) defSizes {
 // Every host that loads all tools up front pays these definitions in every session.
 func TestToolDefinitionBudgets(t *testing.T) {
 	one := measure(t, listTools(t, newTestApp(t, "main")))
-	if one.desc > 7200 || one.desc+one.schema > 18000 {
-		t.Errorf("one repo: descriptions %d (max 7200), definitions %d (max 18000)", one.desc, one.desc+one.schema)
+	if one.desc > 3000 || one.desc+one.schema > 14000 {
+		t.Errorf("one repo: descriptions %d (max 3000), definitions %d (max 14000)", one.desc, one.desc+one.schema)
 	}
 	// Several repos plus a workspace offers every parameter and sentence.
 	a, _, _ := servedApp(t, "acme")
 	all := measure(t, listTools(t, a))
-	if all.desc > 7200 || all.params > 6300 {
-		t.Errorf("several repos + workspace: descriptions %d (max 7200), parameter descriptions %d (max 6300)", all.desc, all.params)
+	if all.desc > 3000 || all.params > 2500 {
+		t.Errorf("several repos + workspace: descriptions %d (max 3000), parameter descriptions %d (max 2500)", all.desc, all.params)
 	}
 }
 
-var reposTools = []string{"record_memory", "record_bug", "rate_memory", "search_graph", "trace_call_path", "get_architecture",
+var reposTools = []string{"get_task_context", "analyze_impact", "record_memory", "record_bug", "rate_memory", "search_graph", "trace_call_path", "get_architecture",
 	"query_graph", "search_content", "get_code_snippet", "get_file_outline", "find_implementations",
 	"find_annotated", "find_references", "get_graph_delta"}
 

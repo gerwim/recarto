@@ -10,6 +10,7 @@ import (
 
 	"github.com/gerwim/recarto"
 	"github.com/gerwim/recarto/internal/embedding"
+	"github.com/gerwim/recarto/internal/embedding/minilm"
 	"github.com/gerwim/recarto/internal/version"
 )
 
@@ -31,6 +32,9 @@ func TestWriteStartsWithRecartoAndListsBuiltInComponents(t *testing.T) {
 		"musl libc 1.2.5",
 		"MinGW-w64 runtime 12.0.0",
 		"potion-base-8M model (MinishLab) " + embedding.Revision,
+		"all-MiniLM-L6-v2 model (Sentence Transformers) " + minilm.Revision,
+		"License: Apache-2.0",
+		strings.TrimSpace(minilm.License),
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output does not contain %q", want)

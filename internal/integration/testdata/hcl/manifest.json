@@ -1,0 +1,5 @@
+{
+  "language": "hcl",
+  "comment": "#",
+  "source_exts": [".tf"]
+}

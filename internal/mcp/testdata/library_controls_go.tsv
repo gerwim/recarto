@@ -1,0 +1,45 @@
+# Go 1.26.4 standard library selection
+prose	How do I percent encode a query parameter in a URL?	QueryEscape
+prose	Where do we close connections that have been sitting idle?	Transport.CloseIdleConnections Client.CloseIdleConnections
+prose	What reads all bytes until the end of an input stream?	ReadAll
+prose	Which function copies exactly the requested number of bytes between streams?	CopyN
+prose	How do I send HTTP requests with a timeout?	Client.Do NewRequestWithContext Client.do Client.send
+prose	Which routine gracefully shuts down a web server after active requests finish?	Server.Shutdown
+prose	Where does the HTTP client decide whether it should follow a redirect?	Client.checkRedirect defaultCheckRedirect
+prose	How can I add a cookie to an outgoing HTTP request?	Request.AddCookie
+prose	Where do we recursively remove a directory and all its children?	RemoveAll removeAll
+prose	What creates a uniquely named temporary file?	CreateTemp
+prose	How do I read a whole file into memory?	ReadFile
+prose	Where are environment variables expanded in a string?	ExpandEnv Expand
+prose	Which function waits until a group of goroutines has finished?	WaitGroup.Wait
+prose	What lets me cancel a context with a custom reason?	WithCancelCause
+prose	Where do we run an action exactly once even when called concurrently?	Once.Do OnceFunc
+prose	What determines the maximum number of open database connections?	DB.SetMaxOpenConns
+prose	How do I abort a database transaction?	Tx.Rollback Tx.rollback
+prose	What parses a string as a time interval?	ParseDuration
+prose	Where is the elapsed time since a timestamp calculated?	Since Time.Sub
+prose	Which routine checks whether a byte slice contains valid UTF-8?	unicode/utf8/:Valid
+prose	How can I check if a piece of JSON is valid without decoding it?	encoding/json/:Valid encoding/json/:checkValid
+prose	Which option rejects unknown fields during JSON decoding?	Decoder.DisallowUnknownFields
+prose	What reads a single record from a CSV file?	encoding/csv/:Reader.Read encoding/csv/:Reader.readRecord
+prose	Where is a slice sorted while preserving the original order of equal elements?	SortStableFunc SliceStable Stable
+prose	What checks a file name against a wildcard pattern?	path/:Match path/:Glob
+prose	How do we split input into lines when scanning text?	ScanLines
+prose	Which function removes whitespace from both ends of a string?	strings/:TrimSpace
+prose	What replaces all occurrences of one substring with another?	strings/:ReplaceAll strings/:Replace
+prose	How do we get a random integer less than a given upper bound?	Intn Rand.Intn Rand.Int63n
+prose	How do I escape special characters in a regular expression?	QuoteMeta
+identifier	Transport.CloseIdleConnections	Transport.CloseIdleConnections
+identifier	NewRequestWithContext	NewRequestWithContext
+identifier	SetMaxOpenConns	DB.SetMaxOpenConns
+identifier	WithCancelCause	WithCancelCause
+identifier	WaitGroup.Wait	WaitGroup.Wait
+identifier	QuoteMeta	QuoteMeta
+absent	How is a refund issued to the original credit card?
+absent	Where do we adjust the price of an order for gift wrapping?
+absent	Which strategy selects the foreground color of a button?
+absent	Where do we train the neural network on the new dataset?
+absent	How is the winner of a chess tournament selected?
+absent	Where is an email campaign scheduled?
+absent	What converts miles per gallon to fuel consumption?
+absent	Where can I turn off background music for a game?

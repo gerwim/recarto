@@ -43,6 +43,11 @@ func Run(args []string, out io.Writer) (rerr error) {
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		return usage(out)
 	}
+	if cmd == "graph" {
+		if handled, err := graphInfo(out, rest); handled {
+			return err
+		}
+	}
 
 	// init operates on the working directory's files; no store needed.
 	if cmd == "init" {
@@ -121,7 +126,8 @@ func Run(args []string, out io.Writer) (rerr error) {
 		defer stop()
 	}
 
-	a, err := app.Open(app.Config{})
+	contextQuery := cmd == "graph" && len(rest) > 0 && (rest[0] == "context" || rest[0] == "impact")
+	a, err := app.Open(app.Config{DecideCodeless: contextQuery})
 	if err != nil {
 		return err
 	}
@@ -145,7 +151,7 @@ func usage(w io.Writer) error {
   config            turn features on or off: interactive in a terminal (or list|enable|disable|path)
   licenses          print Recarto's licence and the third-party notices
   serve             run the MCP server over stdio
-  hook <event>      run an agent hook (session-start|post-read|post-edit|augment|stop|shell|pre-invocation) [--agent] [--cmd]
+  hook <event>      run an agent hook (session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation) [--agent] [--cmd]
   status            repo id, branch, store size, indexed worktrees, memory counts, ledger
   doctor            health checks (db, WAL, integrity, git) (--quick: faster integrity check)
   repair            rebuild a corrupt store, salvaging memories (--path <store.db>)
@@ -156,7 +162,7 @@ func usage(w io.Writer) error {
   feedback          triage cross-repo Recarto bug reports (list|show|resolve) — works anywhere
   memory <sub>      inspect or rate memories (show|rate|disputed)
   index             build/refresh the code graph for this worktree (--force: full rebuild/heal)
-  graph <sub>       query the code graph (search|grep|callers|callees|impls|annotated|outline|arch|query|snippet)
+  graph <sub>       query the code graph (languages|context|impact|search|grep|refs|callers|callees|impls|annotated|outline|arch|query|snippet)
   compact           prune/decay memory + drop the graph of dead and unused worktrees (--force --dry-run --budget-tokens --vacuum --clusters --min-sim)
   snapshot          export|import the committable team memory (.recarto/memory.jsonl)
   todo list|done    list open todos, or mark one done

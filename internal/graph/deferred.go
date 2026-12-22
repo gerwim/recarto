@@ -104,7 +104,7 @@ type pendingEdit struct {
 	Path string `json:"path"`  // worktree-relative, slash-separated: files.path
 	Hash string `json:"hash"`  // sha256hex of the bytes the hook read
 	At   int64  `json:"at_ns"` // the hook's clock, Unix ns
-	// The stat the hook saw: the mtime in Unix ms, and the size.
+	// The stat the hook saw: the mtime in Unix ns, and the size.
 	Mtime int64  `json:"mtime"`
 	Size  int64  `json:"size"`
 	name  string // the record's file name in editsDir
@@ -195,7 +195,7 @@ func (e *Engine) pendingEdits(worktree string) (map[string][]pendingEdit, error)
 }
 
 // listedVersion is the version of a file that a pass's listing, begun at at
-// (Unix ns), saw before the pass read the file: its mtime (Unix ms) and size.
+// (Unix ns), saw before the pass read the file: its mtime (Unix ns) and size.
 // A read is given it only when the bytes read have that size, as only then
 // may the read have got it. The zero value is none.
 type listedVersion struct{ at, mtime, size int64 }

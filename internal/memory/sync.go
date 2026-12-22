@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/gerwim/recarto/internal/memtext"
 	"github.com/gerwim/recarto/internal/store"
 	"github.com/gerwim/recarto/internal/syncwire"
 )
@@ -165,16 +166,17 @@ func (e *Engine) SyncApplyTx(ctx context.Context, rec syncwire.Record, afterAppl
 // localRow is the subset of an existing memories row SyncApply needs to decide
 // LWW-overwrite vs. keep-local-but-merge-soft-signals.
 type localRow struct {
-	title, body        string
-	updatedAt          int64
-	confidence         float64
-	reinforcementCount int
-	pinned             bool
-	status             string
-	supersedesID       string
-	derived            feedbackDerived
-	disputeArchived    bool
-	archivedEpoch      int64
+	title, body, bugExtra string
+	kind                  Kind
+	updatedAt             int64
+	confidence            float64
+	reinforcementCount    int
+	pinned                bool
+	status                string
+	supersedesID          string
+	derived               feedbackDerived
+	disputeArchived       bool
+	archivedEpoch         int64
 }
 
 func votesFromWire(wv []syncwire.Vote) []SessionVote {
@@ -368,7 +370,7 @@ func (e *Engine) applyExistingContentUpdateTx(ctx context.Context, c store.Conn,
 	if err != nil {
 		return SyncNoop, err
 	}
-	searchText := BuildSearchText(rec.Title, rec.Body, unionedRefs)
+	searchText := NewMemory{Kind: local.kind, Title: rec.Title, Body: rec.Body, Refs: unionedRefs, Extra: rec.Extra}.searchText()
 	set := shingleSet(rec.Body)
 	bands := bandHashes(minHashSignature(set))
 	sim := simHash64(set)
@@ -408,7 +410,7 @@ func (e *Engine) applyExistingMetadataUpdateTx(ctx context.Context, c store.Conn
 		if err != nil {
 			return SyncNoop, err
 		}
-		searchText = BuildSearchText(local.title, local.body, unionedRefs)
+		searchText = memtext.Extend(BuildSearchText(local.title, local.body, unionedRefs), memtext.Cause(local.bugExtra))
 	}
 	if searchText != "" {
 		if _, err := c.ExecContext(ctx,
@@ -491,17 +493,18 @@ func (e *Engine) mergeCanonicalRefsAndReinforceTx(ctx context.Context, c store.C
 // existing canonical row (either via near-duplicate reinforce or an alias
 // replay/vote update). It returns (changed, finalStatus, err).
 func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetID string, rec syncwire.Record, nm NewMemory, doReinforce bool, now int64) (bool, error) {
-	var title, body, curStatus string
+	var title, body, curStatus, bugExtra string
 	var curPinnedInt, curDAInt int
 	var curConf float64
 	var curUpdatedAt, curArchivedEpoch int64
 	var curDerived feedbackDerived
 	if err := c.QueryRowContext(ctx,
-		`SELECT title, body, status, pinned, confidence, updated_at, dispute_archived, archived_epoch,
+		`SELECT title, body, CASE WHEN kind='bug' THEN extra ELSE '' END,
+                status, pinned, confidence, updated_at, dispute_archived, archived_epoch,
 		        upvote_count, noise_count, downvote_count, last_verified_at,
 		        disputed_at, dispute_reason, active_dispute_count
 		   FROM memories WHERE id = ?`, targetID).Scan(
-		&title, &body, &curStatus, &curPinnedInt, &curConf, &curUpdatedAt, &curDAInt, &curArchivedEpoch,
+		&title, &body, &bugExtra, &curStatus, &curPinnedInt, &curConf, &curUpdatedAt, &curDAInt, &curArchivedEpoch,
 		&curDerived.UpvoteCount, &curDerived.NoiseCount, &curDerived.DownvoteCount,
 		&curDerived.LastVerifiedAt, &curDerived.DisputedAt, &curDerived.DisputeReason,
 		&curDerived.ActiveDisputeCount); err != nil {
@@ -569,7 +572,7 @@ func (e *Engine) mergeIntoCanonicalTx(ctx context.Context, c store.Conn, targetI
 		if err != nil {
 			return false, err
 		}
-		searchText = BuildSearchText(title, body, unionedRefs)
+		searchText = memtext.Extend(BuildSearchText(title, body, unionedRefs), memtext.Cause(bugExtra))
 	}
 	if searchText != "" {
 		if _, err := c.ExecContext(ctx,
@@ -607,12 +610,13 @@ func loadLocalRowTx(ctx context.Context, c store.Conn, id string) (localRow, boo
 	var local localRow
 	var pinnedInt, daInt int
 	err := c.QueryRowContext(ctx,
-		`SELECT title, body, updated_at, confidence, reinforcement_count, pinned, status,
+		`SELECT title, body, kind, CASE WHEN kind='bug' THEN extra ELSE '' END,
+                updated_at, confidence, reinforcement_count, pinned, status,
 		        supersedes_id, upvote_count, noise_count, downvote_count,
 		        last_verified_at, disputed_at, dispute_reason, active_dispute_count,
 		        dispute_archived, archived_epoch
 		   FROM memories WHERE id=?`, id).
-		Scan(&local.title, &local.body, &local.updatedAt, &local.confidence,
+		Scan(&local.title, &local.body, &local.kind, &local.bugExtra, &local.updatedAt, &local.confidence,
 			&local.reinforcementCount, &pinnedInt, &local.status,
 			&local.supersedesID, &local.derived.UpvoteCount, &local.derived.NoiseCount,
 			&local.derived.DownvoteCount, &local.derived.LastVerifiedAt,
@@ -684,7 +688,7 @@ func (e *Engine) syncApplyAliasTx(ctx context.Context, c store.Conn, rec syncwir
 }
 
 func (e *Engine) syncInsertAbsentTx(ctx context.Context, c store.Conn, rec syncwire.Record, nm NewMemory, set map[string]struct{}, bands [lshBands]uint64, incomingStatus string, votesToPersist map[string]SessionVote) (SyncOutcome, string, error) {
-	searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	searchText := nm.searchText()
 	sim := simHash64(set)
 	// Do not mutate any local superseded target inside insert() during absent-insert;
 	// the target's own superseded update syncs independently.

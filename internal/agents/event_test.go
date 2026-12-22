@@ -5,6 +5,7 @@ import "testing"
 func TestKindFromString(t *testing.T) {
 	cases := map[string]EventKind{
 		"session-start": KindSessionStart,
+		"task-context":  KindTaskContext,
 		"post-read":     KindPostRead,
 		"post-edit":     KindPostEdit,
 		"augment":       KindAugment,

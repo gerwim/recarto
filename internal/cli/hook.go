@@ -113,7 +113,7 @@ func runHook(ctx context.Context, in io.Reader, out io.Writer, args []string) {
 // agents.RunHook, which calls open only when the event can act.
 func hook(ctx context.Context, open func(agents.Event) (*app.App, error), in io.Reader, out io.Writer, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("hook: event required (session-start|post-read|post-edit|augment|stop|shell|pre-invocation)")
+		return fmt.Errorf("hook: event required (session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation)")
 	}
 	event := args[0]
 

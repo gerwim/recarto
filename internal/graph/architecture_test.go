@@ -71,6 +71,26 @@ func TestArchitectureDependencyEdges(t *testing.T) {
 	}
 }
 
+func TestProjectMarkers(t *testing.T) {
+	for _, name := range []string{"dune-project", "example.opam", "rebar.config", "buf.yaml"} {
+		if !projectMarker(name) {
+			t.Errorf("missing project marker %q", name)
+		}
+	}
+}
+
+func TestProjectRootsCoalescesMarkers(t *testing.T) {
+	wt := t.TempDir()
+	for _, name := range []string{"Gemfile", "tool.gemspec", "package.json"} {
+		if err := os.WriteFile(filepath.Join(wt, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if roots := projectRoots(wt); len(roots) != 1 || roots[0] != "." {
+		t.Errorf("expected a single project, got %v", roots)
+	}
+}
+
 func TestArchitectureProjectAwareModules(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
@@ -88,9 +108,11 @@ func TestArchitectureProjectAwareModules(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Two nested projects: a C# project deep under backend/src, and the frontend.
 	mkProj("backend/src/Ordia.Domain", "Ordia.Domain.csproj", "Appointment.cs", "namespace Ordia.Domain;\nclass Appointment {}")
 	mkProj("frontend", "package.json", "app.ts", "export function App(){}")
+	mkProj("backend/src/feed", "Cargo.toml", "lib.rs", "pub fn feed() {}")
+	mkProj("backend/src/report", "build.gradle.kts", "Report.kt", "class Report")
+	mkProj("backend/src/backendMath", "math.fsproj", "Math.fs", "module Math\nlet zero = 0")
 
 	arch, err := e.Architecture(ctx, wt, "")
 	if err != nil {
@@ -105,6 +127,11 @@ func TestArchitectureProjectAwareModules(t *testing.T) {
 	}
 	if !names["frontend"] {
 		t.Errorf("modules %+v, want one named frontend (nearest package.json dir)", arch.Modules)
+	}
+	for _, name := range []string{"feed", "report", "backendMath"} {
+		if !names[name] {
+			t.Errorf("modules %+v, missing project %s", arch.Modules, name)
+		}
 	}
 }
 

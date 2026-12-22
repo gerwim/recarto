@@ -124,19 +124,6 @@ func TestResolveBenchProfile(t *testing.T) {
 	single := hasOthers == 0
 	t.Logf("single-worktree store = %v", single)
 
-	const nonCall = `UPDATE edges SET dst_node_id = (
-  SELECT n.id FROM nodes n
-    JOIN files f  ON f.id = n.file_id
-    JOIN files ef ON ef.id = edges.file_id
-   WHERE f.worktree = ?
-     AND (n.name = edges.dst_name OR n.qualified_name = edges.dst_name)
-     AND ( ef.language = f.language OR ( ef.language IN ('typescript','tsx','javascript')
-                AND f.language IN ('typescript','tsx','javascript') ) )
-   ORDER BY CASE WHEN f.id = edges.file_id THEN 0 ELSE 1 END,
-     CASE WHEN substr(f.path,1,instr(f.path,'/')) = substr(ef.path,1,instr(ef.path,'/')) THEN 0 ELSE 1 END,
-     f.path, n.start_byte, n.id LIMIT 1)
-WHERE dst_node_id IS NULL AND dst_name <> '' AND kind <> 'calls'
-  AND file_id IN (SELECT id FROM files WHERE worktree = ?)`
 	total := time.Now()
 	if err := e.st.WriteTxBulk(ctx, func(c store.Conn) error {
 		step := func(name string, fn func() (int64, error)) {
@@ -158,16 +145,8 @@ WHERE dst_node_id IS NULL AND dst_name <> '' AND kind <> 'calls'
 		}
 
 		step("drop idx_dst", exec(`DROP INDEX IF EXISTS idx_edge_candidates_dst`))
-		if single {
-			step("clear candidates", exec(`DELETE FROM edge_candidates`))
-			step("clear dst_node_id", exec(`UPDATE edges SET dst_node_id=NULL WHERE kind='calls' AND dst_node_id IS NOT NULL`))
-		} else {
-			step("clear candidates", exec(`DELETE FROM edge_candidates WHERE edge_id IN (
-  SELECT e.id FROM edges e JOIN files f ON f.id=e.file_id WHERE f.worktree=? AND e.kind='calls')`, wt))
-			step("clear dst_node_id", exec(`UPDATE edges SET dst_node_id=NULL WHERE kind='calls' AND dst_node_id IS NOT NULL
-  AND file_id IN (SELECT id FROM files WHERE worktree=?)`, wt))
-		}
-		step("non-call edges", exec(nonCall, wt, wt))
+		step("clear candidates", func() (int64, error) { return 0, clearCallCandidates(ctx, c, wt, single) })
+		step("non-call edges", func() (int64, error) { return 0, resolveNonCallEdges(ctx, c, wt) })
 
 		// Call-edge resolution via the exact production helpers: shared maps, the
 		// fold-per-strategy passes, S6, then the winner write-back.
@@ -178,22 +157,24 @@ WHERE dst_node_id IS NULL AND dst_name <> '' AND kind <> 'calls'
 			return 0, err
 		})
 		step("build recv_types", func() (int64, error) { return 0, buildReceiverTypes(ctx, c, wt, m) })
-		winners := make(map[string]denormWinner, len(m.edges))
-		step("S1 self", func() (int64, error) {
-			return 0, foldStrategy(ctx, c, m, winners, stratSelf+returningCandidates, wt, wt)
+		step("local + S1 self", func() (int64, error) {
+			return 0, resolveLocalAndSelf(ctx, c, m)
 		})
 		step("S2 typed (shared)", func() (int64, error) {
-			return 0, foldStrategy(ctx, c, m, winners, stratTypedReceiverShared+returningCandidates, wt)
+			return 0, foldStrategy(ctx, c, m, stratTypedReceiverShared+returningCandidates, wt)
+		})
+		step("S2b inherited", func() (int64, error) {
+			return 0, foldStrategy(ctx, c, m, stratInheritedShared+returningCandidates, wt, wt)
 		})
 		step("S3 static", func() (int64, error) {
-			return 0, foldStrategy(ctx, c, m, winners, stratStatic+returningCandidates, wt, wt)
+			return 0, resolveStatic(ctx, c, m)
 		})
 		step("S4 iface (shared)", func() (int64, error) {
-			return 0, foldStrategy(ctx, c, m, winners, stratInterfaceShared+returningCandidates, wt)
+			return 0, foldStrategy(ctx, c, m, stratInterfaceShared+returningCandidates, wt)
 		})
-		step("S5 name", func() (int64, error) { return 0, resolveNameFallback(ctx, c, wt, m.files, winners) })
-		step("S6 ctor", func() (int64, error) { return 0, stratImplicitCtorFold(ctx, c, wt, m, winners) })
-		step("denormalize", func() (int64, error) { return 0, applyWinners(ctx, c, winners) })
+		step("S5 name", func() (int64, error) { return 0, resolveNameFallback(ctx, c, m) })
+		step("S6 ctor", func() (int64, error) { return 0, resolveImplicitConstructors(ctx, c, m) })
+		step("denormalize", func() (int64, error) { return 0, applyWinners(ctx, c, m.calls) })
 		step("rebuild idx_dst", exec(`CREATE INDEX IF NOT EXISTS idx_edge_candidates_dst ON edge_candidates(dst_node_id)`))
 		step("analyze", func() (int64, error) {
 			if _, err := c.ExecContext(ctx, `PRAGMA analysis_limit=1000`); err != nil {

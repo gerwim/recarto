@@ -36,7 +36,12 @@ func Handle(ctx context.Context, a *app.App, ev Event) (Result, error) {
 		defer done()
 		a = ca
 	}
-	// Every hook that reaches the store counts as use of its worktree; NoteUsed
+	// A prompt only consults the existing index. In particular it should
+	// never wait for the maintenance write that marks a worktree used.
+	if ev.Kind == KindTaskContext {
+		return handleTaskContext(ctx, a, ev)
+	}
+	// Every other hook that reaches the store counts as use of its worktree; NoteUsed
 	// writes only an hour-old mark, so a hook that otherwise reads takes no write
 	// lock. A lost mark only lets the sweep drop this graph sooner; the next use
 	// re-indexes it. So a session start does not wait for it behind another
@@ -220,6 +225,7 @@ const (
 	readMetric   = "lines:"
 	shownMetric  = "surfaced:"
 	searchMetric = "augment:"
+	taskMetric   = "task:"
 )
 
 // blockMetric marks a conversation that got the full session-start block.
@@ -580,7 +586,7 @@ func applySource(ctx context.Context, a *app.App, scope, source string) (resumed
 	}
 	switch source {
 	case "compact", "clear":
-		return false, a.Ledger.Delete(ctx, scope, readMetric, shownMetric, searchMetric)
+		return false, a.Ledger.Delete(ctx, scope, readMetric, shownMetric, searchMetric, taskMetric)
 	case "resume":
 		n, err := a.Ledger.Get(ctx, scope, blockMetric)
 		return n > 0, err
@@ -867,13 +873,7 @@ func handlePostEdit(ctx context.Context, a *app.App, ev Event) (Result, error) {
 
 	// Incremental reindex before surfacing anchored notes so an edit that
 	// introduces symbol/file drift surfaces its drift caveat immediately.
-	// If the file vanished between edit and hook, ignore the stat/read error.
-	var reindexErr error
-	if content, err := os.ReadFile(abs); err == nil {
-		if info, err := os.Stat(abs); err == nil {
-			reindexErr = target.Graph.ReindexFileIncremental(ctx, target.Git.Worktree, rel, content, info.ModTime().UnixMilli(), info.Size())
-		}
-	}
+	reindexErr := target.Graph.ReindexEditedFile(ctx, target.Git.Worktree, rel)
 	res := Result{Context: strings.Join(anchoredNotes(ctx, a, conversation(ev), target, rel), "\n")}
 	return res, reindexErr
 }
@@ -946,7 +946,7 @@ const stopNudgeEditThreshold = 3
 // fallback (low-edit sessions, memories already recorded, or any fault in the
 // nudge decision). Conversation-heavy low-edit sessions are exactly where
 // preference corrections surface, so it must not disappear with the nudge.
-const stopCaptureReminder = "recarto: before ending, record any new learnings, bug fixes and preferences with the recarto MCP tools `record_memory` and `record_bug` — e.g. if the user corrected your approach or stated a style/workflow choice."
+const stopCaptureReminder = "recarto: before ending, record any new learnings, bug fixes and explicit long-term preferences worth reusing with the recarto MCP tools `record_memory` and `record_bug`."
 
 // stopIssueReminder follows stopCaptureReminder while issue reports are on.
 const stopIssueReminder = " And if Recarto itself errored, ranked the wrong result first, confused you, or lacked a capability you needed this session, call the recarto MCP tool `report_recarto_issue` so it can be fixed."
@@ -1061,8 +1061,7 @@ func handleStop(ctx context.Context, writes context.Context, a *app.App, ev Even
 		return Result{SystemMessage: reminder}, nil
 	}
 	// "Recorded anything" must count reinforcements too: Record on a near-dup
-	// bumps only updated_at (created_at stays with the original), and the
-	// contract is "record freely — repeated learnings converge", so a session
+	// bumps only updated_at (created_at stays with the original), and a session
 	// whose record converged must not be told it recorded nothing. Inserts stamp
 	// updated_at = created_at, so they count through the same predicate; the
 	// status filter keeps archive/supersede/resolve/done bumps out. Known benign
@@ -1094,7 +1093,7 @@ func handleStop(ctx context.Context, writes context.Context, a *app.App, ev Even
 		}
 	}
 	markErr := markNudged(writes, a, ev.SessionID)
-	reason := fmt.Sprintf("recarto: you made %d edits this session and recorded nothing. Record learnings, preferences (especially if the user corrected your approach), or bug fixes now with the recarto MCP tools `record_memory` and `record_bug`", edits)
+	reason := fmt.Sprintf("recarto: you made %d edits this session and recorded nothing. Save durable lessons, explicit preferences or bug fixes with the recarto MCP tools `record_memory` and `record_bug`", edits)
 	if f.On(features.IssueReports) {
 		reason += " — and `report_recarto_issue` if Recarto itself misbehaved"
 	}

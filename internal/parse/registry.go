@@ -1,95 +1,73 @@
 // Package parse turns source files into a normalized symbol/edge graph using
-// tree-sitter. It is the ONLY package that links the tree-sitter C library
-// (CGO); every C-allocating object (Parser/Tree/Query/QueryCursor) is closed
-// here behind ParseFile, so no raw C object escapes the package.
+// Tree-sitter. Every allocating C object (parser, tree, query, query cursor)
+// is closed here. The grammar package holds only static language descriptors.
 package parse
 
 import (
 	"fmt"
-	"path/filepath"
-	"strings"
 	"sync"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
-	tscs "github.com/tree-sitter/tree-sitter-c-sharp/bindings/go"
-	tsgo "github.com/tree-sitter/tree-sitter-go/bindings/go"
-	tsjs "github.com/tree-sitter/tree-sitter-javascript/bindings/go"
-	tspy "github.com/tree-sitter/tree-sitter-python/bindings/go"
-	tsrust "github.com/tree-sitter/tree-sitter-rust/bindings/go"
-	tsts "github.com/tree-sitter/tree-sitter-typescript/bindings/go"
+
+	"github.com/gerwim/recarto/internal/parse/grammar"
 )
 
-// Registry holds the per-language grammars and their queries, each compiled on
-// first use. Build once per process; safe for concurrent ParseFile calls (each
-// creates its own Parser).
+// Registry compiles each language's query on first use. Different languages
+// can compile concurrently. Each parse owns its parser, tree and cursor.
 type Registry struct {
-	langs map[string]*sitter.Language
-
-	mu      sync.Mutex
-	queries map[string]*sitter.Query
+	mu      sync.RWMutex // a query must stay alive for the entire parse
+	queries map[string]*languageQuery
 }
 
-// NewRegistry registers every language. It compiles no query: compiling them all
-// costs ~0.25 s of CPU, which every hook and CLI process paid at start-up even
-// when it parsed nothing. A malformed query surfaces on that language's first
-// ParseFile (and in the package tests).
+type languageQuery struct {
+	once sync.Once
+	q    *sitter.Query
+	err  error
+}
+
+// NewRegistry does no compilation. Hooks that never parse a file pay no
+// grammar compilation cost, regardless of how many languages we support.
 func NewRegistry() (*Registry, error) {
-	return &Registry{
-		langs: map[string]*sitter.Language{
-			"go":         sitter.NewLanguage(tsgo.Language()),
-			"csharp":     sitter.NewLanguage(tscs.Language()),
-			"typescript": sitter.NewLanguage(tsts.LanguageTypescript()),
-			"tsx":        sitter.NewLanguage(tsts.LanguageTSX()),
-			"javascript": sitter.NewLanguage(tsjs.Language()),
-			"rust":       sitter.NewLanguage(tsrust.Language()),
-			"python":     sitter.NewLanguage(tspy.Language()),
-		},
-		queries: map[string]*sitter.Query{},
-	}, nil
+	r := &Registry{queries: make(map[string]*languageQuery)}
+	for _, id := range grammar.IDs() {
+		r.queries[id] = &languageQuery{}
+	}
+	return r, nil
 }
 
-// query returns lang's compiled query, compiling it on first use.
+// query is called with r.mu held for reading.
 func (r *Registry) query(lang string) (*sitter.Query, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if q, ok := r.queries[lang]; ok {
-		return q, nil
+	slot := r.queries[lang]
+	if slot == nil {
+		return nil, fmt.Errorf("parse: unsupported language %q", lang)
 	}
-	q, qErr := sitter.NewQuery(r.langs[lang], querySources()[lang])
-	if qErr != nil {
-		return nil, fmt.Errorf("parse: compile %s query: %v", lang, qErr)
-	}
-	r.queries[lang] = q
-	return q, nil
+	slot.once.Do(func() {
+		src, err := querySource(lang)
+		if err != nil {
+			slot.err = err
+			return
+		}
+		q, qErr := sitter.NewQuery(grammar.Lookup(lang), src)
+		if qErr != nil {
+			slot.err = fmt.Errorf("parse: compile %s query: %v", lang, qErr)
+			return
+		}
+		slot.q = q
+	})
+	return slot.q, slot.err
 }
 
-// Close releases the compiled queries (must-Close discipline).
+// Close waits for in-flight parses before releasing their compiled queries.
 func (r *Registry) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for lang, q := range r.queries {
-		q.Close()
-		delete(r.queries, lang)
+	for lang, slot := range r.queries {
+		if slot.q != nil {
+			slot.q.Close()
+		}
+		r.queries[lang] = &languageQuery{}
 	}
 }
 
-// LangForExt returns the language id for a path's extension, or ok=false.
-func LangForExt(path string) (string, bool) {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".go":
-		return "go", true
-	case ".cs":
-		return "csharp", true
-	case ".ts":
-		return "typescript", true
-	case ".tsx":
-		return "tsx", true
-	case ".js", ".jsx", ".mjs", ".cjs":
-		return "javascript", true
-	case ".rs":
-		return "rust", true
-	case ".py": // not .pyi: stubs repeat the .py definitions, making every lookup ambiguous
-		return "python", true
-	}
-	return "", false
-}
+// LangForExt returns the language id for a path, or ok=false.
+func LangForExt(path string) (string, bool) { return grammar.ForPath(path) }

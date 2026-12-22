@@ -68,7 +68,7 @@ func writeSrc(t *testing.T, wt, rel string, src []byte) ([]byte, int64, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return src, info.ModTime().UnixMilli(), info.Size()
+	return src, info.ModTime().UnixNano(), info.Size()
 }
 
 // writeGo writes rel in wt defining fns and returns its bytes and stat, as the
@@ -581,7 +581,7 @@ func TestSameStatEditAfterTheReadIsReadByTheNextPass(t *testing.T) {
 	if err := os.WriteFile(p, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(p, time.UnixMilli(mtime), time.UnixMilli(mtime)); err != nil {
+	if err := os.Chtimes(p, time.Unix(0, mtime), time.Unix(0, mtime)); err != nil {
 		t.Fatal(err)
 	}
 	f.postEdit("a.go", b, mtime, size)

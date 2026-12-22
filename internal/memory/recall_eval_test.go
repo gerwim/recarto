@@ -12,6 +12,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/embedding"
+	"github.com/gerwim/recarto/internal/embedding/minilm"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
 )
@@ -83,6 +84,8 @@ func importRecallFixture(t testing.TB, e *Engine, memories []recallFixtureMemory
 }
 
 func TestRecallQualityGate(t *testing.T) {
+	t.Setenv("RECARTO_RECALL_FLOOR", "1")
+	t.Setenv("RECARTO_SEMANTIC", "1")
 	fixture := readRecallFixture(t)
 	st := newTestStore(t)
 	eng := New(st, ledger.New(st), clock.NewFake(time.UnixMilli(1_790_000_000_000)))
@@ -110,6 +113,10 @@ func TestRecallQualityGate(t *testing.T) {
 	}
 	if hybrid.unrelatedEmpty < 38 {
 		t.Errorf("unrelated empty = %d/%d, want at least 38", hybrid.unrelatedEmpty, len(fixture.Unrelated))
+	}
+
+	if minilm.Default() != nil && (hybrid.paraphrase.rAt5 < 0.81 || hybrid.paraphrase.hitAt5 < 0.92) {
+		t.Errorf("contextual reranking quality regressed: %+v", hybrid.paraphrase)
 	}
 
 	eng.SetEmbedder(nil)
@@ -222,19 +229,7 @@ func BenchmarkRecallText(b *testing.B) {
 				} else {
 					b.Setenv("RECARTO_SEMANTIC", "0")
 				}
-				st, err := store.Open(filepath.Join(b.TempDir(), "store.db"))
-				if err != nil {
-					b.Fatal(err)
-				}
-				defer st.Close()
-				e := New(st, ledger.New(st), clock.NewFake(time.UnixMilli(1_790_000_000_000)))
-				importRecallFixture(b, e, fixture.Memories)
-				for i := len(fixture.Memories); i < target; i++ {
-					text := fmt.Sprintf("item%04d token%04d key%04d value%04d alpha beta gamma", i, i, i, i)
-					if _, _, _, err := e.Record(context.Background(), NewMemory{Kind: KindLearning, Title: fmt.Sprintf("Recall benchmark entry %04d", i), Body: text}); err != nil {
-						b.Fatal(err)
-					}
-				}
+				e := benchmarkRecallEngine(b, fixture, target)
 				if _, err := e.Recall(context.Background(), RecallQuery{TaskHint: "recarto memory recall", Branch: "master"}); err != nil {
 					b.Fatal(err)
 				}
@@ -242,6 +237,53 @@ func BenchmarkRecallText(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					if _, err := e.Recall(context.Background(), RecallQuery{TaskHint: "recarto memory recall", Branch: "master"}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func benchmarkRecallEngine(b *testing.B, fixture recallFixture, target int) *Engine {
+	b.Helper()
+	st, err := store.Open(filepath.Join(b.TempDir(), "store.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+	e := New(st, ledger.New(st), clock.NewFake(time.UnixMilli(1_790_000_000_000)))
+	importRecallFixture(b, e, fixture.Memories)
+	for i := len(fixture.Memories); i < target; i++ {
+		text := fmt.Sprintf("item%04d token%04d key%04d value%04d alpha beta gamma", i, i, i, i)
+		if _, _, _, err := e.Record(context.Background(), NewMemory{Kind: KindLearning, Title: fmt.Sprintf("Recall benchmark entry %04d", i), Body: text}); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	return e
+}
+
+// Time an empty persistent cache separately from a repeated warm lookup.
+// Resetting the derived vectors is excluded, as is seeding the memories.
+func BenchmarkRecallCold(b *testing.B) {
+	fixture := readRecallFixture(b)
+	for _, target := range []int{73, 1000} {
+		for _, mode := range []string{"fast", "1"} {
+			b.Run(fmt.Sprintf("memories-%d/mode-%s", target, mode), func(b *testing.B) {
+				b.Setenv("RECARTO_SEMANTIC", mode)
+				e := benchmarkRecallEngine(b, fixture, target)
+				ctx := b.Context()
+				q := RecallQuery{TaskHint: "recarto memory recall", Branch: "master"}
+				b.ReportAllocs()
+				for b.Loop() {
+					b.StopTimer()
+					if _, err := e.st.DB.ExecContext(ctx, "DELETE FROM memory_vectors"); err != nil {
+						b.Fatal(err)
+					}
+					e.vectors.Store(nil)
+					b.StartTimer()
+					if _, err := e.Recall(ctx, q); err != nil {
 						b.Fatal(err)
 					}
 				}

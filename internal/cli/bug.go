@@ -122,11 +122,19 @@ func bugSearch(ctx context.Context, a *app.App, w io.Writer, args []string) erro
 		if title == "" {
 			title = "(untitled)"
 		}
-		// Include the kind: recall always includes pinned do_not_repeat memories
-		// (budget-exempt), so a result here isn't guaranteed to be a bug.
-		fmt.Fprintf(w, "• [%s] %s  (score %.3f)\n", r.Record.Kind, title, r.Score)
-		if fix, ok := r.Record.Extra["fix"].(string); ok && fix != "" {
-			fmt.Fprintf(w, "    fix: %s\n", fix)
+		if _, err := fmt.Fprintf(w, "• [%s] %s  (score %.3f)\n", r.Record.Kind, title, r.Score); err != nil {
+			return err
+		}
+		fix, _ := r.Record.Extra["fix"].(string)
+		cause, _ := r.Record.Extra["root_cause"].(string)
+		switch {
+		case fix != "":
+			_, err = fmt.Fprintf(w, "    fix: %s\n", fix)
+		case cause != "":
+			_, err = fmt.Fprintf(w, "    cause: %s\n", cause)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

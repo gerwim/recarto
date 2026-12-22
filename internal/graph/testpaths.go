@@ -6,16 +6,17 @@ import (
 	"strings"
 )
 
-// testFileSuffixes are unambiguous test-file naming conventions across ecosystems
-// (Go, xUnit/NUnit C#, Jest/Vitest TS/JS, Rust — whose tests/ dir is a segment
-// match below — and pytest, whose test_*.py prefix isTestPath checks). Like the
-// generated-file list these are deliberately narrow: a false positive demotes
-// hand-written product code, which would be a quality regression.
+// Prefer delimited suffixes. A false positive demotes product code.
 var testFileSuffixes = []string{
 	"_test.go", "_test.rs", "_tests.rs", "_test.py",
-	"tests.cs", "test.cs",
+	"_test.erl", "_tests.erl", "_suite.erl", "_test.ml", "_tests.ml", ".tftest.hcl",
+	"_test.c", "_test.cc", "_test.cpp", "_test.cxx", "_test.zig",
+	"_test.dart", "_test.exs", "_test.rb", "_spec.rb", "_spec.lua",
+	".tests.ps1", "_test.cs", "_tests.cs", ".test.cs", ".tests.cs",
 	".test.ts", ".test.tsx", ".test.js", ".test.jsx",
 	".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx",
+	".test.mts", ".test.cts", ".test.mjs", ".test.cjs",
+	".spec.mts", ".spec.cts", ".spec.mjs", ".spec.cjs",
 }
 
 // isTestPath reports whether a repo-relative path looks like test code.
@@ -27,14 +28,25 @@ var testFileSuffixes = []string{
 // since the segment test is exact — because demoting real code is worse than
 // leaving a test slightly high.
 func isTestPath(p string) bool {
+	// Match FooTest.java but leave Contest.java and Latest.cs alone.
+	name := path.Base(p)
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	switch strings.ToLower(ext) {
+	case ".cs", ".fs", ".java", ".kt", ".scala", ".php", ".swift", ".m":
+		if strings.HasSuffix(stem, "Test") || strings.HasSuffix(stem, "Tests") {
+			return true
+		}
+	}
 	p = strings.ToLower(p)
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "test" || seg == "tests" {
+		if seg == "test" || seg == "tests" || seg == "__tests__" {
 			return true
 		}
 	}
 	base := path.Base(p)
-	if (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) || base == "conftest.py" || base == "tests.py" {
+	if (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) || base == "conftest.py" || base == "tests.py" ||
+		base == "test.cs" || base == "tests.cs" || base == "runtests.jl" {
 		return true
 	}
 	return slices.ContainsFunc(testFileSuffixes, func(suf string) bool {

@@ -304,14 +304,11 @@ func buildReplacement(ctx context.Context, srcPath, tmp string, stats *RepairSta
 		stats.Tables[q.table] = ts
 	}
 
-	// Rebuild the memory FTS index from the salvaged rows. search_text is stored
-	// on the memories row, so the index is fully derivable. Only ACTIVE memories
-	// are indexed: every write path (supersede, archive, todo done, feedback
-	// resolve) deletes terminal rows from memories_fts, and a rebuild that
-	// re-indexed them would resurrect them as lexical candidates.
-	if _, err := dst.ExecContext(ctx,
-		`INSERT INTO memories_fts(memory_id, search_text)
-		 SELECT id, search_text FROM memories WHERE status = 'active'`); err != nil {
+	// The salvaged rows may have come from an older schema.
+	if _, err := backfillBugCauses(ctx, dst); err != nil {
+		return fmt.Errorf("restore bug diagnoses: %w", err)
+	}
+	if err := populateMemoryFTS(ctx, dst); err != nil {
 		return fmt.Errorf("rebuild memory index: %w", err)
 	}
 

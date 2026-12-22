@@ -52,8 +52,10 @@ func TestParityWithReference(t *testing.T) {
 	if err := json.Unmarshal(b, &fixture); err != nil {
 		t.Fatal(err)
 	}
+	m := Default()
+	m.load()
 	for i, c := range fixture.Cases {
-		if got := tokenIDs(c.Text); !slices.Equal(got, c.IDs) {
+		if got := m.tokenizer.Encode(c.Text, 2048, -1); !slices.Equal(got, c.IDs) {
 			t.Errorf("case %d token IDs differ\n got: %v\nwant: %v", i, got, c.IDs)
 		}
 		got := Default().Embed(c.Text)
@@ -106,12 +108,6 @@ func TestEmbedNormalizedAndDeterministic(t *testing.T) {
 	}
 	if math.Abs(math.Sqrt(norm2)-1) > 1e-5 {
 		t.Fatalf("vector norm = %.8f, want 1", math.Sqrt(norm2))
-	}
-}
-
-func TestFold(t *testing.T) {
-	if got := Fold("Résumé İ"); got != "resume i" {
-		t.Fatalf("Fold = %q, want %q", got, "resume i")
 	}
 }
 

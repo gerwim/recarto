@@ -81,7 +81,7 @@ func (e *Engine) RecordFeedbackOccurrence(ctx context.Context, occurrenceID stri
 		}
 
 		newID := ids.New()
-		searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+		searchText := nm.searchText()
 		if err := e.insert(ctx, c, newID, nm, searchText, sim, bands, now, nil); err != nil {
 			return err
 		}

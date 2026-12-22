@@ -1,9 +1,6 @@
 package graph
 
 import (
-	"context"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -97,30 +94,14 @@ SELECT sn.qualified_name, dn.qualified_name, ec.method
 // call never binds a same-named method, and impl blocks stay out of the way of
 // their type in snippet lookups.
 func TestRustGraph(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	wt := t.TempDir() // snippets read source back from the worktree
+	ctx := t.Context()
 	files := map[string][]byte{
 		"src/shapes.rs": rustShapes, "src/main.rs": rustMain,
 		// more impl blocks of Circle, each in its own file
 		"src/fmt.rs": []byte("impl std::fmt::Display for Circle {}\n"),
 		"src/eq.rs":  []byte("impl PartialEq for Circle {}\n"),
 	}
-	for path, src := range files {
-		full := filepath.Join(wt, filepath.FromSlash(path))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, src, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.IndexFile(ctx, wt, path, src, 1, int64(len(src))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := e.Resolve(ctx, wt, noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
+	e, wt := indexedWorktree(t, files)
 
 	got := callCandidates(t, e)
 	for _, want := range []string{
@@ -212,9 +193,7 @@ func TestRustGraph(t *testing.T) {
 // TestRustPathSymbols: Rust writes item paths with "::" (Body::let_go) while
 // qualified names are dotted (Body.let_go); every symbol lookup accepts both.
 func TestRustPathSymbols(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	wt := t.TempDir()
+	ctx := t.Context()
 	src := []byte(`pub struct Body;
 
 impl Body {
@@ -228,18 +207,7 @@ pub mod geo {
 
 fn run(b: &Body) { b.let_go(); }
 `)
-	if err := os.MkdirAll(filepath.Join(wt, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wt, "src", "lib.rs"), src, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.IndexFile(ctx, wt, "src/lib.rs", src, 1, int64(len(src))); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Resolve(ctx, wt, noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
+	e, wt := indexedWorktree(t, map[string][]byte{"src/lib.rs": src})
 
 	if snip, cands, err := e.SnippetByName(ctx, wt, "Body::let_go"); err != nil || !snip.Found || snip.QualifiedName != "Body.let_go" {
 		t.Errorf("SnippetByName(Body::let_go) = %+v, candidates %+v, err %v; want Body.let_go", snip, cands, err)
@@ -286,5 +254,51 @@ fn run(b: &Body) { b.let_go(); }
 	}
 	if len(nodes) != 1 || nodes[0].QualifiedName != "Body.let_go" {
 		t.Errorf("Query(name Body::let_go) = %+v; want Body.let_go", nodes)
+	}
+}
+
+func TestRustConstGraph(t *testing.T) {
+	const code = `pub const trait Lookup { fn find(&self) -> usize; }
+pub struct Directory<A>(A);
+const impl<A: [const] Provider + [const] Destruct> Lookup for Directory<A> {
+    #[inline]
+    fn find(&self) -> usize { 3 }
+}
+impl<A> Directory<A> {
+    pub const fn contains(&self, f: impl [const] Fn(usize) -> bool) -> bool { f(self.find()) }
+}
+`
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": []byte(code)})
+	ctx := t.Context()
+	impls, err := e.Implementations(ctx, wt, "Lookup", "down", 10)
+	if err != nil || len(impls) != 1 || impls[0].QualifiedName != "Directory" || impls[0].Line != 3 {
+		t.Fatalf("implementations: %+v, %v", impls, err)
+	}
+	for name, want := range map[string]string{
+		"Directory::find":     "#[inline]\n    fn find(&self) -> usize { 3 }",
+		"Directory::contains": "pub const fn contains(&self, f: impl [const] Fn(usize) -> bool) -> bool { f(self.find()) }",
+	} {
+		r, _, err := e.LookupSnippet(ctx, wt, "", name)
+		if err != nil || !r.Found || strings.TrimSpace(r.Snippet) != want {
+			t.Errorf("snippet for %s: %+v, %v", name, r, err)
+		}
+	}
+}
+
+func TestRustDeclarativeMacroReferences(t *testing.T) {
+	const code = `pub(crate) macro send($x:expr) { dispatch($x) }
+fn dispatch(value: u8) {}
+pub fn run() { send!(build()); }
+fn build() -> u8 { 5 }
+`
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": []byte(code)})
+	ctx := t.Context()
+	got, _, err := e.LookupSnippet(ctx, wt, "", "send")
+	if err != nil || !got.Found || strings.TrimSpace(got.Snippet) != strings.SplitN(code, "\n", 2)[0] {
+		t.Fatalf("macro snippet: %+v, %v", got, err)
+	}
+	refs, meta, err := e.References(ctx, wt, "send", 10)
+	if err != nil || !meta.Resolved || meta.Truncated || len(refs) != 1 || refs[0].Match != "resolved" || refs[0].From != "run" {
+		t.Errorf("macro references: %+v, %+v, %v", refs, meta, err)
 	}
 }

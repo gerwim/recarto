@@ -361,6 +361,7 @@ func windowsHandlers(t *testing.T, settingsPath, binary string) map[string]int {
 // wantWindowsHandlers is every recarto hook once, in exec form.
 func wantWindowsHandlers() map[string]int {
 	want := map[string]int{
+		"UserPromptSubmit\t\t\thook task-context --agent claude":   1,
 		"SessionStart\t\t\thook session-start --agent claude":      1,
 		"PostToolUse\tRead\t\thook post-read --agent claude":       1,
 		"PostToolUse\tEdit|Write\t\thook post-edit --agent claude": 1,

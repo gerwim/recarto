@@ -106,23 +106,7 @@ func TestSearchDemotesGeneratedBelowHandwritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) == 0 {
-		t.Fatal("search returned nothing")
-	}
-	// First result must be hand-written.
-	if isGeneratedPath(got[0].Path) {
-		t.Fatalf("generated result ranked first: %v", resultPaths(got))
-	}
-	// Generated results are still present (no recall loss).
-	var sawGen bool
-	for _, r := range got {
-		if isGeneratedPath(r.Path) {
-			sawGen = true
-		}
-	}
-	if !sawGen {
-		t.Fatalf("generated results were dropped entirely: %v", resultPaths(got))
-	}
+	assertSearchDemotion(t, got, isGeneratedPath)
 }
 
 // TestSearchGuidedExactCandidateInGeneratedNotDemoted guards the contract that an

@@ -336,11 +336,11 @@ func TestTier2Rules(t *testing.T) {
 
 	// Boundary cases that must be accepted.
 	accepted := []string{
-		"password = Ab1!Cd2@Ef3#Gh4$Ij5",                 // len 19 (< 20)
-		"password = aaaaaaaaaaaaaaaaaaaaaaaa",            // low entropy, single class
-		"password = abababababababababababab",            // low entropy (< 3.8)
-		"secret = stripe_webhook_signing_secret_key",     // single-case snake_case identifier
-		"api_key = MY_PRODUCTION_API_KEY_NAME",           // single-case UPPER_SNAKE identifier
+		"password = Ab1!Cd2@Ef3#Gh4$Ij5",                   // len 19 (< 20)
+		"password = aaaaaaaaaaaaaaaaaaaaaaaa",              // low entropy, single class
+		"password = abababababababababababab",              // low entropy (< 3.8)
+		"secret = stripe_webhook_signing_secret_key",       // single-case snake_case identifier
+		"api_key = MY_PRODUCTION_API_KEY_NAME",             // single-case UPPER_SNAKE identifier
 		"password = " + "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", // low entropy repeated hex
 	}
 	for _, text := range accepted {

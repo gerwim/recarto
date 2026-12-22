@@ -113,6 +113,16 @@
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "/usr/local/bin/recarto hook task-context --agent claude",
+            "type": "command"
+          }
+        ]
+      }
     ]
   }
 }

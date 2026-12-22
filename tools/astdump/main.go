@@ -9,37 +9,12 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
-	tscs "github.com/tree-sitter/tree-sitter-c-sharp/bindings/go"
-	tsgo "github.com/tree-sitter/tree-sitter-go/bindings/go"
-	tsjs "github.com/tree-sitter/tree-sitter-javascript/bindings/go"
-	tspy "github.com/tree-sitter/tree-sitter-python/bindings/go"
-	tsrust "github.com/tree-sitter/tree-sitter-rust/bindings/go"
-	tsts "github.com/tree-sitter/tree-sitter-typescript/bindings/go"
-)
 
-func langFor(path string) *sitter.Language {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".cs":
-		return sitter.NewLanguage(tscs.Language())
-	case ".go":
-		return sitter.NewLanguage(tsgo.Language())
-	case ".ts":
-		return sitter.NewLanguage(tsts.LanguageTypescript())
-	case ".tsx":
-		return sitter.NewLanguage(tsts.LanguageTSX())
-	case ".js", ".jsx", ".mjs", ".cjs":
-		return sitter.NewLanguage(tsjs.Language())
-	case ".rs":
-		return sitter.NewLanguage(tsrust.Language())
-	case ".py":
-		return sitter.NewLanguage(tspy.Language())
-	}
-	return nil
-}
+	"github.com/gerwim/recarto/internal/parse/grammar"
+)
 
 func dump(n *sitter.Node, src []byte, field string, depth int) {
 	if !n.IsNamed() {
@@ -72,18 +47,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	lang := langFor(os.Args[1])
-	if lang == nil {
-		fmt.Fprintf(os.Stderr, "astdump: no grammar for %s\n", os.Args[1])
-		os.Exit(1)
-	}
-	p := sitter.NewParser()
-	defer p.Close()
-	if err := p.SetLanguage(lang); err != nil {
+	id, _ := grammar.ForPath(os.Args[1])
+	tree, _, err := grammar.Parse(id, os.Args[1], src)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	tree := p.Parse(src, nil)
 	defer tree.Close()
 	dump(tree.RootNode(), src, "", 0)
 }

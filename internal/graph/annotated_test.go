@@ -99,3 +99,63 @@ func TestAnnotatedSuffixTolerant(t *testing.T) {
 		t.Errorf("Annotated(SerializableAttribute) = %v, want Data (written [Serializable])", keys(annNames(long)))
 	}
 }
+
+// Attribute lookups must not mistake a similarly named test method for
+// the attribute class. A change to XAttribute also affects [X] elsewhere.
+func TestCSharpAttributeTargets(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	const uses = `using Tags = Right;
+namespace App;
+class Suite {
+    [Test] void Test() {}
+    [Tags.Audit] void Start() {}
+    [global::Right.AuditAttribute] void Stop() {}
+    [Right.Track<int>] void Track() {}
+    [Mark] void Marked() {}
+}`
+	const initial = `namespace Wrong { class AuditAttribute : System.Attribute {} }
+namespace Right {
+    class TrackAttribute<T> : System.Attribute {}
+    class Mark : System.Attribute {}
+}`
+	for path, src := range map[string]string{"Suite.cs": uses, "Tags.cs": initial} {
+		if err := e.IndexFile(ctx, "/wt", path, []byte(src), 1, int64(len(src))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage, audit string) {
+		t.Helper()
+		for method, want := range map[string]string{
+			"Test": "", "Start": audit, "Stop": audit, "Track": "Right.TrackAttribute", "Marked": "Right.Mark",
+		} {
+			var target string
+			err := e.st.DB.QueryRow(`
+SELECT COALESCE(dst.qualified_name,'') FROM edges ed
+  JOIN nodes src ON src.id=ed.src_node_id
+  LEFT JOIN nodes dst ON dst.id=ed.dst_node_id
+ WHERE ed.kind='annotates' AND src.name=?`, method).Scan(&target)
+			if err != nil || target != want {
+				t.Errorf("%s: attribute on %s targets %q, want %q (err %v)", stage, method, target, want, err)
+			}
+		}
+	}
+	check("initial", "")
+	for i, src := range []string{initial + "\nnamespace Right { class AuditAttribute : System.Attribute {} }", initial} {
+		if err := e.ReindexFileIncremental(ctx, "/wt", "Tags.cs", []byte(src), int64(i+2), int64(len(src))); err != nil {
+			t.Fatal(err)
+		}
+		want := ""
+		if i == 0 {
+			want = "Right.AuditAttribute"
+		}
+		check("incremental", want)
+		if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
+			t.Fatal(err)
+		}
+		check("full", want)
+	}
+}

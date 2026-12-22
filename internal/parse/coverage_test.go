@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"unicode"
 )
 
 // TestUpstreamTagsCoverage is the trust ratchet for our extraction queries: it
@@ -46,6 +45,25 @@ func TestUpstreamTagsCoverage(t *testing.T) {
 
 	// allow lists the upstream node types we DELIBERATELY do not mirror.
 	allow := map[string]map[string]string{
+		"cpp": {
+			"namespace_identifier": "cName walks the complete qualified_identifier, including nested namespaces and template scopes",
+		},
+		"ocaml": {
+			"parameter":           "ocamlDefinition distinguishes parameterized let bindings from values",
+			"fun_expression":      "ocamlDefinition checks let bodies for lambda expressions",
+			"function_expression": "ocamlDefinition checks let bodies for pattern-matching functions",
+		},
+		"java": {
+			"argument_list": "the entire method_invocation anchors the call, including calls with no arguments",
+		},
+		"dart": {
+			"method_signature":                  "dartDefinition widens the inner signature to include the wrapper, annotations and body",
+			"assignment_expression":             "writing a property is not evidence that a method was invoked",
+			"assignable_expression":             "the left hand side of a property assignment, see assignment_expression",
+			"argument":                          "match the argument_part itself, including zero-argument calls",
+			"conditional_assignable_selector":   "dartReference inspects the preceding selector when an argument_part follows it",
+			"unconditional_assignable_selector": "see conditional_assignable_selector",
+		},
 		"csharp": {
 			"type_parameter_constraints_clause": "`where T : IFace` constraint mentions: textual type usages, answered by search_content; no graph tool consumes constraint edges",
 			"type_parameter_constraint":         "see type_parameter_constraints_clause",
@@ -56,7 +74,6 @@ func TestUpstreamTagsCoverage(t *testing.T) {
 			"type_identifier": "upstream tags every bare type mention as a reference; for us textual type usages are answered by search_content and typed dispatch by bindings — an edge per mention would bloat the graph with data no tool reads",
 		},
 		"typescript": {
-			"type_annotation":      "`: Foo` type annotations: covered by type bindings + search_content (same rationale as Go's bare type_identifier)",
 			"lexical_declaration":  "our function-valued-variable defs anchor at variable_declarator, which both lexical_declaration and variable_declaration contain — same matches, tighter anchor",
 			"variable_declaration": "see lexical_declaration",
 			"export_statement":     "upstream's `module.exports`-style exported-constant defs; constants are not in our symbol taxonomy (search_content finds them)",
@@ -74,21 +91,28 @@ func TestUpstreamTagsCoverage(t *testing.T) {
 		},
 	}
 
-	// Which upstream files feed which of our queries. TypeScript's grammar
-	// extends JavaScript's, and upstream tooling stacks both tag files when
-	// tagging TS — so our typescript.scm must cover the union.
-	upstreamFor := map[string][]string{
-		"csharp":     {"csharp-tags.scm"},
-		"go":         {"go-tags.scm"},
-		"typescript": {"typescript-tags.scm", "javascript-tags.scm"},
-		"javascript": {"javascript-tags.scm"},
-		"rust":       {"rust-tags.scm"},
-		"python":     {"python-tags.scm"},
+	// Every vendored grammar participates. Derived grammars must cover
+	// the base patterns too, including the TSX dialect of TypeScript.
+	files, err := filepath.Glob("testdata/upstream/*-tags.scm")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("find upstream queries: %v", err)
 	}
+	upstreamFor := make(map[string][]string)
+	for _, f := range files {
+		base := filepath.Base(f)
+		upstreamFor[strings.TrimSuffix(base, "-tags.scm")] = []string{base}
+	}
+	upstreamFor["cpp"] = append(upstreamFor["cpp"], "c-tags.scm")
+	upstreamFor["typescript"] = append(upstreamFor["typescript"], "javascript-tags.scm")
+	upstreamFor["tsx"] = upstreamFor["typescript"]
+	allow["tsx"] = allow["typescript"]
 
 	for lang, files := range upstreamFor {
 		t.Run(lang, func(t *testing.T) {
-			oursSrc := querySources()[lang]
+			oursSrc, err := querySource(lang)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if oursSrc == "" {
 				t.Fatalf("no query source for %s", lang)
 			}
@@ -151,121 +175,101 @@ func (p scmPattern) class() string {
 // ; comments.
 func parseSCM(t *testing.T, src string) []scmPattern {
 	t.Helper()
-	var patterns []scmPattern
-	cur := scmPattern{rootTypes: map[string]bool{}, allTypes: map[string]bool{}}
-	nodeDepth := 0 // depth in NAMED nodes only (grouping parens don't count)
-	var stack []bool
-	flush := func() {
-		if len(cur.allTypes) > 0 || cur.isDef || cur.isRef {
-			patterns = append(patterns, cur)
-		}
-		cur = scmPattern{rootTypes: map[string]bool{}, allTypes: map[string]bool{}}
+	// Alternations and grouping parens both keep a pattern open. Only
+	// named nodes add depth for the root/descendant distinction.
+	type frame struct {
+		close byte
+		named bool
 	}
-	i := 0
-	for i < len(src) {
-		c := src[i]
-		switch {
-		case c == ';': // comment to end of line
-			for i < len(src) && src[i] != '\n' {
-				i++
+	var stack []frame
+	var patterns []scmPattern
+	var cur *scmPattern
+	depth := 0
+	in := scmInput(src)
+	for len(in) > 0 {
+		c := in.next()
+		switch c {
+		case ';':
+			in.skipLine()
+		case '"':
+			in.skipString(t)
+		case '(', '[':
+			if len(stack) == 0 {
+				patterns = append(patterns, scmPattern{rootTypes: map[string]bool{}, allTypes: map[string]bool{}})
+				cur = &patterns[len(patterns)-1]
 			}
-		case c == '"': // string literal (may contain parens/escapes)
-			i++
-			for i < len(src) && src[i] != '"' {
-				if src[i] == '\\' {
-					i++
-				}
-				i++
-			}
-			i++
-		case c == '(':
-			i++
-			for i < len(src) && unicode.IsSpace(rune(src[i])) {
-				i++
-			}
-			isNode := false
-			if i < len(src) && (isIdentByte(src[i]) || src[i] == '_') {
-				start := i
-				for i < len(src) && isIdentByte(src[i]) {
-					i++
-				}
-				name := src[start:i]
+			f := frame{close: ']'}
+			if c == '(' {
+				f.close = ')'
+				name := in.ident(false)
 				if name != "" && name != "_" {
-					isNode = true
 					cur.allTypes[name] = true
-					if nodeDepth == 0 {
+					if depth == 0 {
 						cur.rootTypes[name] = true
 					}
-				}
-			} else if i < len(src) && src[i] == '#' { // predicate: skip its name
-				for i < len(src) && src[i] != ' ' && src[i] != ')' {
-					i++
+					f.named = true
+					depth++
 				}
 			}
-			if isNode {
-				nodeDepth++
+			stack = append(stack, f)
+		case ')', ']':
+			if len(stack) == 0 || stack[len(stack)-1].close != c {
+				t.Fatalf("unexpected %q in query", c)
 			}
-			stack = append(stack, isNode)
-		case c == ')':
-			if len(stack) == 0 {
-				t.Fatalf("unbalanced ')' at byte %d", i)
-			}
-			if stack[len(stack)-1] {
-				nodeDepth--
+			if stack[len(stack)-1].named {
+				depth--
 			}
 			stack = stack[:len(stack)-1]
-			i++
-			if len(stack) == 0 {
-				// Top-level pattern closed — unless an alternation/group sibling
-				// follows immediately; captures after ')' belong to this pattern, so
-				// only flush at the next top-level '(' or '[' (handled lazily below).
-				// Simplest correct rule: flush when we next see a top-level opener.
-			}
-		case c == '[' || c == ']':
-			i++
-		case c == '@': // capture
-			start := i
-			i++
-			for i < len(src) && (isIdentByte(src[i]) || src[i] == '.') {
-				i++
-			}
-			capture := src[start:i]
-			if strings.HasPrefix(capture, "@definition.") {
-				cur.isDef = true
-			}
-			if strings.HasPrefix(capture, "@reference.") {
-				cur.isRef = true
-			}
-		default:
-			if len(stack) == 0 && (c == '(' || c == '[') {
-				flush()
-			}
-			i++
-		}
-		// A new top-level opener starts the next pattern.
-		if len(stack) == 0 && i < len(src) {
-			j := i
-			for j < len(src) && unicode.IsSpace(rune(src[j])) {
-				j++
-			}
-			if j < len(src) && (src[j] == '(' || src[j] == '[') {
-				flush()
-				i = j
+		case '@':
+			if cur != nil {
+				capture := in.ident(true)
+				cur.isDef = cur.isDef || strings.HasPrefix(capture, "definition.")
+				cur.isRef = cur.isRef || strings.HasPrefix(capture, "reference.")
 			}
 		}
 	}
-	flush()
-	if len(stack) != 0 {
-		t.Fatal("unbalanced '(' at end of query file")
+	if len(stack) > 0 {
+		t.Fatalf("missing %q at end of query", stack[len(stack)-1].close)
 	}
-	// Drop empty placeholder patterns.
-	kept := patterns[:0]
-	for _, p := range patterns {
-		if len(p.allTypes) > 0 {
-			kept = append(kept, p)
+	return patterns
+}
+
+type scmInput string
+
+func (in *scmInput) next() byte {
+	c := (*in)[0]
+	*in = (*in)[1:]
+	return c
+}
+
+func (in *scmInput) skipLine() {
+	_, rest, _ := strings.Cut(string(*in), "\n")
+	*in = scmInput(rest)
+}
+
+func (in *scmInput) skipString(t *testing.T) {
+	t.Helper()
+	for len(*in) > 0 {
+		switch in.next() {
+		case '"':
+			return
+		case '\\':
+			if len(*in) > 0 {
+				in.next()
+			}
 		}
 	}
-	return kept
+	t.Fatal("unterminated string in query")
+}
+
+func (in *scmInput) ident(capture bool) string {
+	s := strings.TrimLeft(string(*in), " \r\n\t")
+	i := 0
+	for i < len(s) && (isIdentByte(s[i]) || capture && s[i] == '.') {
+		i++
+	}
+	*in = scmInput(s[i:])
+	return s[:i]
 }
 
 func isIdentByte(b byte) bool {
@@ -287,10 +291,11 @@ func TestParseSCMSelfCheck(t *testing.T) {
 )
 (call_expression function: [(identifier) @name (parenthesized_expression (selector_expression field: (field_identifier) @name))]) @reference.call
 (package_clause "package" (package_identifier) @name)
+[(simple) (compound (nested))] @definition.type
 `
 	ps := parseSCM(t, src)
-	if len(ps) != 4 {
-		t.Fatalf("got %d patterns, want 4", len(ps))
+	if len(ps) != 5 {
+		t.Fatalf("got %d patterns, want 5", len(ps))
 	}
 	var roots []string
 	for n := range ps[1].rootTypes {
@@ -305,6 +310,9 @@ func TestParseSCMSelfCheck(t *testing.T) {
 	}
 	if !ps[2].isRef || !ps[2].allTypes["parenthesized_expression"] {
 		t.Errorf("pattern 2 = %+v", ps[2])
+	}
+	if !ps[4].isDef || !ps[4].rootTypes["simple"] || !ps[4].rootTypes["compound"] || ps[4].rootTypes["nested"] {
+		t.Errorf("alternation split across patterns: %+v", ps[4])
 	}
 	if ps[3].isDef || ps[3].isRef {
 		t.Errorf("captureless pattern misclassified: %+v", ps[3])

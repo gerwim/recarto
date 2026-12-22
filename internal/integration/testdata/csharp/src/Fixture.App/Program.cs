@@ -67,8 +67,8 @@ public static class Program //# def class Fixture.App.Program
 
     public static (int Lo, int Hi) SortPair(int a, int b) //# def method Fixture.App.Program.SortPair
     {
-        int Smaller(int u, int v) => u < v ? u : v;
-        int lo = Smaller(a, b);
+        int Smaller(int u, int v) => u < v ? u : v; //# def function Fixture.App.Program.SortPair.Smaller
+        int lo = Smaller(a, b); //# ref Smaller; call SortPair -> Smaller
         int hi = a + b - lo;
         return (Lo: lo, Hi: hi);
     }

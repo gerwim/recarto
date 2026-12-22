@@ -14,6 +14,10 @@ func TestIsTestPath(t *testing.T) {
 		"frontend/src/app/login.spec.tsx",
 		"api/Foo/BarTests.cs",
 		"pkg/test_models.py", "pkg/models_test.py", "app/conftest.py", "polls/tests.py",
+		"src/demo_SUITE.erl", "demo_tests.erl", "check_test.ml", "deploy.tftest.hcl",
+		"src/CaseTests.swift", "src/CaseTest.java", "CaseTest.php", "CaseTests.fs", "CaseTest.kt",
+		"spec/case_spec.rb", "lib/set_test.dart", "set_test.exs", "set_test.cpp",
+		"app/__tests__/widget.ts", "app/widget.spec.mjs", "app/widget.test.cts", "Get-Case.Tests.ps1",
 	}
 	for _, p := range tests {
 		if !isTestPath(p) {
@@ -29,6 +33,7 @@ func TestIsTestPath(t *testing.T) {
 		"src/contest/winner.cs",           // "contest" is not the "test" segment
 		"numpy/testing.py",                // a test-helper module, not a test
 		"pkg/attest_policy.py",
+		"src/Contest.java", "src/Latest.cs", "src/Contest.swift", "Contest.php", "lib/tester.dart",
 	}
 	for _, p := range human {
 		if isTestPath(p) {
@@ -67,6 +72,24 @@ func TestDemoteTestsProtectsExactCandidate(t *testing.T) {
 	}
 }
 
+// Demotion must preserve recall. The lower-priority source still belongs
+// in the results, just after the best match in application code.
+func assertSearchDemotion(t *testing.T, hits []SearchResult, demoted func(string) bool) {
+	t.Helper()
+	if len(hits) == 0 {
+		t.Fatal("search returned nothing")
+	}
+	if demoted(hits[0].Path) {
+		t.Fatalf("lower-priority result ranked first: %v", resultPaths(hits))
+	}
+	for _, hit := range hits[1:] {
+		if demoted(hit.Path) {
+			return
+		}
+	}
+	t.Fatalf("lower-priority results were dropped entirely: %v", resultPaths(hits))
+}
+
 // TestSearchDemotesTestsBelowSource is the end-to-end guarantee: when product
 // code and a test both match a concept query, the product code leads — but the
 // test is still returned (recall preserved), so an LLM seeking implementation
@@ -86,21 +109,7 @@ func TestSearchDemotesTestsBelowSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) == 0 {
-		t.Fatal("search returned nothing")
-	}
-	if isTestPath(got[0].Path) {
-		t.Fatalf("a test ranked first over product code: %v", resultPaths(got))
-	}
-	var sawTest bool
-	for _, r := range got {
-		if isTestPath(r.Path) {
-			sawTest = true
-		}
-	}
-	if !sawTest {
-		t.Fatalf("test results were dropped entirely: %v", resultPaths(got))
-	}
+	assertSearchDemotion(t, got, isTestPath)
 }
 
 // TestSearchAllTestsKeepsOrder guards the adaptive contract: when every match is

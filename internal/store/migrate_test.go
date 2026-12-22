@@ -437,24 +437,24 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs32(t *testing.T) {
-	if schemaVersion != 32 {
-		t.Fatalf("schemaVersion = %d, want 32", schemaVersion)
+func TestSchemaVersionIs38(t *testing.T) {
+	if schemaVersion != 38 {
+		t.Fatalf("schemaVersion = %d, want 38", schemaVersion)
 	}
-	if len(migrations) != 32 {
-		t.Fatalf("len(migrations) = %d, want 32", len(migrations))
+	if len(migrations) != 38 {
+		t.Fatalf("len(migrations) = %d, want 38", len(migrations))
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 	var v int
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 32 {
-		t.Fatalf("user_version = %d, want 32", v)
+	if v != 38 {
+		t.Fatalf("user_version = %d, want 38", v)
 	}
 }
 
@@ -488,8 +488,8 @@ func TestMigrationV32IssueTablesAndIdempotency(t *testing.T) {
 	if err := st2.DB.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 32 {
-		t.Fatalf("user_version = %d, want 32", v)
+	if v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
 	}
 	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM issue_delivery_outbox`).Scan(&outboxCount); err != nil {
 		t.Fatal(err)
@@ -786,5 +786,198 @@ func TestMigrationV31WipesGraphPreservesPreciousAnd1100Compat(t *testing.T) {
 				t.Fatalf("1.10.0-style memories select failed: %v", err)
 			}
 		})
+	}
+}
+
+func TestMigrationV34PreservesExistingGraph(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := migrateOnce(t.Context(), db, migrations[:33]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at)
+VALUES ('f','/repo','foo.go','go','hash',1,1,1);
+INSERT INTO nodes(id,file_id,kind,name,qualified_name,signature,start_byte,end_byte,start_line,end_line)
+VALUES ('n1','f','function','Foo','Foo','',0,1,1,1), ('n2','f','function','Bar','Bar','',2,3,2,2);
+INSERT INTO edges(id,src_node_id,dst_node_id,kind,file_id,line)
+VALUES ('e','n1','n2','calls','f',1);
+INSERT INTO edge_candidates(edge_id,dst_node_id,confidence,method)
+VALUES ('e','n1',0.2,'name'), ('e','n2',0.9,'typed');
+INSERT INTO meta(key,value) VALUES ('graph_token:/repo','indexed');
+INSERT INTO memories(id,kind,title,body,created_at,updated_at)
+VALUES ('m1','learning','keep','body',10,10);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:34]); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`SELECT count(*) FROM edge_candidates WHERE edge_id='e' AND dst_node_id='n1' AND confidence=0.2 AND method='name'`,
+		`SELECT count(*) FROM edge_candidates WHERE edge_id='e' AND dst_node_id='n2' AND confidence=0.9 AND method='typed'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/repo' AND value='indexed'`,
+		`SELECT count(*) FROM memories WHERE id='m1' AND title='keep'`,
+	} {
+		if got := scalar(t, db, query); got != 1 {
+			t.Errorf("%s returned %d results", query, got)
+		}
+	}
+	// Older writers can still insert string identifiers. The new primary
+	// key and sparse destination index must preserve both FK actions.
+	if _, err := db.Exec(`
+INSERT INTO edges(id,src_node_id,dst_node_id,kind,file_id,line)
+VALUES ('legacy-edge','n1','n2','calls','f',1);
+DELETE FROM nodes WHERE id='n2';`); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, db, "SELECT count(*) FROM edges WHERE dst_node_id IS NULL"); got != 2 {
+		t.Errorf("cleared targets = %d, want 2", got)
+	}
+	if got := scalar(t, db, "SELECT count(*) FROM edge_candidates"); got != 1 {
+		t.Errorf("candidates after deleting a target = %d, want 1", got)
+	}
+	if _, err := db.Exec("DELETE FROM edges WHERE id='e'"); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, db, "SELECT count(*) FROM edge_candidates"); got != 0 {
+		t.Errorf("candidates after deleting the edge = %d, want 0", got)
+	}
+}
+
+func TestMigrationV36RefreshesOnlyDerivedVectors(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := t.Context()
+	if err := migrateOnce(ctx, db, migrations[:35]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO memories(id,kind,title,body,created_at,updated_at)
+        VALUES ('m1','learning','keep','text',123,123);
+        INSERT INTO memory_vectors(memory_id,model,source_at,vec) VALUES ('m1','old',123,X'00000000');
+        INSERT INTO meta(key,value) VALUES ('graph_token:/repo','indexed');
+        INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at)
+        VALUES ('f','/repo','foo.go','go','hash',1,1,1);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(ctx, db, migrations[:36]); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`SELECT count(*) FROM files WHERE id='f'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/repo' AND value='indexed'`,
+		`SELECT count(*) FROM memories WHERE id='m1' AND title='keep' AND body='text'`,
+	} {
+		if got := scalar(t, db, query); got != 1 {
+			t.Errorf("%s returned %d results", query, got)
+		}
+	}
+	if got := scalar(t, db, `SELECT count(*) FROM memory_vectors`); got != 0 {
+		t.Errorf("retained %d unverified vectors", got)
+	}
+	const revision = `SELECT revision FROM memory_vector_state WHERE id=1`
+	before := scalar(t, db, revision)
+	if _, err := db.Exec(`UPDATE memories SET last_used_epoch=2, recall_count=recall_count+1`); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, db, revision); got != before {
+		t.Errorf("recall stamp changed revision: %d -> %d", before, got)
+	}
+	if _, err := db.Exec(`UPDATE memories SET title='revision'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, db, revision); got != before+1 {
+		t.Errorf("edit revision: %d -> %d", before, got)
+	}
+}
+
+func TestMigrationV37RetainsStaticVectors(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := t.Context()
+	if err := migrateOnce(ctx, db, migrations[:36]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO memories(id,kind,title,body,created_at,updated_at)
+	    VALUES ('m1','learning','keep','text',123,123);
+	    INSERT INTO memory_vectors(memory_id,model,source_at,vec) VALUES ('m1','fast',123,X'01000000')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(ctx, db, migrations[:37]); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, db, `SELECT count(*) FROM memory_vectors
+	    WHERE model='fast' AND source_at=123 AND vec=X'01000000'
+	    AND context_model IS NULL AND context_vec IS NULL`); got != 1 {
+		t.Error("existing first-pass vector was not preserved")
+	}
+	if _, err := db.Exec(`UPDATE memory_vectors SET context_model='second',context_vec=X'01000000';
+	    UPDATE memories SET body='new text' WHERE id='m1'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, db, `SELECT count(*) FROM memory_vectors`); got != 0 {
+		t.Error("same-clock edit kept derived vectors")
+	}
+}
+
+func TestMigrationV38IndexesExistingDiagnosesAndPreservesHistory(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := t.Context()
+	if err := migrateOnce(ctx, db, migrations[:37]); err != nil {
+		t.Fatal(err)
+	}
+	// The first full page has no usable diagnosis. Still visit later rows.
+	if _, err := db.Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<128)
+	  INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at,extra)
+	  SELECT 'old-'||i,'bug','old','body','old body',1,1,'{"root_cause":42}' FROM seq;
+	  INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at,status,extra) VALUES
+	    ('active','bug','Blocked','retry','blocked retry scope',111,222,'active','{"root_cause":"CfgLock","other":"ignored"}'),
+	    ('archive','bug','old','body','old body',2,2,'archived','{"root_cause":"CfgLock"}'),
+	    ('note','learning','note','keep','note keep',3,3,'active','{"root_cause":"ignored"}');
+	  INSERT INTO memory_vectors(memory_id,model,source_at,vec) VALUES
+	    ('active','old',222,X'00000000'),('note','old',3,X'00000000');
+	  INSERT INTO memories_fts(memory_id,search_text)
+	    SELECT id,search_text FROM memories WHERE status='active'`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := db.Exec(`PRAGMA user_version=37`); err != nil {
+			t.Fatal(err)
+		}
+		if err := migrateOnce(ctx, db, migrations[:38]); err != nil {
+			t.Fatal(err)
+		}
+		if got := scalar(t, db, `SELECT count(*) FROM memories WHERE id='active' AND title='Blocked'
+			AND body='retry' AND search_text='blocked retry scope cfglock cfg config lock'
+			AND created_at=111 AND updated_at=222 AND extra='{"root_cause":"CfgLock","other":"ignored"}'`); got != 1 {
+			t.Fatal("upgrade changed the bug history or lost an indexed term")
+		}
+		if got := scalar(t, db, `SELECT count(*) FROM memories WHERE search_text LIKE '%cfglock%'`); got != 2 {
+			t.Errorf("backfilled %d diagnoses, want 2", got)
+		}
+		if got := scalar(t, db, `SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'cfglock'`); got != 1 {
+			t.Errorf("indexed %d active diagnoses, want 1", got)
+		}
+		if got := scalar(t, db, `SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'ignored'`); got != 0 {
+			t.Error("indexed unrelated metadata")
+		}
+		if got := scalar(t, db, `SELECT count(*) FROM memory_vectors WHERE memory_id='active'`); got != 0 {
+			t.Error("old bug vector survived")
+		}
+		if got := scalar(t, db, `SELECT count(*) FROM memory_vectors WHERE memory_id='note'`); got != 1 {
+			t.Error("unrelated vector was dropped")
+		}
 	}
 }

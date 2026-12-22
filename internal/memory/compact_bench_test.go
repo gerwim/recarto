@@ -34,7 +34,7 @@ func BenchmarkCompact(b *testing.B) {
 			body := fmt.Sprintf("synthetic memory number %d about subsystem %d and its behavior", i, i%97)
 			nm := NewMemory{Kind: kinds[i%len(kinds)], Body: body}
 			set := shingleSet(body)
-			if err := e.insert(ctx, c, id, nm, BuildSearchText(nm.Title, nm.Body, nm.Refs),
+			if err := e.insert(ctx, c, id, nm, nm.searchText(),
 				simHash64(set), bandHashes(minHashSignature(set)), 1, nil); err != nil {
 				return err
 			}
