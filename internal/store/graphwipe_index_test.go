@@ -326,8 +326,8 @@ func assertOrdinaryOpenDoesNotReindex(t *testing.T, st *store.Store) {
 	if err := reopened.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 38 {
-		t.Fatalf("reopened user_version = %d, want 38", version)
+	if version != 39 {
+		t.Fatalf("reopened user_version = %d, want 39", version)
 	}
 	if after := graphStateSnapshot(t, reopened.DB); !slices.Equal(after, before) {
 		t.Fatalf("ordinary open changed indexed graph state:\n got: %v\nwant: %v", after, before)
@@ -484,6 +484,7 @@ func TestV33RebuildsDerivedGraphAndPreservesMemories(t *testing.T) {
 	before := assertWipePreservedState(t, aged.st)
 	if _, err := aged.st.DB.Exec(`
 		DROP INDEX idx_nodes_local;
+		ALTER TABLE nodes DROP COLUMN is_test;
 		ALTER TABLE nodes DROP COLUMN dispatch;
 		ALTER TABLE nodes DROP COLUMN local_start_byte;
 		ALTER TABLE nodes DROP COLUMN local_end_byte;
@@ -511,6 +512,28 @@ func TestV33RebuildsDerivedGraphAndPreservesMemories(t *testing.T) {
 		if got := rowsOf(t, upgraded.st.DB, query); len(got) != 1 {
 			t.Errorf("%s returned %v, want one row", query, got)
 		}
+	}
+	assertOrdinaryOpenDoesNotReindex(t, upgraded.st)
+}
+
+func TestV39RebuildsTestMarkersWithoutLosingMemories(t *testing.T) {
+	aged := newAgedStore(t)
+	mem, records, ids := seedMemoryRecords(t, aged.st)
+	before := assertWipePreservedState(t, aged.st)
+	if _, err := aged.st.DB.Exec("ALTER TABLE nodes DROP COLUMN is_test; PRAGMA user_version=38;"); err != nil {
+		t.Fatal(err)
+	}
+	upgraded := openGraphTestStore(t, aged.st.Path())
+	fresh := openGraphTestStore(t, filepath.Join(t.TempDir(), "fresh.db"))
+	if _, err := fresh.st.DB.Exec("ANALYZE"); err != nil {
+		t.Fatal(err)
+	}
+	assertWipeEmptiedCodeGraph(t, upgraded.st, fresh.st, before)
+	assertMemoryRecordsRecall(t, mem, records, ids)
+	aged.sources[wtA].set("lib.rs", "#[test] fn check_inventory() {}")
+	reconcile(t, upgraded.e, wtA, aged.sources[wtA], aged.tokens[wtA])
+	if got := rowsOf(t, upgraded.st.DB, "SELECT name FROM nodes WHERE name='check_inventory' AND is_test=1"); len(got) != 1 {
+		t.Errorf("new test marker: %v", got)
 	}
 	assertOrdinaryOpenDoesNotReindex(t, upgraded.st)
 }

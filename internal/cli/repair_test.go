@@ -11,6 +11,7 @@ import (
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // openAppIn builds an App against an explicit cache dir so a test can close it,
@@ -38,7 +39,7 @@ func smashHeader(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer storetest.Close(t, f)
 	if _, err := f.WriteAt([]byte("NOT A DATABASE\x00\x00"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +54,7 @@ func smashPagesPast(t *testing.T, path string, off int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer storetest.Close(t, f)
 	hdr := make([]byte, 100)
 	if _, err := f.ReadAt(hdr, 0); err != nil {
 		t.Fatal(err)

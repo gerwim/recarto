@@ -91,19 +91,27 @@ func TestShareCap(t *testing.T) {
 	}
 }
 
-func TestTakeInTurn(t *testing.T) {
+func TestAppendInTurn(t *testing.T) {
 	parts := [][]GraphSymbol{
 		{{QualifiedName: "a1"}, {QualifiedName: "a2"}, {QualifiedName: "a3"}},
 		nil,
 		{{QualifiedName: "c1"}, {QualifiedName: "c2"}},
 	}
-	got := searchGraphQualifiedNames(takeInTurn(parts))
+	got := searchGraphQualifiedNames(appendInTurn(nil, parts, 10))
 	want := []string{"a1", "c1", "a2", "c2", "a3"}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("takeInTurn names = %v, want %v", got, want)
+		t.Fatalf("appendInTurn names = %v, want %v", got, want)
 	}
-	if got := takeInTurn(nil); len(got) != 0 {
-		t.Fatalf("takeInTurn(nil) = %v, want no entries", got)
+	first := []GraphSymbol{{QualifiedName: "exact"}}
+	for _, limit := range []int{1, 2, 4, 6, 9} {
+		got := searchGraphQualifiedNames(appendInTurn(first, parts, limit))
+		expected := append([]string{"exact"}, want...)[:min(limit, len(want)+1)]
+		if !reflect.DeepEqual(got, expected) {
+			t.Errorf("limit %d got %v want %v", limit, got, expected)
+		}
+	}
+	if got := appendInTurn(nil, nil, 5); len(got) != 0 {
+		t.Fatalf("appendInTurn(nil,nil,5) = %v, want no entries", got)
 	}
 }
 
@@ -265,6 +273,13 @@ func TestServedSearchGraphListsExactMatchesFirst(t *testing.T) {
 		})
 	}
 
+	for _, query := range []string{"Locate helperQueue", "Assess the risks of changing Pool::Drain() before we review the helper pool"} {
+		out, err := searchGraph(t.Context(), a, SearchGraphInput{Query: query, Limit: 1})
+		if err != nil || len(out.Results) != 1 || out.Results[0].Repo != "beta" {
+			t.Errorf("named symbol in %q: %v, %v", query, searchGraphLabeledNames(out.Results), err)
+		}
+	}
+
 	cInput := SearchGraphInput{
 		Query: "drain the pool", CandidateSymbols: []string{"Helper", "HelperPool", "Drain", "Pool"}, Limit: 20,
 	}
@@ -396,7 +411,10 @@ func TestServedGraphRouting(t *testing.T) {
 			t.Fatalf("result %d repo = %q, want %q", i, result.Repo, want)
 		}
 	}
+}
 
+func TestServedGraphPathRouting(t *testing.T) {
+	_, _, _, a := servedGraphFixture(t, true)
 	pathQuery, err := queryGraph(context.Background(), a, QueryGraphInput{Path: "internal/store/filelock.go", Kind: "function"})
 	if err != nil || pathQuery.Count != 2 {
 		t.Fatalf("two-file query = %+v, %v", pathQuery, err)
@@ -428,7 +446,6 @@ func TestServedGraphRouting(t *testing.T) {
 	if err != nil || !capped.Truncated || capped.Count != 1 {
 		t.Fatalf("shared path query did not report omitted symbol: %+v, %v", capped, err)
 	}
-
 }
 
 func TestServedJoinedContent(t *testing.T) {
@@ -536,5 +553,32 @@ func TestServedTextReferencesReportOmittedHits(t *testing.T) {
 	out, err = findReferences(context.Background(), a, FindReferencesInput{Symbol: "RECARTO_QUICKCHECK_INTERVAL", Limit: 3})
 	if err != nil || out.Count != 3 || out.Truncated || out.Resolved || out.Hint != "" {
 		t.Fatalf("complete text references = %+v, err %v", out, err)
+	}
+}
+
+func TestDefinitionQuestionsAcrossReposKeepTheBestScope(t *testing.T) {
+	folder, alpha, beta := searchOrderRepos(t)
+	gamma := filepath.Join(filepath.Dir(alpha), "gamma")
+	gitRepoWith(t, gamma, map[string]string{
+		"names.go": "package gamma\ntype Helper struct{}\ntype HelperRunner struct{}\n",
+	})
+	a := codelessApp(t, folder, nil, alpha, beta, gamma)
+	for _, rc := range a.Repos {
+		indexRepo(t, rc)
+	}
+	for _, tc := range []struct{ query, repo string }{
+		{"Show me the function Helper.", "alpha"},
+		{"Where is the type Helper defined?", "gamma"},
+		{"Where is Helper declared in names.go?", "gamma"},
+		{"Show me the definition of Helper in run/helper.go.", "alpha"},
+	} {
+		got, err := searchGraph(t.Context(), a, SearchGraphInput{Query: tc.query, Limit: 5})
+		if err != nil || len(got.Results) != 1 || got.Results[0].Repo != tc.repo || got.Truncated {
+			t.Errorf("%s: search %+v, %v", tc.query, got, err)
+		}
+		task, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: tc.query, IncludeSnippet: true})
+		if err != nil || len(task.Symbols) != 1 || task.Symbols[0].Repo != tc.repo || task.Symbols[0].Snippet == "" {
+			t.Errorf("%s: task %+v, %v", tc.query, task, err)
+		}
 	}
 }

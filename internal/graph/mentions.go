@@ -1,0 +1,112 @@
+package graph
+
+import (
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/gerwim/recarto/internal/parse"
+	"github.com/gerwim/recarto/internal/terms"
+)
+
+const maxTaskClues = 12
+
+var taskWord = regexp.MustCompile(`[\pL\pN_./-]+(?:::[\pL\pN_./-]+)*`)
+
+// TaskHints records explicit subjects shared by search, task context and
+// prompt hooks. A directional or definition request has a single subject.
+type TaskHints struct {
+	Names, Files []string
+	Direction    string
+	WantsTests   bool
+	Definition   bool
+	Kind         string
+	Relation     string
+}
+
+// ParseTask recognizes ordinary names in precise questions like "Who calls
+// flush?" or "Where is flush defined?" while leaving free prose for ranking.
+func ParseTask(text string) TaskHints {
+	names, files := mentionedSymbols(text)
+	h := TaskHints{Names: names, Files: files}
+	if len(names) <= 1 && !h.callQuestion(text) && !h.hierarchyQuestion(text) {
+		h.definitionQuestion(text)
+	}
+	return h
+}
+
+const taskSubject = "[\x60'\"]?(?P<subject>[\\pL_][\\pL\\pN_]*(?:(?:::|\\.)[\\pL_][\\pL\\pN_]*)*)(?:\\(\\))?[\x60'\"]?"
+
+var subjectBoundary = regexp.MustCompile(`(?i)^(?:\s*$|[?!.:,]|\s+(?:in|from|inside|within)\b)`)
+
+// A bare word needs a clear boundary so "who calls payment providers?"
+// cannot turn into a lookup for "payment". A named declaration can be a
+// common word, as in "find the function called is".
+func (h *TaskHints) subject(raw, tail, kind string) bool {
+	name := canonicalSymbol(raw)
+	if len(name) > 256 || !terms.IdentifierChain(name) {
+		return false
+	}
+	if len(h.Names) == 1 {
+		return h.Names[0] == name
+	}
+	if _, ok := parse.LangForExt(raw); ok || !subjectBoundary.MatchString(tail) {
+		return false
+	}
+	// Capitalization in subject position can distinguish File from file.
+	if kind == "" && terms.IsPromptWord(name) {
+		return false
+	}
+	h.Names = []string{name}
+	return true
+}
+
+// mentionedSymbols extracts code-shaped identifiers and repo-relative source paths.
+// Stop at the same bounded number of clues for search, task context
+// and automatic prompt hints. A phrase in backticks is not a name.
+func mentionedSymbols(text string) (names, files []string) {
+	text = strings.ReplaceAll(text, `\`, "/")
+	for offset := 0; offset < len(text); {
+		loc := taskWord.FindStringIndex(text[offset:])
+		if loc == nil {
+			break
+		}
+		start, end := offset+loc[0], offset+loc[1]
+		offset = end
+		raw := strings.TrimRight(text[start:end], ".")
+		if len(raw) < 2 || len(raw) > 256 {
+			continue
+		}
+		call := end < len(text) && text[end] == '('
+		quoted := start > 0 && end < len(text) && text[start-1] == '`' && text[end] == '`'
+		// Check call and Rust path syntax before treating a final
+		// segment like "go" or "rs" as a source extension.
+		word := strings.ReplaceAll(raw, "::", ".")
+		if _, ok := parse.LangForExt(raw); ok && !call && word == raw {
+			file := path.Clean(raw)
+			if !path.IsAbs(file) && file != ".." && !strings.HasPrefix(file, "../") && !slices.Contains(files, file) {
+				files = append(files, file)
+			}
+		} else if terms.IdentifierChain(word) &&
+			(quoted || call || strings.ContainsAny(word, "_.") || mixedCase(word)) && !slices.Contains(names, word) {
+			names = append(names, word)
+		}
+		if len(names)+len(files) == maxTaskClues {
+			break
+		}
+	}
+	return names, files
+}
+
+func mixedCase(word string) bool {
+	lower := false
+	for _, r := range word {
+		if lower && unicode.IsUpper(r) {
+			return true
+		}
+		lower = lower || unicode.IsLower(r)
+	}
+	return false
+}

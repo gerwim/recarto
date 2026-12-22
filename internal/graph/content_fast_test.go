@@ -1,7 +1,6 @@
 package graph
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io/fs"
@@ -36,7 +35,11 @@ func TestRequiredLiteral(t *testing.T) {
 		{fmt.Sprintf(`%c`, 'é') + `tat`, "état"},     // multibyte literals survive
 	}
 	for _, c := range cases {
-		if got := requiredLiteral(c.expr); got != c.want {
+		re, err := compilePattern(c.expr, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(newLineMatcher(re).required); got != c.want {
 			t.Errorf("requiredLiteral(%q) = %q, want %q", c.expr, got, c.want)
 		}
 	}
@@ -199,8 +202,8 @@ func TestSearchContentReportsSymbolReadFailure(t *testing.T) {
 
 type failingWorktree map[string]error
 
-func (f failingWorktree) read(path string, _ *bytes.Buffer) ([]byte, error) {
-	return nil, f[path]
+func (f failingWorktree) open(path string) (sourceFile, int64, error) {
+	return nil, 0, f[path]
 }
 
 func (f failingWorktree) Close() error { return nil }
@@ -212,7 +215,7 @@ func TestContentSearchReportsUnreadableFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := ContentSearchOpts{MaxPerFile: 2, Limit: 3}
-	scans := scanContent(t.Context(), root, []string{"restricted", "gone", "link"}, newLineMatcher(re, true), opts)
+	scans := scanContent(t.Context(), root, []string{"restricted", "gone", "link"}, newLineMatcher(re), opts)
 	_, meta := contentPage(scans, opts)
 	if meta.Unreadable != 1 || !strings.Contains(meta.ReadWarning(), "could not be read") {
 		t.Fatalf("read failures = %+v, %q", meta, meta.ReadWarning())

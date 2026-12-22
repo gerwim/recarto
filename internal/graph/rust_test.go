@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 var rustShapes = []byte(`pub trait Area {
@@ -75,7 +77,7 @@ SELECT sn.qualified_name, dn.qualified_name, ec.method
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	var out []string
 	for rows.Next() {
 		var src, dst, method string
@@ -215,7 +217,8 @@ fn run(b: &Body) { b.let_go(); }
 	if snip, err := e.Snippet(ctx, wt, "src/lib.rs", "Body::let_go"); err != nil || !snip.Found || snip.QualifiedName != "Body.let_go" {
 		t.Errorf("Snippet(src/lib.rs, Body::let_go) = %+v, err %v; want Body.let_go", snip, err)
 	}
-	chains, sugg, err := e.TraceCallPathFiltered(ctx, wt, "Body::let_go", "callers", 3, 0)
+	result, err := e.TraceCallPath(ctx, wt, "Body::let_go", "callers", 3, 0)
+	chains, sugg := result.Chains, result.Suggestions
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,5 +303,79 @@ fn build() -> u8 { 5 }
 	refs, meta, err := e.References(ctx, wt, "send", 10)
 	if err != nil || !meta.Resolved || meta.Truncated || len(refs) != 1 || refs[0].Match != "resolved" || refs[0].From != "run" {
 		t.Errorf("macro references: %+v, %+v, %v", refs, meta, err)
+	}
+}
+
+func TestRustImplOwnersReachTheGraph(t *testing.T) {
+	ctx := t.Context()
+	src := []byte(`trait Report { fn report(&self); }
+impl Report for str { fn report(&self) {} }
+impl Report for u32 { fn report(&self) {} }
+impl Report for &[u8] { fn report(&self) {} }
+impl Report for *const u32 { fn report(&self) {} }
+impl Report for (u32, u32) { fn report(&self) {} }
+fn report_all(s: &str, x: u32, p: *const u32, a: &[u8]) {
+    s.report(); x.report(); p.report(); a.report();
+}
+`)
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": src})
+	impls, err := e.Implementations(ctx, wt, "Report", "down", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := relNames(impls)
+	candidates := callCandidates(t, e)
+	for _, name := range []string{"str", "u32", "[u8]", "*const u32", "(u32, u32)"} {
+		if !names[name] || len(impls) != 5 {
+			t.Errorf("missing owner %q: %+v", name, impls)
+		}
+		snip, _, err := e.SnippetByName(ctx, wt, name+"::report")
+		if err != nil || !snip.Found || snip.Snippet != "fn report(&self) {}" {
+			t.Errorf("method %q: %+v, %v", name, snip, err)
+		}
+		if name != "(u32, u32)" && !slices.Contains(candidates, "report_all -> "+name+".report (typed)") {
+			t.Errorf("missing typed call to %q: %+v", name, candidates)
+		}
+	}
+	if err := e.ReindexFileIncremental(ctx, wt, "lib.rs", src, 2, int64(len(src))); err != nil {
+		t.Fatal(err)
+	}
+	if after := callCandidates(t, e); !slices.Equal(after, candidates) {
+		t.Errorf("incremental resolution changed calls: %v vs %v", candidates, after)
+	}
+}
+
+func TestRustNegativeImplIsAUseButNotAnImplementation(t *testing.T) {
+	ctx := t.Context()
+	src := []byte(`trait Safe {}
+struct Local;
+struct Shared;
+impl !Safe for Local {}
+impl Safe for Shared {}
+`)
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": src})
+	for _, symbol := range []string{"Safe", "Local"} {
+		dir, want := "up", 0
+		if symbol == "Safe" {
+			dir, want = "down", 1
+		}
+		hits, err := e.Implementations(ctx, wt, symbol, dir, 10)
+		if err != nil || len(hits) != want || (want > 0 && hits[0].Name != "Shared") {
+			t.Errorf("%s %s: %+v, %v", symbol, dir, hits, err)
+		}
+	}
+	refs, _, err := e.References(ctx, wt, "Safe", 10)
+	if err != nil || !slices.ContainsFunc(refs, func(r Reference) bool {
+		return r.Line == 4 && r.Kind == "references" && r.Match == "resolved"
+	}) {
+		t.Errorf("missing negative trait reference: %+v, %v", refs, err)
+	}
+	positive := []byte(strings.Replace(string(src), "!Safe", "Safe", 1))
+	if err := e.ReindexFileIncremental(ctx, wt, "lib.rs", positive, 2, int64(len(positive))); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := e.Implementations(ctx, wt, "Safe", "down", 10)
+	if err != nil || len(hits) != 2 {
+		t.Errorf("after adding a positive implementation: %+v, %v", hits, err)
 	}
 }

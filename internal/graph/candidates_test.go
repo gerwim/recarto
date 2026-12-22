@@ -3,6 +3,8 @@ package graph
 import (
 	"context"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // candidateTargets returns {target qualified_name: resolution method} for the
@@ -18,7 +20,7 @@ SELECT n.qualified_name, ec.method
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	out := map[string]string{}
 	for rows.Next() {
 		var qn, method string

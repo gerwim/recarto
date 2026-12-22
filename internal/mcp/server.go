@@ -70,7 +70,7 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 			})
 	}
 	if f.On(features.GraphTools) {
-		taskDesc := "Describe a task to get definitions, changes and related test code"
+		taskDesc := "Get definitions, changes, tests, direct calls or type relationships"
 		if f.On(features.MemoryTools) {
 			taskDesc += ", plus relevant memories and bug fixes"
 		}
@@ -100,7 +100,7 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 			"File symbols, parents, signatures and line ranges in source order. Page by offset + count."+omittedName,
 			getFileOutline)
 		addTool(s, sv, get, "find_implementations",
-			"Follow inheritance edges. Subtypes don't share a base name, so search_graph can't reliably find them."+omittedName,
+			"Direct subtypes and supertypes. match=name means the base is unresolved. Go methods match T, pointer_methods require *T. Use ref to select a definition."+omittedName,
 			findImplementations)
 		addTool(s, sv, get, "find_annotated",
 			"Find declarations by attribute or decorator. search_graph can't match those names and grep includes comments."+omittedName,

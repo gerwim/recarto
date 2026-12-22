@@ -10,6 +10,7 @@ import (
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/graph"
+	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
 	"github.com/gerwim/recarto/internal/secretfilter"
 )
@@ -24,9 +25,11 @@ type TaskContextInput struct {
 type TaskSymbol struct {
 	Repo      string `json:"repo,omitempty"`
 	Symbol    string `json:"symbol"`
-	Path      string `json:"path"`
-	Line      int    `json:"line"`
-	Kind      string `json:"kind"`
+	Path      string `json:"path,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Relation  string `json:"relation,omitempty"`
+	Match     string `json:"match,omitempty"`
 	Change    string `json:"change,omitempty"`
 	Ref       string `json:"ref,omitempty"`
 	Signature string `json:"signature,omitempty"`
@@ -56,6 +59,7 @@ type TaskMemory struct {
 type TaskContextOutput struct {
 	Symbols    []TaskSymbol `json:"symbols,omitempty"`
 	Tests      []TaskTest   `json:"tests,omitempty"`
+	Calls      []TaskCall   `json:"calls,omitempty"`
 	Memories   []TaskMemory `json:"memories,omitempty"`
 	Notes      []string     `json:"notes,omitempty"`
 	Truncated  bool         `json:"truncated"`
@@ -116,7 +120,15 @@ func taskLocations(ctx context.Context, a *app.App, matches []taskMatch) ([]Task
 	changes := map[*app.RepoContext][]graph.Delta{}
 	for _, m := range matches {
 		rc, r := m.repo.rc, m.hit
-		s := TaskSymbol{Repo: m.repo.label, Symbol: r.QualifiedName, Kind: r.Kind, Path: r.Path, Line: r.Line}
+		s := TaskSymbol{Repo: m.repo.label, Symbol: r.QualifiedName, Kind: r.Kind, Path: r.Path,
+			Line: r.Line, Relation: r.Relation, Match: r.Match}
+		if r.NodeID == "" && r.NameOnly() {
+			if s.Symbol == "" {
+				s.Symbol = r.Name
+			}
+			symbols = append(symbols, s)
+			continue
+		}
 		if m.ambiguous {
 			s.Ref = r.Ref()
 			s.Signature = taskSignature(r.Signature)
@@ -172,6 +184,11 @@ func (out *TaskContextOutput) addTaskSymbol(item TaskSymbol, budget int) {
 // node again and verify its version before sending source to the agent.
 func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []taskMatch, budget int) graph.SnippetUsage {
 	match := matches[0]
+	if match.hit.NodeID == "" {
+		out.Truncated = true
+		appendWithin(&out.Notes, "No indexed definition for this base type.", out, &out.BudgetUsed, budget)
+		return graph.SnippetUsage{}
+	}
 	if match.ambiguous || (match.source == fileOutline && len(matches) > 1) {
 		note := "Only the file matched. Name a definition to include its body."
 		if match.ambiguous {
@@ -183,7 +200,7 @@ func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []task
 	}
 	rc, hit := match.repo.rc, match.hit
 	body, _, err := rc.Graph.ReadSnippet(ctx, rc.Git.Worktree, hit.Path, hit.Ref())
-	if err == nil && body.Found {
+	if err == nil && body.Found && len(body.Snippet) <= ledger.ByteLimit(budget) {
 		out.Symbols[0].Snippet = body.Snippet
 		if measureBudget(out, &out.BudgetUsed) <= budget {
 			return body.Usage
@@ -195,7 +212,7 @@ func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []task
 }
 
 // GetTaskContext joins the minimum useful evidence for a task in one call.
-// Admit one location, memory and test in turn before adding lower ranks.
+// Share one budget across complete rows, giving direct answers first priority.
 func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskContextOutput, error) {
 	var out TaskContextOutput
 	task := strings.TrimSpace(in.Task)
@@ -214,36 +231,44 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 		return out, err
 	}
 	out.Notes = contextNotes(rs)
-	names, files := agents.TaskClues(task)
-	matches, err := taskMatches(ctx, rs, task, names, files)
+	clues := graph.ParseTask(task)
+	matches, err := taskMatches(ctx, rs, task, clues)
 	if err != nil {
 		return out, err
 	}
 	more := len(matches) > taskSymbolLimit
 	matches = matches[:min(len(matches), taskSymbolLimit)]
-	notes, incomplete, err := taskMemories(ctx, a, rs, matches, task, names, files)
+	notes, incomplete, err := taskMemories(ctx, a, rs, matches, task, clues.Names, clues.Files)
 	if err != nil {
 		return out, err
 	}
 	symbols, partial := taskLocations(ctx, a, matches)
-	tests, moreTests := taskTests(ctx, matches)
-	out.Truncated = more || incomplete || partial || moreTests || len(notes) > taskMemoryLimit
+	evidence, err := relatedCode(ctx, matches, clues)
+	if err != nil {
+		return out, err
+	}
+	out.Truncated = more || incomplete || partial || evidence.more || len(notes) > taskMemoryLimit
 	var delivered []scopedResult
 	var usage graph.SnippetUsage
 	for i := 0; i < taskSymbolLimit; i++ {
 		if i < len(symbols) {
 			out.addTaskSymbol(symbols[i], budget)
 		}
+		out.addTaskCalls(evidence, i, budget)
 		if i < len(notes) && i < taskMemoryLimit {
 			if kept, ok := out.addTaskMemory(notes[i], task, budget); ok {
 				delivered = append(delivered, kept)
 			}
 		}
-		if i < len(tests) && !appendWithin(&out.Tests, tests[i], &out, &out.BudgetUsed, budget) {
+		if i < len(evidence.tests) && !appendWithin(&out.Tests, evidence.tests[i], &out, &out.BudgetUsed, budget) {
 			out.Truncated = true
 		}
 		if i == 0 && in.IncludeSnippet && len(out.Symbols) > 0 {
-			usage = out.addTaskSnippet(ctx, matches, budget)
+			if evidence.note != "" && matches[0].ambiguous {
+				out.Truncated = true
+			} else {
+				usage = out.addTaskSnippet(ctx, matches, budget)
+			}
 		}
 	}
 	if measureBudget(&out, &out.BudgetUsed) > budget {

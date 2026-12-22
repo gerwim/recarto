@@ -207,7 +207,7 @@ func TestToolDefinitionsKeepFacts(t *testing.T) {
 		"search_content":       {"whole worktree", ".gitignore", "doesn't index", "literal", "regex=true", "total", "truncated", "per_file_capped", "offset", "max_per_file"},
 		"find_references":      {"text sweep", "resolved=false", "text-only", "Type.Method"},
 		"query_graph":          {"At least one filter is required"},
-		"find_implementations": {"search_graph can't", "don't share"},
+		"find_implementations": {"Direct subtypes and supertypes", "match=name", "unresolved", "pointer_methods", "ref to select"},
 		"find_annotated":       {"search_graph can't", "grep"},
 		"get_graph_delta":      {"last session here that changed it", "renamed file", "old path"},
 		"record_memory":        {"conflict_candidates", "preference", "learning", "decision", "do_not_repeat", "bug", "todo"},

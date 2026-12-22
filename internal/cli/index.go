@@ -31,9 +31,13 @@ func Index(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 		return err
 	}
 	var files, nodes int
-	a.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE worktree=?`, wt).Scan(&files)
-	a.Store.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM nodes WHERE file_id IN (SELECT id FROM files WHERE worktree=?)`, wt).Scan(&nodes)
-	fmt.Fprintf(w, "indexed %d files, %d symbols (worktree %s)\n", files, nodes, wt)
-	return nil
+	// Read both counts in one snapshot, even during concurrent edits.
+	err := a.Store.DB.QueryRowContext(ctx, `
+SELECT (SELECT COUNT(*) FROM files WHERE worktree=?1),
+       (SELECT COUNT(*) FROM nodes WHERE file_id IN (SELECT id FROM files WHERE worktree=?1))`, wt).Scan(&files, &nodes)
+	if err != nil {
+		return fmt.Errorf("read index counts: %w", err)
+	}
+	_, err = fmt.Fprintf(w, "indexed %d files, %d symbols (worktree %s)\n", files, nodes, wt)
+	return err
 }

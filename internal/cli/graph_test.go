@@ -312,7 +312,7 @@ func TestGraphCallersReadInCallsDirection(t *testing.T) {
 	if iOuter < 0 || iMiddle < 0 || iTarget < 0 {
 		t.Fatalf("expected Outer→Middle→Target chain, got:\n%s", s)
 	}
-	if !(iOuter < iMiddle && iMiddle < iTarget) {
+	if iOuter >= iMiddle || iMiddle >= iTarget {
 		t.Errorf("callers chain must read outer→inner→target (calls direction); got order Outer@%d Middle@%d Target@%d:\n%s", iOuter, iMiddle, iTarget, s)
 	}
 }
@@ -341,7 +341,7 @@ func TestGraphCalleesReadInCallsDirection(t *testing.T) {
 	}
 	iOuter := bytes.Index(out.Bytes(), []byte("Outer"))
 	iMiddle := bytes.Index(out.Bytes(), []byte("Middle"))
-	if iOuter < 0 || iMiddle < 0 || !(iOuter < iMiddle) {
+	if iOuter < 0 || iMiddle < 0 || iOuter >= iMiddle {
 		t.Errorf("callees must read queried→callee (Outer before Middle); got:\n%s", out.String())
 	}
 }
@@ -377,6 +377,13 @@ func TestGraphImplementations(t *testing.T) {
 	if !bytes.Contains(flagged.Bytes(), []byte("EnglishGreeter")) ||
 		!bytes.Contains(flagged.Bytes(), []byte("FrenchGreeter")) {
 		t.Errorf("impls with a trailing --limit flag must still find implementers, got %q", flagged.String())
+	}
+	var byName bytes.Buffer
+	if err := Graph(t.Context(), a, &byName, []string{"impls", "ExternalBase"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(byName.String(), "EnglishGreeter") || !strings.Contains(byName.String(), "base matched by name only") {
+		t.Errorf("missing external-base evidence: %q", byName.String())
 	}
 	var bases bytes.Buffer
 	if err := Graph(context.Background(), a, &bases, []string{"impls", "EnglishGreeter", "--super"}); err != nil {
@@ -493,8 +500,7 @@ func TestGraphSnippetBySymbol(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "a.go"),
-		[]byte("package p\n\nfunc Uniq() int {\n\treturn 7\n}\n"), 0o644)
+	writeRepoFile(t, wt, "a.go", "package p\n\nfunc Uniq() int {\n\treturn 7\n}\n")
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -514,10 +520,8 @@ func TestGraphSnippetBySymbolAmbiguous(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	if err := os.WriteFile(filepath.Join(wt, "a.go"), []byte("package a\n\nfunc Dup() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(wt, "b.go"), []byte("package b\n\nfunc Dup() {}\n"), 0o644)
+	writeRepoFile(t, wt, "a.go", "package a\n\nfunc Dup() {}\n")
+	writeRepoFile(t, wt, "b.go", "package b\n\nfunc Dup() {}\n")
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -778,7 +782,7 @@ func TestGraphCallersMarksTestCallers(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "helperT [test]") && !strings.Contains(out, "helperT [test·") {
 		// label order: name, then [test], then [resolution·confidence] — assert leniently on "helperT" + "[test]"
-		if !(strings.Contains(out, "helperT") && strings.Contains(out, "[test]")) {
+		if !strings.Contains(out, "helperT") || !strings.Contains(out, "[test]") {
 			t.Errorf("test caller must carry a [test] marker:\n%s", out)
 		}
 	}

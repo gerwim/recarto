@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/gerwim/recarto/internal/store"
 )
@@ -29,7 +28,7 @@ type ImpactResult struct {
 
 const (
 	MaxImpactDepth = 4
-	impactRowLimit = 256
+	impactRowLimit = 256 // distinct callers per hop, independently for tests and production
 )
 
 // Impact follows indexed inbound calls and references in one read snapshot.
@@ -60,16 +59,17 @@ func (e *Engine) Impact(ctx context.Context, worktree, path, symbol string, dept
 			}
 			out.Truncated = more
 		}
-		seen := map[string]bool{}
+		walk := impactWalk{best: map[string]float64{}}
 		for id := range frontier {
-			seen[id] = true
+			walk.best[id] = 1
 		}
 		for hop := 1; hop <= depth && len(frontier) > 0; hop++ {
-			frontier, err = out.expand(ctx, db, worktree, frontier, seen, hop)
+			frontier, err = walk.expand(ctx, db, worktree, frontier, hop)
 			if err != nil {
 				return err
 			}
 		}
+		walk.collect(&out)
 		return nil
 	})
 	return out, err
@@ -107,73 +107,121 @@ SELECT m.id FROM nodes parent
 // indexes. A callable may have multiple candidate targets. Non-call edges
 // have a single indexed target and no resolver confidence, so treat them
 // conservatively. Never follow a containment edge back up to its parent.
+//
+// Resolve each frontier name once. Collapse identical edges to the first
+// line before looking up caller names. Apply limits after deduplication
+// and test classification in Go, since a raw edge limit would allow a
+// single caller to hide all other uses.
 const impactSQL = `
-WITH frontier AS (SELECT key AS id, value AS strength FROM json_each(?)),
+WITH frontier AS MATERIALIZED (
+ SELECT j.key AS id, j.value AS strength, n.qualified_name AS via
+   FROM json_each(?) j
+   CROSS JOIN nodes n ON n.id = j.key
+),
 uses AS (
  SELECT ed.src_node_id AS src, ed.file_id, ed.line, ed.kind, ec.method,
-        min(fr.strength, ec.confidence) AS strength, fr.id AS dst
+        min(fr.strength, ec.confidence) AS strength, fr.via AS via
    FROM frontier fr
    CROSS JOIN edge_candidates ec ON ec.dst_node_id = fr.id
    CROSS JOIN edges ed ON ed.id = ec.edge_id
   WHERE ed.kind = 'calls'
  UNION ALL
- SELECT ed.src_node_id, ed.file_id, ed.line, ed.kind, '', min(fr.strength, 0.5), fr.id
+ SELECT ed.src_node_id, ed.file_id, ed.line, ed.kind, '', min(fr.strength, 0.5), fr.via
    FROM frontier fr
    CROSS JOIN edges ed ON ed.dst_node_id = fr.id
   WHERE ed.kind NOT IN ('calls', 'contains')
+), grouped AS (
+ SELECT src, file_id, min(line) AS line, kind, method, strength, via
+   FROM uses
+  GROUP BY src, file_id, kind, method, strength, via
 )
 SELECT coalesce(u.src,''), coalesce(n.qualified_name,''), f.path, u.line,
-       u.kind, u.method, u.strength, target.qualified_name
-  FROM uses u
+       u.kind, u.method, u.strength, u.via, coalesce(n.is_test,0)
+  FROM grouped u
   CROSS JOIN files f ON f.id = u.file_id
-  CROSS JOIN nodes target ON target.id = u.dst
   LEFT JOIN nodes n ON n.id = u.src
  WHERE f.worktree = ?
- ORDER BY u.strength DESC, f.path, u.line, n.start_byte, u.kind, target.qualified_name, u.method
- LIMIT ?`
+ ORDER BY u.strength DESC, f.path, u.line, n.start_byte, n.qualified_name, u.kind, u.via, u.method`
 
-func (out *ImpactResult) expand(ctx context.Context, db store.Conn, worktree string, frontier map[string]float64, seen map[string]bool, hop int) (map[string]float64, error) {
+// Keep a stronger path even if a shorter, less certain one reached the
+// caller first. Ties stay with the shortest path and then source order.
+type impactVisit struct {
+	key      string
+	strength float64
+	site     ImpactSite
+	test     bool
+}
+
+type impactWalk struct {
+	best      map[string]float64
+	visits    []impactVisit
+	truncated bool
+}
+
+func (w *impactWalk) collect(out *ImpactResult) {
+	out.Truncated = out.Truncated || w.truncated
+	for _, v := range w.visits {
+		if w.best[v.key] != v.strength {
+			continue
+		}
+		if v.site.Via == out.Roots[0].QualifiedName {
+			v.site.Via = ""
+		}
+		if v.test {
+			out.Tests = append(out.Tests, v.site)
+		} else {
+			out.Uses = append(out.Uses, v.site)
+		}
+	}
+}
+
+func (w *impactWalk) expand(ctx context.Context, db store.Conn, worktree string, frontier map[string]float64, hop int) (map[string]float64, error) {
 	ids, err := json.Marshal(frontier)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, impactSQL, string(ids), worktree, impactRowLimit+1)
+	rows, err := db.QueryContext(ctx, impactSQL, string(ids), worktree)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	next := map[string]float64{}
-	for i := 0; rows.Next(); i++ {
-		if i == impactRowLimit {
-			out.Truncated = true
-			break
-		}
-		var site ImpactSite
+	var tests, uses int
+	for rows.Next() {
+		var v impactVisit
+		s := &v.site
 		var src string
-		var strength float64
-		if err := rows.Scan(&src, &site.Symbol, &site.Path, &site.Line, &site.Kind, &site.Method, &strength, &site.Via); err != nil {
+		if err := rows.Scan(&src, &s.Symbol, &s.Path, &s.Line, &s.Kind, &s.Method, &v.strength, &s.Via, &v.test); err != nil {
 			return nil, err
 		}
-		key := src
+		v.key = src
 		if src == "" {
-			key = "file:" + site.Path
+			v.key = "file:" + s.Path
+			v.test = isTestPath(s.Path)
 		}
-		if seen[key] {
+		// The strongest use at this depth comes first. A strictly
+		// stronger path at a later hop may need to expand this node again.
+		if strongest, seen := w.best[v.key]; seen && v.strength <= strongest {
 			continue
 		}
-		seen[key] = true
-		site.Depth, site.Confidence = hop, confLabel(strength)
-		if site.Via == out.Roots[0].QualifiedName {
-			site.Via = ""
+		if v.test && tests == impactRowLimit || !v.test && uses == impactRowLimit {
+			w.truncated = true
+			if tests == impactRowLimit && uses == impactRowLimit {
+				break
+			}
+			continue
 		}
-		if isTestPath(site.Path) || (strings.HasSuffix(site.Path, ".rs") && strings.Contains("."+site.Symbol, ".tests.")) {
-			out.Tests = append(out.Tests, site)
+		if v.test {
+			tests++
 		} else {
-			out.Uses = append(out.Uses, site)
+			uses++
 		}
-		// Expanding a weak name collision produces many unrelated callers.
-		if src != "" && strength >= 0.4 {
-			next[src] = strength
+		w.best[v.key] = v.strength
+		s.Depth, s.Confidence = hop, confLabel(v.strength)
+		w.visits = append(w.visits, v)
+		// A weak name collision does not justify expanding unrelated callers.
+		if src != "" && v.strength >= .4 {
+			next[src] = v.strength
 		}
 	}
 	return next, rows.Err()

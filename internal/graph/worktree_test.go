@@ -36,6 +36,12 @@ func TestWorktreeReadsOnlyRegularFilesAndReusesStorage(t *testing.T) {
 					t.Errorf("accepted %q", path)
 				}
 			}
+			parent := "alias-" + name
+			if err := os.Symlink("nested", filepath.Join(dir, parent)); err == nil {
+				if _, err := readRegular(root, parent+"/long.go", &buf); err == nil {
+					t.Errorf("read source through linked directory %q", parent)
+				}
+			}
 			link := "link-" + name + ".go"
 			if err := os.Symlink("short.go", filepath.Join(dir, link)); err == nil {
 				if _, err := readRegular(root, link, &buf); err == nil {

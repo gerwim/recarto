@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func newTestStore(t *testing.T) *store.Store {
@@ -14,7 +15,7 @@ func newTestStore(t *testing.T) *store.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.Close() })
+	t.Cleanup(func() { storetest.Close(t, st) })
 	return st
 }
 

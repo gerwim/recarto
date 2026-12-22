@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/gerwim/recarto/internal/syncwire"
 )
 
 // maxDecompressedBytes bounds a /changes push request body AFTER gzip
@@ -27,6 +29,31 @@ const maxDecompressedBytes = 64 << 20
 // would otherwise report success on a body that was actually truncated
 // mid-stream.
 var errDecompressedTooLarge = errors.New("decompressed request body exceeds limit")
+
+func requestBodyErrorStatus(err error) (int, string) {
+	if errors.Is(err, errDecompressedTooLarge) {
+		return http.StatusRequestEntityTooLarge, err.Error()
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return http.StatusRequestEntityTooLarge, "request body exceeds limit"
+	}
+	return http.StatusBadRequest, "bad request body: " + err.Error()
+}
+
+func readRequest[T any](w http.ResponseWriter, r *http.Request, wireLimit, decompressedLimit int64, dst *T) bool {
+	body, err := gzipRequestBody(w, r, wireLimit, decompressedLimit)
+	if err == nil {
+		defer func() { _ = body.Close() }()
+		err = syncwire.Decode(body, dst)
+	}
+	if err != nil {
+		code, msg := requestBodyErrorStatus(err)
+		httpError(w, code, msg)
+		return false
+	}
+	return true
+}
 
 // gzipRequestBody prepares r.Body for reading: the wire size is always capped
 // at wireLimit, and when the client marked the body gzip-compressed

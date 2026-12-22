@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // gateFirstRead wraps a Source, signaling and then blocking on the first Read
@@ -95,7 +97,7 @@ func secondaryIndexesOnGraphTables(t *testing.T, e *Engine) map[string]bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	got := map[string]bool{}
 	for rows.Next() {
 		var n string

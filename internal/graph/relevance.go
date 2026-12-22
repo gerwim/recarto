@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/embedding"
-	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Each query owns its cache. A term recurring across many signatures is
@@ -15,9 +14,10 @@ import (
 type conceptRanker struct {
 	query  conceptQuery
 	model  *embedding.Model
-	words  [][]float32
+	words  []queryWord
 	pooled []float32
 	cache  map[string]wordScores
+	buffer embedding.Buffer
 }
 
 type wordScores [maxConceptTerms]float64
@@ -25,7 +25,7 @@ type wordScores [maxConceptTerms]float64
 func newConceptRanker(q conceptQuery, model *embedding.Model) *conceptRanker {
 	r := &conceptRanker{query: q, model: model, cache: make(map[string]wordScores)}
 	for _, word := range q.words {
-		r.words = append(r.words, model.Embed(word))
+		r.words = append(r.words, queryWord{word, codeAliases(word), model.Embed(word)})
 	}
 	r.pooled = model.Embed(strings.Join(q.words, " "))
 	return r
@@ -44,20 +44,48 @@ func similarity(a, b []float32) float64 {
 	return max(0, float64(dot))
 }
 
+type queryWord struct {
+	text    string
+	aliases []string
+	vector  []float32
+}
+
+// Literal words and abbreviations outrank derived forms. The local
+// model can still supply stronger evidence for a particular spelling.
+func (q queryWord) match(word string, vector []float32) float64 {
+	switch {
+	case q.text == word:
+		return 1
+	case slices.Contains(q.aliases, word):
+		return .95
+	}
+	score := similarity(vector, q.vector)
+	if sameInflection(q.text, word) {
+		return max(score, .85)
+	}
+	for _, alias := range q.aliases {
+		if sameInflection(alias, word) {
+			return max(score, .75)
+		}
+	}
+	return score
+}
+
 func (r *conceptRanker) word(word string) wordScores {
 	if s, ok := r.cache[word]; ok {
 		return s
 	}
 	var out wordScores
-	v := r.model.Embed(word)
-	for i, term := range r.query.words {
-		switch {
-		case word == term:
-			out[i] = 1
-		case slices.Contains(graphSynonyms[term], word):
-			out[i] = .95
-		default:
-			out[i] = similarity(v, r.words[i])
+	v := r.buffer.Embed(r.model, word)
+	for i, term := range r.words {
+		out[i] = term.match(word, v)
+	}
+	// A joined spelling covers both parts of the query.
+	for i := 1; i < len(r.words); i++ {
+		left, right := r.words[i-1].text, r.words[i].text
+		if len(word) == len(left)+len(right) && word == left+right {
+			out[i-1] = max(out[i-1], .95)
+			out[i] = max(out[i], .95)
 		}
 	}
 	r.cache[word] = out
@@ -85,7 +113,7 @@ func (r *conceptRanker) score(h *conceptHit, best float64) conceptRank {
 	var text strings.Builder
 	add := func(words []string, weight float64) {
 		for _, w := range words {
-			if terms.IsPromptWord(w) {
+			if graphFiller(w) {
 				continue
 			}
 			text.WriteString(w)
@@ -97,14 +125,14 @@ func (r *conceptRanker) score(h *conceptHit, best float64) conceptRank {
 		}
 	}
 	add(searchWords(h.result.Name, 24), 1)
-	title := similarity(r.pooled, r.model.Embed(text.String()))
+	title := similarity(r.pooled, r.buffer.Embed(r.model, text.String()))
 	if i := lastDot(h.result.QualifiedName); i >= 0 {
 		add(searchWords(h.result.QualifiedName[:i], 24), .75)
 	}
 	add(strings.Fields(h.declaration), .7)
 	add(strings.Fields(h.location), .75)
 	add(strings.Fields(h.documentation), .82)
-	pooled := similarity(r.pooled, r.model.Embed(text.String()))
+	pooled := similarity(r.pooled, r.buffer.Embed(r.model, text.String()))
 	strong := 0
 	var coverage float64
 	product := 1.0
@@ -122,28 +150,27 @@ func (r *conceptRanker) score(h *conceptHit, best float64) conceptRank {
 	balance := math.Pow(product, 1/n)
 	lexical := h.result.Score / best
 	score := .4*lexical + coverage + .4*(balance+title+pooled)
-	if h.result.Kind != "function" && h.result.Kind != "method" && h.result.Kind != "constructor" {
-		score *= .75
-	}
+	score *= r.query.intent.kindWeight(h.result.Kind)
 	return conceptRank{score, r.evidence(strong, coverage, pooled)}
 }
 
-// Short keyword searches intentionally allow partial matches. For longer
-// questions require several specific terms or agreement between token
-// coverage and the meaning of the whole declaration. When the local model
-// is disabled, only literal and abbreviation matches contribute.
+// Allow partial matches for short keyword searches. A longer question
+// needs support for at least two distinct ideas. With no model, require
+// broad lexical coverage or three matching terms. With a model, token
+// evidence and whole-document similarity can corroborate a weaker hit.
 func (r *conceptRanker) evidence(strong int, coverage, pooled float64) matchEvidence {
-	if !r.query.question || len(r.query.words) < 3 || strong >= 3 {
+	if !r.query.question || len(r.words) < 3 {
 		return strongMatch
 	}
-	if strong >= 2 {
-		if len(r.pooled) == 0 || coverage+pooled >= .95 {
+	if strong < 2 {
+		return irrelevant
+	}
+	if len(r.pooled) == 0 {
+		if strong >= 3 || coverage >= .45 {
 			return strongMatch
 		}
-		return partialMatch
-	}
-	if coverage >= .40 && pooled >= .40 && coverage+pooled >= .95 {
+	} else if coverage >= .45 && (strong >= 3 || coverage+pooled >= .95) {
 		return strongMatch
 	}
-	return irrelevant
+	return partialMatch
 }

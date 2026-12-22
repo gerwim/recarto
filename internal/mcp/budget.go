@@ -50,8 +50,8 @@ func bytePrefix(s string, n int) string {
 
 // fitText finds a UTF-8 prefix that fits after JSON escaping. The caller
 // supplies the response around it, including any truncation marker.
-func fitText(s string, fits func(string) bool) string {
-	lo, hi := 0, len(s)
+func fitText(s string, maxBytes int, fits func(string) bool) string {
+	lo, hi := 0, min(len(s), maxBytes)
 	for lo < hi {
 		mid := lo + (hi-lo+1)/2
 		if fits(bytePrefix(s, mid)) {

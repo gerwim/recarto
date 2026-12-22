@@ -45,6 +45,7 @@ func (f *extraction) dartReference(m *match, e *Edge) {
 		}
 		switch prev.Kind() {
 		case "identifier":
+			e.pointAt(prev)
 			e.DstName = f.text(prev)
 			if startsUpper(e.DstName) {
 				e.Syntax = "new"
@@ -54,7 +55,9 @@ func (f *extraction) dartReference(m *match, e *Edge) {
 			if part == nil || (part.Kind() != "unconditional_assignable_selector" && part.Kind() != "conditional_assignable_selector") {
 				return
 			}
-			e.DstName = f.text(part.NamedChild(0))
+			name := part.NamedChild(0)
+			e.pointAt(name)
+			e.DstName = f.text(name)
 			base := prev.PrevNamedSibling()
 			if base == nil {
 				return
@@ -66,6 +69,5 @@ func (f *extraction) dartReference(m *match, e *Edge) {
 			e.Recv = strings.TrimSuffix(string(f.src[start.StartByte():base.EndByte()]), "!")
 			e.Recv = strings.TrimPrefix(e.Recv, "this.")
 		}
-		e.StartByte, e.Line = prev.StartByte(), prev.StartPosition().Row+1
 	}
 }

@@ -17,6 +17,7 @@ import (
 // with the enclosing symbol from the graph so the LLM gets grep-style recall
 // plus structural context in a single result.
 type ContentMatch struct {
+	isTest bool
 	Path   string // repo-relative, slash-separated
 	Line   int    // 1-based line number
 	Text   string // the matching line, trimmed and length-capped
@@ -92,7 +93,7 @@ func (e *Engine) SearchContentWithMeta(ctx context.Context, worktree, pattern st
 	if err != nil {
 		return nil, ContentMeta{}, err
 	}
-	matcher := newLineMatcher(re, !opts.Regex && !opts.IgnoreCase)
+	matcher := newLineMatcher(re)
 	page, meta, err := e.searchContent(ctx, worktree, matcher, opts)
 	if err == nil {
 		_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
@@ -266,10 +267,12 @@ func hasBinaryExt(p string) bool {
 	return binaryExt[strings.ToLower(filepath.Ext(p))]
 }
 
+const binaryProbe = 8000
+
 // looksBinary reports whether content is binary, detected by a NUL byte in the
 // head — the same heuristic grep and ripgrep use to skip non-text files.
 func looksBinary(content []byte) bool {
-	return bytes.IndexByte(content[:min(len(content), 8000)], 0) >= 0
+	return bytes.IndexByte(content[:min(len(content), binaryProbe)], 0) >= 0
 }
 
 // globMatch reports whether the repo-relative, slash-separated path p matches

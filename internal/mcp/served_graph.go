@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -17,65 +16,66 @@ func searchGraphServed(ctx context.Context, a *app.App, in SearchGraphInput) (Se
 	if err != nil {
 		return SearchGraphOutput{}, err
 	}
-	limit := in.Limit
-	if limit <= 0 {
-		limit = graph.DefaultSearchLimit
-	}
 	out := SearchGraphOutput{Results: []GraphSymbol{}, Notes: replyNotes(rs, nil, nil)}
 	exact := make([][]GraphSymbol, len(rs))
 	other := make([][]GraphSymbol, len(rs))
-	more := false
+	var bestDefinition float64
 	for i, s := range rs {
 		if s.empty {
 			continue
 		}
-		hits, err := s.rc.Graph.SearchGuided(ctx, s.rc.Git.Worktree, in.Query, in.CandidateSymbols, in.Kind, in.Language, limit)
+		hits, err := s.rc.Graph.SearchGuided(ctx, s.rc.Git.Worktree, in.Query, in.CandidateSymbols, in.Kind, in.Language, in.Limit)
 		if err != nil {
 			return SearchGraphOutput{}, fmt.Errorf("%s: %w", s.label, err)
 		}
-		more = more || len(hits) == limit
 		for _, r := range hits {
 			result := searchSymbol(r, in.IncludeRefs)
 			result.Repo = s.label
-			if r.MatchesName(in.Query) || slices.ContainsFunc(in.CandidateSymbols, r.MatchesName) {
+			if r.DirectMatch() {
+				if r.DefinitionMatch() && len(in.CandidateSymbols) == 0 {
+					bestDefinition = max(bestDefinition, result.Score)
+				}
 				exact[i] = append(exact[i], result)
 			} else {
 				other[i] = append(other[i], result)
 			}
 		}
 	}
+	// Explicit definitions use the same path, name and kind weights
+	// everywhere. Omit fallback matches from other repositories.
+	if bestDefinition > 0 {
+		for i, rows := range exact {
+			if len(rows) > 0 && rows[0].Score < bestDefinition {
+				exact[i] = nil
+			}
+		}
+		out.Results = appendInTurn(out.Results, exact, in.Limit)
+		return out, nil
+	}
 	// Repositories have different score distributions. Alternate by
 	// rank within each group, then apply the shared limit. Capping each
 	// repo's share first can discard the only literal match.
-	out.Results = append(out.Results, takeInTurn(exact)...)
-	out.Results = append(out.Results, takeInTurn(other)...)
-	if len(out.Results) > limit {
-		more = true
-		out.Results = out.Results[:limit]
-	}
-	out.Count = len(out.Results)
-	if out.Count == 0 && len(in.CandidateSymbols) == 0 {
-		out.Hint = weakResultHint
-	} else if more {
-		out.Hint = sharedCapHint(a) + " Narrow with candidate_symbols, a kind, a language, or more specific query terms."
-	}
+	out.Results = appendInTurn(out.Results, exact, in.Limit)
+	out.Results = appendInTurn(out.Results, other, in.Limit)
 	return out, nil
 }
 
-func takeInTurn(parts [][]GraphSymbol) []GraphSymbol {
-	var out []GraphSymbol
-	for round := 0; ; round++ {
-		added := false
+func appendInTurn(out []GraphSymbol, parts [][]GraphSymbol, limit int) []GraphSymbol {
+	for round := 0; len(out) < limit; round++ {
+		start := len(out)
 		for _, part := range parts {
 			if round < len(part) {
 				out = append(out, part[round])
-				added = true
+				if len(out) == limit {
+					return out
+				}
 			}
 		}
-		if !added {
-			return out
+		if len(out) == start {
+			break
 		}
 	}
+	return out
 }
 
 func queryGraphServed(ctx context.Context, a *app.App, in QueryGraphInput, spec graph.QuerySpec) (QueryGraphOutput, error) {
@@ -149,7 +149,7 @@ func findImplementationsServed(ctx context.Context, a *app.App, in FindImplement
 		return FindImplementationsOutput{}, err
 	}
 	limit := effectiveLimit(in.Limit, graph.DefaultListLimit)
-	parts, more, err := gather(rs, limit, func(_ int, s repoState, cap int) ([]graph.TypeRelation, error) {
+	parts, more, err := gather(rs, limit, func(_ int, s repoState, cap int) ([]graph.SearchResult, error) {
 		return s.rc.Graph.Implementations(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, cap)
 	})
 	if err != nil {
@@ -158,8 +158,7 @@ func findImplementationsServed(ctx context.Context, a *app.App, in FindImplement
 	out := FindImplementationsOutput{Results: []ImplSymbol{}, Notes: replyNotes(rs, nil, nil)}
 	for i, rels := range parts {
 		for _, r := range rels {
-			name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-			out.Results = append(out.Results, ImplSymbol{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path, Line: r.Line, Relation: r.Relation})
+			out.Results = append(out.Results, implementationSymbol(r, rs[i].label))
 		}
 	}
 	out.Count = len(out.Results)
@@ -356,10 +355,11 @@ func traceCallPathServed(ctx context.Context, a *app.App, in TraceCallPathInput)
 			if s.empty {
 				continue
 			}
-			_, parts[i], err = s.rc.Graph.TraceCallPathFiltered(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, in.Depth, in.MinConfidence)
+			trace, err := s.rc.Graph.TraceCallPath(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, in.Depth, in.MinConfidence)
 			if err != nil {
 				return TraceCallPathOutput{}, fmt.Errorf("%s: %w", s.label, err)
 			}
+			parts[i] = trace.Suggestions
 		}
 		avail := make([]int, len(parts))
 		for i := range parts {

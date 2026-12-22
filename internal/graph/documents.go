@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/secretfilter"
 	"github.com/gerwim/recarto/internal/terms"
 )
@@ -40,15 +41,24 @@ func declarationTerms(signature string) string {
 	return strings.Join(searchWords(signature, 20), " ")
 }
 
-func docTerms(src []byte, start, end uint, lang string) string {
-	if start > end || end > uint(len(src)) {
+func docTerms(src []byte, s *parse.Symbol, lang string) string {
+	if s.StartByte > s.EndByte || s.EndByte > uint(len(src)) {
 		return ""
 	}
-	doc := precedingComment(src[:start])
-	if lang == "python" {
-		if s := pythonDocstring(src[start:end]); len(s) > 0 {
-			doc = s
+	if s.DocStart >= s.StartByte && s.DocStart < s.DocEnd && s.DocEnd <= s.EndByte {
+		return documentationWords(src[s.DocStart:s.DocEnd])
+	}
+	return documentationWords(precedingComment(src[:s.StartByte], lang))
+}
+
+func documentationWords(doc []byte) string {
+	if len(doc) > maxDocBytes {
+		// Never index a partial word from the truncation boundary.
+		end := bytes.LastIndexAny(doc[:maxDocBytes], " \t\r\n")
+		if end < 0 {
+			return ""
 		}
+		doc = doc[:end]
 	}
 	if len(doc) == 0 || secretfilter.CheckText("documentation", string(doc)) != nil {
 		return ""
@@ -56,26 +66,38 @@ func docTerms(src []byte, start, end uint, lang string) string {
 	return strings.Join(searchWords(string(doc), maxDocTerms), " ")
 }
 
-func precedingComment(before []byte) []byte {
-	// Limit the backwards scan even when a generated file is one long line.
-	before = before[max(0, len(before)-maxDocBytes):]
+// Find the beginning before clipping the result. Long API comments
+// usually put the summary first and examples and caveats at the end.
+// Bound the walk even for one-line generated files.
+func precedingComment(before []byte, lang string) []byte {
+	const maxLookback = 64 << 10
+	clipped := len(before) > maxLookback
+	before = before[max(0, len(before)-maxLookback):]
 	i := bytes.LastIndexByte(before, '\n')
 	if i < 0 || len(bytes.TrimSpace(before[i+1:])) != 0 {
 		return nil
 	}
 	before = bytes.TrimRight(before[:i], " \t\r")
-	if bytes.HasSuffix(before, []byte("*/")) {
-		if start := bytes.LastIndex(before, []byte("/*")); start >= 0 {
-			return before[start:]
+	if open, close := commentDelimiters(lang); close != "" && bytes.HasSuffix(before, []byte(close)) {
+		start := bytes.LastIndex(before, []byte(open))
+		if start < 0 {
+			return nil
 		}
-		return nil
+		line := bytes.LastIndexByte(before[:start], '\n') + 1
+		if line == 0 && clipped || len(bytes.TrimSpace(before[line:start])) != 0 {
+			return nil
+		}
+		return before[start:]
 	}
 	first := len(before)
 	for first > 0 {
 		start := bytes.LastIndexByte(before[:first], '\n') + 1
+		if start == 0 && clipped {
+			// A partial first line cannot establish a comment boundary.
+			return nil
+		}
 		line := bytes.TrimSpace(before[start:first])
-		if !bytes.HasPrefix(line, []byte("//")) && !bytes.HasPrefix(line, []byte("#")) &&
-			!bytes.HasPrefix(line, []byte("--")) {
+		if !isCommentLine(lang, line) {
 			break
 		}
 		if start == 0 {
@@ -86,26 +108,36 @@ func precedingComment(before []byte) []byte {
 	return before[first:]
 }
 
-func pythonDocstring(decl []byte) []byte {
-	decl = decl[:min(len(decl), maxDocBytes)]
-	// The first statement of a class or function can be a docstring.
-	// Skip a multiline header but never scan past another statement.
-	for len(decl) > 0 {
-		line, rest, ok := bytes.Cut(decl, []byte("\n"))
-		if !ok {
-			return nil
-		}
-		decl = rest
-		if bytes.HasSuffix(bytes.TrimSpace(line), []byte(":")) {
-			break
-		}
-	}
-	decl = bytes.TrimSpace(decl)
-	for _, quote := range []string{"\"\"\"", "'''"} {
-		if bytes.HasPrefix(decl, []byte(quote)) {
-			content, _, _ := bytes.Cut(decl[len(quote):], []byte(quote))
-			return content
+func isCommentLine(lang string, line []byte) bool {
+	switch lang {
+	case "bash", "elixir", "graphql", "julia", "powershell", "python", "r", "ruby":
+		return len(line) > 0 && line[0] == '#'
+	case "erlang":
+		return len(line) > 0 && line[0] == '%'
+	case "haskell", "lua", "sql":
+		return bytes.HasPrefix(line, []byte("--"))
+	case "php", "hcl":
+		if len(line) > 0 && line[0] == '#' {
+			return true
 		}
 	}
-	return nil
+	return bytes.HasPrefix(line, []byte("//"))
+}
+
+func commentDelimiters(lang string) (string, string) {
+	switch lang {
+	case "fsharp", "ocaml":
+		return "(*", "*)"
+	case "haskell":
+		return "{-", "-}"
+	case "julia":
+		return "#=", "=#"
+	case "lua":
+		return "--[[", "]]"
+	case "powershell":
+		return "<#", "#>"
+	case "bash", "elixir", "erlang", "graphql", "python", "r", "ruby", "zig":
+		return "", ""
+	}
+	return "/*", "*/"
 }

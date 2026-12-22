@@ -14,6 +14,7 @@ import (
 	"github.com/gerwim/recarto/internal/memory"
 	"github.com/gerwim/recarto/internal/repokey"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 	"github.com/gerwim/recarto/internal/syncwire"
 )
 
@@ -174,11 +175,16 @@ func TestExportAllGroupsByServerKeyAndCoversAllStatuses(t *testing.T) {
 		t.Fatal("expected the forgotten memory's tombstone to round-trip")
 	}
 
+	checkRootCommitHeader(t, buf.Bytes(), keyA, keyB)
+}
+
+func checkRootCommitHeader(t *testing.T, data []byte, keyA, keyB string) {
+	t.Helper()
 	// The header (first line) must be self-identifying and skip-able, and
 	// must carry each project's root_commit (not just its key/name) — that
 	// is the metadata that lets a reader/operator confirm which live repo an
 	// opaque key corresponds to.
-	firstLine := bytes.SplitN(buf.Bytes(), []byte("\n"), 2)[0]
+	firstLine := bytes.SplitN(data, []byte("\n"), 2)[0]
 	if !bytes.Contains(firstLine, []byte(syncwire.ExportFormat)) {
 		t.Fatalf("first line missing format marker: %s", firstLine)
 	}
@@ -253,7 +259,7 @@ func TestExportAllOnlyKeyOverridesShallowCloneSkip(t *testing.T) {
 	if _, _, _, err := eng.Record(ctx, memory.NewMemory{Kind: memory.KindLearning, Title: "s", Body: "shallow clone content"}); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 
 	var buf bytes.Buffer
 	stats, err := ExportAll(ctx, cacheDir, clock.Real{}, &buf, Options{Only: "dirShallow", OnlyKey: "manual-override-key"})
@@ -285,7 +291,7 @@ func TestExportShipsNoGraph(t *testing.T) {
 		 VALUES ('f1', '/repo', 'main.go', 'go', 'hash1', 0, 100, 0)`); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 
 	var buf bytes.Buffer
 	stats, err := ExportAll(ctx, cacheDir, clock.Real{}, &buf, Options{})
@@ -297,5 +303,56 @@ func TestExportShipsNoGraph(t *testing.T) {
 	}
 	if bytes.Contains(buf.Bytes(), []byte("main.go")) {
 		t.Fatalf("export must never contain graph data:\n%s", buf.String())
+	}
+}
+
+type onFirstWrite struct {
+	bytes.Buffer
+	update func()
+}
+
+func (w *onFirstWrite) Write(p []byte) (int, error) {
+	if w.update != nil {
+		w.update()
+		w.update = nil
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestExportStoreIgnoresDeletesAfterItStarts(t *testing.T) {
+	st, e := seedStore(t, t.TempDir(), "project", "project", "root")
+	defer closeStore(t, st)
+	ctx := t.Context()
+	id, _, _, err := e.Record(ctx, memory.NewMemory{Kind: memory.KindDecision, Body: "preserve settings with the release archive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &onFirstWrite{update: func() {
+		if ok, err := e.Forget(ctx, id, "updated during export"); err != nil || !ok {
+			t.Fatalf("concurrent delete: %t, %v", ok, err)
+		}
+	}}
+	n, tombs, err := exportStore(ctx, e, "k1", w)
+	if err != nil || n != 1 || tombs != 0 || w.update != nil {
+		t.Fatalf("export mixed versions: records=%d, tombstones=%d, err=%v", n, tombs, err)
+	}
+	w.Reset()
+	n, tombs, err = exportStore(ctx, e, "k1", w)
+	if err != nil || n != 0 || tombs != 1 {
+		t.Fatalf("next export missed delete: records=%d, tombstones=%d, err=%v", n, tombs, err)
+	}
+}
+
+func TestExportRejectsALineTooLargeForImport(t *testing.T) {
+	st, e := seedStore(t, t.TempDir(), "project", "project", "root")
+	defer closeStore(t, st)
+	if _, err := st.DB.Exec(`INSERT INTO memories(id,title,kind,body,created_at,updated_at)
+  VALUES('big','Log','learning',printf('%.*c',1000000,'<'),1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	var dst bytes.Buffer
+	n, tombs, err := exportStore(t.Context(), e, "project", &dst)
+	if err == nil || dst.Len() != 0 || n != 0 || tombs != 0 {
+		t.Fatalf("exported %d records, %d tombstones, %d bytes: %v", n, tombs, dst.Len(), err)
 	}
 }

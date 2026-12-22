@@ -21,12 +21,10 @@ var testFileSuffixes = []string{
 
 // isTestPath reports whether a repo-relative path looks like test code.
 //
-// Detection is purely path-based (no content) so it is cheap per result at query
-// time and needs no schema change. It matches a whole "test"/"tests" path segment
-// (the near-universal test-directory convention) or a well-known test-file suffix.
-// It is conservative — "testing", "contest", "testdata" segments do NOT match,
-// since the segment test is exact — because demoting real code is worse than
-// leaving a test slightly high.
+// The index records this along with inline tests identified by syntax.
+// Path-based classification also works for text hits without a symbol.
+// Match whole directory names and delimited file suffixes to avoid
+// treating "testing", "contest" or "testdata" as a test directory.
 func isTestPath(p string) bool {
 	// Match FooTest.java but leave Contest.java and Latest.cs alone.
 	name := path.Base(p)
@@ -40,7 +38,7 @@ func isTestPath(p string) bool {
 	}
 	p = strings.ToLower(p)
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "test" || seg == "tests" || seg == "__tests__" {
+		if seg == "test" || seg == "tests" || seg == "__tests__" || strings.HasSuffix(seg, ".tests") {
 			return true
 		}
 	}
@@ -71,45 +69,35 @@ func isTestModuleName(name string) bool {
 	return false
 }
 
-// IsTestPath reports whether a repo-relative path looks like test code. Exported
-// for the MCP layer, which flags trace hops and references with it so an LLM can
-// tell test callers from production at a glance.
+// IsTestPath reports whether a repo-relative path looks like test code.
 func IsTestPath(p string) bool { return isTestPath(p) }
 
-// demoteTests stably partitions results so test symbols sink below product code,
-// each group keeping its incoming (fused) order. Like demoteGenerated it drops
-// nothing — tests stay findable, just lower — so a concept query surfaces the
-// implementation first without losing recall on the page. When every match is a
-// test (a test-seeking query) the partition is a no-op, so the best test still
-// leads: the demotion is adaptive, never burying the only relevant results.
-//
-// protect holds lowercased names that must NOT be demoted even in a test file —
-// the agent's exact candidate_symbols guesses, whose precise landing outranks the
-// test penalty. Pass nil for plain (non-candidate) search.
-func demoteTests(in []SearchResult, protect map[string]bool) []SearchResult {
-	isTest := func(r SearchResult) bool {
-		return isTestPath(r.Path) && !protect[strings.ToLower(r.Name)]
-	}
-	anyTest := false
-	for i := range in {
-		if isTest(in[i]) {
-			anyTest = true
-			break
+// A test can live alongside the implementation. Use parsed annotations
+// rather than searching comments or strings for a marker. Keep names
+// specific to the source language to avoid demoting product code.
+func testAnnotation(lang, name string) bool {
+	switch lang {
+	case "rust":
+		return name == "test" || name == "rstest"
+	case "csharp":
+		switch strings.TrimSuffix(name, "Attribute") {
+		case "Fact", "Theory", "Test", "TestCase", "TestCaseSource", "TestMethod", "DataTestMethod", "TestFixture", "TestClass":
+			return true
 		}
-	}
-	if !anyTest {
-		return in // no-op: preserve the input slice and its order
-	}
-	head := make([]SearchResult, 0, len(in))
-	var tail []SearchResult
-	for _, r := range in {
-		if isTest(r) {
-			tail = append(tail, r)
-		} else {
-			head = append(head, r)
+	case "java", "kotlin", "scala":
+		switch name {
+		case "Test", "RepeatedTest", "ParameterizedTest", "TestFactory", "TestTemplate":
+			return true
 		}
+	case "swift":
+		return name == "Test" || name == "Suite"
 	}
-	return append(head, tail...)
+	return false
+}
+
+// Rust also uses inline test modules containing unannotated helpers.
+func rustTestMember(qualified string) bool {
+	return strings.HasPrefix(qualified, "tests.") || strings.Contains(qualified, ".tests.")
 }
 
 // isFixturePath reports whether a repo-relative path lies in a test-fixture

@@ -1,7 +1,6 @@
 package graph
 
 import (
-	"cmp"
 	"context"
 	"os"
 	"slices"
@@ -19,17 +18,21 @@ const (
 )
 
 type conceptQuery struct {
+	text     string
 	words    []string
 	files    []string
 	question bool
+	intent   searchIntent
+	hints    TaskHints
 }
 
 func parseConcept(query string) conceptQuery {
-	var q conceptQuery
+	query = terms.Focus(query)
+	q := conceptQuery{text: query, intent: intentOf(query), hints: ParseTask(query)}
 	words := searchWords(query, 96)
 	q.question = len(words) >= 5 || strings.Contains(query, "?")
 	for _, w := range words {
-		if terms.IsPromptWord(w) {
+		if graphFiller(w) || q.intent.filler(w) {
 			continue
 		}
 		q.words = append(q.words, w)
@@ -37,13 +40,10 @@ func parseConcept(query string) conceptQuery {
 			break
 		}
 	}
+	if len(q.words) == 0 && q.intent == testSearch {
+		q.words = []string{"test"}
+	}
 	return q
-}
-
-type conceptHit struct {
-	result                               SearchResult
-	start                                uint
-	declaration, location, documentation string
 }
 
 // SearchInFiles ranks definitions for an explicit task inside its named
@@ -64,90 +64,13 @@ func (e *Engine) SearchInFiles(ctx context.Context, worktree, task string, files
 	if err != nil {
 		return nil, err
 	}
-	return dedupBySymbol(demoteNamespaces(hits), limit), nil
+	return dedupBySymbol(hits, limit), nil
 }
 
-// Names are the strongest signal. A file path can disambiguate a short
-// method name but contributes less than words in its documentation.
 func (e *Engine) conceptHits(ctx context.Context, worktree string, q conceptQuery, kind, lang string, limit int) ([]conceptHit, error) {
-	query := `
-SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line,
-       n.start_byte, f.content_hash, n.signature, coalesce(t.declaration,''), coalesce(t.location,''),
-       coalesce(t.documentation,''), t.rank
-  FROM nodes_fts_stem t
-  JOIN nodes n ON n.id = t.node_id
-  JOIN files f ON f.id = n.file_id
- WHERE nodes_fts_stem MATCH ? AND f.worktree = ?
-   AND t.rank MATCH 'bm25(0,4,1,0.65,0.5,1.3)'`
-	args := []any{orMatch(withSynonyms(q.words)), worktree}
-	if kind != "" {
-		query += " AND n.kind = ?"
-		args = append(args, kind)
-	}
-	if lang != "" {
-		query += " AND f.language = ?"
-		args = append(args, lang)
-	}
-	if len(q.files) > 0 {
-		// New files are indexed together, so their FTS row IDs are usually
-		// contiguous. Give the full-text cursor bounds to avoid walking all
-		// matches for common words. Edits can create gaps, so still check
-		// the owner of every row. The range is only an optimization.
-		query = `WITH targets AS MATERIALIZED (
-    SELECT id FROM files WHERE worktree=? AND path IN (` + strings.Repeat("?,", len(q.files)-1) + `?)
-), bounds AS MATERIALIZED (
-    SELECT min(m.fts_rowid) AS lo, max(m.fts_rowid) AS hi
-      FROM nodes n JOIN node_fts_rows m ON m.node_id=n.id
-     WHERE n.file_id IN (SELECT id FROM targets)
-)` + query + `
-   AND t.rowid BETWEEN (SELECT lo FROM bounds) AND (SELECT hi FROM bounds)
-   AND n.file_id IN (SELECT id FROM targets)`
-		scope := []any{worktree}
-		for _, file := range q.files {
-			scope = append(scope, file)
-		}
-		args = append(scope, args...)
-	}
-	// ORDER BY rank lets SQLite walk its ranked full-text cursor and
-	// join only the hits we consume. Secondary SQL keys would force a
-	// join and sort of every row matching even one common word.
-	query += " ORDER BY t.rank"
-	window := max(limit, conceptWindow)
-	rows, err := e.st.DB.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var hits []conceptHit
-	for rows.Next() {
-		var h conceptHit
-		r := &h.result
-		if err := rows.Scan(&r.NodeID, &r.Name, &r.QualifiedName, &r.Kind, &r.Language, &r.Path, &r.Line,
-			&h.start, &r.fileHash, &r.Signature, &h.declaration, &h.location, &h.documentation, &r.Score); err != nil {
-			return nil, err
-		}
-		r.Score = -r.Score
-		// Insertion order can change on reindex. Include ties at the
-		// boundary and retain the same first window by source position.
-		if len(hits) >= window && r.Score < hits[window-1].result.Score {
-			break
-		}
-		hits = append(hits, h)
-		if len(hits)/2 >= window {
-			hits = trimConceptHits(hits, window)
-		}
-	}
-	return trimConceptHits(hits, window), rows.Err()
-}
-
-func trimConceptHits(hits []conceptHit, window int) []conceptHit {
-	slices.SortFunc(hits, func(a, b conceptHit) int {
-		return cmp.Or(cmp.Compare(b.result.Score, a.result.Score),
-			strings.Compare(a.result.Path, b.result.Path), cmp.Compare(a.start, b.start),
-			strings.Compare(a.result.Kind, b.result.Kind),
-			strings.Compare(a.result.QualifiedName, b.result.QualifiedName))
-	})
-	return hits[:min(len(hits), window)]
+	return e.textHits(ctx, worktree, textQuery{
+		table: "nodes_fts_stem", match: conceptMatch(q.words), describe: true, files: q.files,
+	}, kind, lang, max(limit, conceptWindow))
 }
 
 func (e *Engine) conceptSearch(ctx context.Context, worktree string, q conceptQuery, kind, lang string, limit int) ([]SearchResult, error) {
@@ -158,13 +81,14 @@ func (e *Engine) conceptSearch(ctx context.Context, worktree string, q conceptQu
 	if err != nil || len(hits) == 0 {
 		return nil, err
 	}
+	mode := os.Getenv("RECARTO_SEMANTIC")
 	var model *embedding.Model
-	if os.Getenv("RECARTO_SEMANTIC") != "0" {
+	if mode != "0" {
 		model = embedding.Default()
 	}
 	ranker := newConceptRanker(q, model)
 	best := hits[0].result.Score
-	out := make([]SearchResult, 0, len(hits))
+	ranked := make([]*conceptHit, 0, len(hits))
 	convincing := false
 	for i := range hits {
 		if err := ctx.Err(); err != nil {
@@ -175,7 +99,8 @@ func (e *Engine) conceptSearch(ctx context.Context, worktree string, q conceptQu
 		if rank.evidence != irrelevant {
 			convincing = convincing || rank.evidence == strongMatch
 			h.result.Score = rank.score
-			out = append(out, h.result)
+			h.priority = q.intent.priority(h.result)
+			ranked = append(ranked, h)
 		}
 	}
 	// A partial match can help explain a strong one. A page made up
@@ -183,6 +108,15 @@ func (e *Engine) conceptSearch(ctx context.Context, worktree string, q conceptQu
 	if !convincing {
 		return nil, nil
 	}
-	slices.SortStableFunc(out, func(a, b SearchResult) int { return cmp.Compare(b.Score, a.Score) })
+	slices.SortStableFunc(ranked, compareConcepts)
+	if q.question && model != nil && mode != "fast" && len(ranked) > 1 {
+		if err := e.rankQuestion(ctx, q, ranked); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]SearchResult, len(ranked))
+	for i, h := range ranked {
+		out[i] = h.result
+	}
 	return out, nil
 }

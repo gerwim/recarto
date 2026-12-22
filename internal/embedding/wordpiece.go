@@ -50,10 +50,13 @@ func NewWordPiece(vocab []byte, rows int) (*WordPiece, error) {
 // unrecognized words. Both models treat literal bracketed markers in user
 // text as punctuation and words. Special IDs are added by the caller.
 func (v *WordPiece) Encode(text string, limit int, unknown int32) []int32 {
+	return v.encode(nil, text, limit, unknown)
+}
+
+func (v *WordPiece) encode(ids []int32, text string, limit int, unknown int32) []int32 {
 	if limit <= 0 {
 		return nil
 	}
-	var ids []int32
 	for word := range preTokens(normalize(text)) {
 		var ok bool
 		ids, ok = v.appendWord(ids, word)
@@ -93,6 +96,17 @@ func (v *WordPiece) appendWord(ids []int32, word string) ([]int32, bool) {
 }
 
 func normalize(s string) string {
+	// Most ranking inputs are already lowercase words. Printable ASCII
+	// needs no cleanup, decomposition or extra token boundaries.
+	for i := 0; i < len(s); i++ {
+		if s[i] < ' ' || s[i] >= 0x7f {
+			return normalizeUnicode(s)
+		}
+	}
+	return strings.ToLower(s)
+}
+
+func normalizeUnicode(s string) string {
 	var clean strings.Builder
 	for _, r := range s {
 		if r == '\t' || r == '\n' || r == '\r' {

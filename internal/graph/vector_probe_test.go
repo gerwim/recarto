@@ -10,6 +10,7 @@ import (
 	_ "modernc.org/sqlite/vec" // registers the vec0 virtual table on the modernc driver
 
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestVec0KNNProbe validates that sqlite-vec's vec0 virtual table works through
@@ -22,7 +23,7 @@ func TestVec0KNNProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	if _, err := st.DB.ExecContext(ctx, `
@@ -54,7 +55,7 @@ SELECT node_id, distance FROM node_vectors
 	if err != nil {
 		t.Fatalf("knn query: %v", err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	var got []string
 	for rows.Next() {
 		var id string

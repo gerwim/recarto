@@ -3,6 +3,8 @@ package memory
 import (
 	"math/bits"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/memtext"
 )
 
 func TestJaccard(t *testing.T) {
@@ -54,4 +56,30 @@ func TestSimHashCloserForNearDup(t *testing.T) {
 		t.Errorf("near-duplicate SimHash should be closer than unrelated: near=%d far=%d",
 			dNear, dFar)
 	}
+}
+
+func BenchmarkShingleComparison(b *testing.B) {
+	a := shingleSet("WorkerQueue calls CheckPendingInvoices before entering the cleanup loop")
+	const other = "InvoiceWorker calls the WorkQueue API before running pending invoice maintenance"
+	var words memtext.TokenBuffer
+	for b.Loop() {
+		_ = shingleOverlap(a, words.Tokenize(other))
+	}
+}
+
+func FuzzShingleOverlap(f *testing.F) {
+	for _, s := range []string{"", "x", "duplicate duplicate", "one two", "X2_test.go src/Über.Factory", "速度 🙂 Go 3.14", "foo:bar=baz α α β"} {
+		f.Add(s, s)
+		f.Add(s, "one two three words")
+	}
+	f.Fuzz(func(t *testing.T, a, b string) {
+		set := shingleSet(a)
+		var buf memtext.TokenBuffer
+		for _, text := range []string{b, a, b} {
+			got := shingleOverlap(set, buf.Tokenize(text))
+			if expected := jaccard(set, shingleSet(text)); expected != got {
+				t.Fatalf("expected %.6f, got %.6f", expected, got)
+			}
+		}
+	})
 }

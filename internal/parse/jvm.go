@@ -8,11 +8,11 @@ import (
 
 // jvmType peels generic and qualified types without turning an argument
 // (Item in pkg.Reader<Item>) into a second receiver or supertype.
-func jvmType(n *sitter.Node, src []byte) string {
+func jvmType(n *sitter.Node) *sitter.Node {
 	for n != nil {
 		switch n.Kind() {
 		case "identifier", "type_identifier":
-			return n.Utf8Text(src)
+			return n
 		case "generic_type", "nullable_type":
 			n = n.NamedChild(0)
 		case "user_type", "stable_type_identifier", "scoped_type_identifier":
@@ -25,10 +25,10 @@ func jvmType(n *sitter.Node, src []byte) string {
 			}
 			n = last
 		default:
-			return ""
+			return nil
 		}
 	}
-	return ""
+	return nil
 }
 
 func (f *extraction) jvmDefinition(n *sitter.Node, s *Symbol) {
@@ -53,7 +53,9 @@ func (f *extraction) jvmDefinition(n *sitter.Node, s *Symbol) {
 
 func (f *extraction) jvmReference(m *match, e *Edge) {
 	if m.typ != nil {
-		e.DstName = jvmType(m.typ, f.src)
+		typ := jvmType(m.typ)
+		e.DstName = f.text(typ)
+		e.pointAt(typ)
 	}
 	e.Recv = strings.TrimPrefix(e.Recv, "this.")
 }

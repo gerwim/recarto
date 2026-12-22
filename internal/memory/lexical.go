@@ -42,6 +42,20 @@ func (f *ftsLexical) Delete(ctx context.Context, c store.Conn, id string) error 
 	return err
 }
 
+// The memory ID is an unindexed FTS column. Batch deletes so SQLite scans
+// the FTS table once per page instead of once per memory.
+func (e *Engine) deleteLexical(ctx context.Context, c store.Conn, ids []string) error {
+	if _, ok := e.lex.(*ftsLexical); ok && len(ids) > 1 {
+		return execIn(ctx, c, `DELETE FROM memories_fts WHERE memory_id IN (%s)`, ids)
+	}
+	for _, id := range ids {
+		if err := e.lex.Delete(ctx, c, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // matchQuery builds a safe FTS5 MATCH expression: each query token is quoted
 // and OR-combined, so arbitrary punctuation cannot trigger an FTS5 syntax error.
 func matchQuery(query string) string {

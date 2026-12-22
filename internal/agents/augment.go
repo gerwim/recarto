@@ -14,6 +14,7 @@ import (
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/graph"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // extGlobRE matches a wildcard basename ending in a file extension, e.g. "*.cs",
@@ -90,26 +91,12 @@ func searchIdentifiers(pattern string) []string {
 			continue
 		}
 		w = strings.Trim(w, ".")
-		if w == "" || slices.Contains(out, w) || !isIdentChain(w) {
+		if w == "" || slices.Contains(out, w) || !terms.IdentifierChain(w) {
 			continue
 		}
 		out = append(out, w)
 	}
 	return out
-}
-
-// isIdentChain reports whether w is one identifier or a dotted chain of them
-// with at least one letter: "404", "v2..x" and a bare "_" are not.
-func isIdentChain(w string) bool {
-	for seg := range strings.SplitSeq(w, ".") {
-		if seg == "" {
-			return false
-		}
-		if r := []rune(seg)[0]; !unicode.IsLetter(r) && r != '_' {
-			return false
-		}
-	}
-	return strings.IndexFunc(w, unicode.IsLetter) >= 0
 }
 
 // looksLikeFileGlob reports whether a pattern is a filename/path glob rather than

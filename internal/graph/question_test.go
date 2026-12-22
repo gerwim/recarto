@@ -1,0 +1,135 @@
+package graph
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/gerwim/recarto/internal/embedding/minilm"
+)
+
+func TestQuestionDescription(t *testing.T) {
+	h := &conceptHit{
+		result:        SearchResult{QualifiedName: "Driver.CloseIdleConnections"},
+		location:      "http transport",
+		documentation: "release unused connections after the configured delay and return to the caller hidden",
+	}
+	if got, want := questionDocument(h), "driver close idle connections http transport. release unused connections after the configured delay and return to the caller"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestRankQuestionRespectsWindowAndCancellation(t *testing.T) {
+	e := newTestEngine(t)
+	q := parseConcept("How do we close idle network connections?")
+	hits := make([]*conceptHit, questionWindow+1)
+	for i := range hits {
+		hits[i] = &conceptHit{result: SearchResult{QualifiedName: fmt.Sprintf("FormatReport%d", i), Kind: "function"}}
+	}
+	relevant := &conceptHit{
+		result:        SearchResult{QualifiedName: "Transport.CloseIdleConnections", Kind: "method"},
+		location:      "network http",
+		documentation: "stop unused network connections",
+	}
+	hits[1] = relevant
+	tail := hits[questionWindow]
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := e.rankQuestion(ctx, q, hits); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: %v", err)
+	}
+	if err := e.rankQuestion(t.Context(), q, hits); err != nil {
+		t.Fatal(err)
+	}
+	if hits[0] != relevant || hits[questionWindow] != tail || tail.result.Score != 0 {
+		t.Errorf("best=%s tail=%+v", hits[0].result.QualifiedName, tail)
+	}
+}
+
+func TestDescriptionCacheChecksAllInputAndNeverStoresQuestions(t *testing.T) {
+	var cache descriptionCache
+	const task = "Which messages are sent on startup?"
+	h := &conceptHit{result: SearchResult{QualifiedName: "Publish"}, location: "chat"}
+	encode := func() []float32 {
+		_, docs := cache.encode(t.Context(), minilm.Default(), task, []*conceptHit{h})
+		return docs[0]
+	}
+	first, second := encode(), encode()
+	if len(first) != minilm.Dim || &first[0] != &second[0] {
+		t.Fatal("document vector not reused")
+	}
+	key := sha256.Sum256([]byte(task))
+	if cached := cache[key[0]].Load(); cached != nil && cached.key == key {
+		t.Fatal("stored the request in the description cache")
+	}
+	h.documentation = "announce a new chat server to subscribers"
+	if slices.Equal(first, encode()) {
+		t.Fatal("comment edit reused stale evidence")
+	}
+}
+
+func TestConcurrentDescriptionCacheCollisions(t *testing.T) {
+	var cache descriptionCache
+	// Two distinct descriptions deliberately use the same direct-mapped slot.
+	var slot [256]*conceptHit
+	var pair []*conceptHit
+	for i := range 257 {
+		h := &conceptHit{result: SearchResult{QualifiedName: fmt.Sprintf("ComputeDuration%d", i+100)}}
+		key := sha256.Sum256([]byte(questionDocument(h)))
+		if a := slot[key[0]]; a != nil {
+			pair = []*conceptHit{a, h}
+			break
+		}
+		slot[key[0]] = h
+	}
+	model := minilm.Default()
+	var wg sync.WaitGroup
+	for _, h := range pair {
+		want := model.Embed(t.Context(), questionDocument(h))
+		wg.Go(func() {
+			for range 3 {
+				_, docs := cache.encode(t.Context(), model, "duration", []*conceptHit{h})
+				if !slices.Equal(docs[0], want) {
+					t.Error("another document's vector was reused")
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkQuestionWindow(b *testing.B) {
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		b.Run(name, func(b *testing.B) {
+			var cache descriptionCache
+			const q = "Which function evicts expired sessions from the cache?"
+			hits := make([]*conceptHit, questionWindow)
+			for i := range hits {
+				hits[i] = &conceptHit{
+					result:        SearchResult{QualifiedName: fmt.Sprintf("RemoveExpiredSession%d", i+10)},
+					location:      "internal session store",
+					documentation: strings.Repeat("evict old keys ", 4),
+				}
+			}
+			model := minilm.Default()
+			b.ReportAllocs()
+			for b.Loop() {
+				if cold {
+					for i := range cache {
+						cache[i].Store(nil)
+					}
+				}
+				cache.encode(b.Context(), model, q, hits)
+			}
+		})
+	}
+}

@@ -38,13 +38,6 @@ func Import(ctx context.Context, w io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	resp, err := client.Import(ctx, f)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(w, "import: %d/%d records accepted across %d repo(s)\n",
-		resp.TotalAccepted, resp.TotalEntries, len(resp.Repos))
-	return nil
+	defer func() { _ = f.Close() }()
+	return uploadArchive(ctx, w, "import", client, f)
 }

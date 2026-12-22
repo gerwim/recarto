@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestMigrateCurrentSchemaSkipsWriteLock is the regression test for the
@@ -29,7 +31,7 @@ func TestMigrateCurrentSchemaSkipsWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	// Hold the single WAL writer lock for the duration from an independent
@@ -38,7 +40,7 @@ func TestMigrateCurrentSchemaSkipsWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Close()
+	defer storetest.Close(t, blocker)
 	bconn, err := blocker.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +68,7 @@ func TestMigratePendingRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	// Roll the recorded version back one so the last migration is pending again.
@@ -81,7 +83,7 @@ func TestMigratePendingRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Close()
+	defer storetest.Close(t, blocker)
 	bconn, err := blocker.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)

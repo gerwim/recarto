@@ -8,6 +8,27 @@ import (
 	"unicode/utf8"
 )
 
+// IdentifierChain recognizes a single identifier or a dotted sequence.
+// Each component starts with a letter or underscore, and the whole
+// spelling must contain a letter so numbers and punctuation do not count.
+func IdentifierChain(s string) bool {
+	first, letter := true, false
+	for _, r := range s {
+		switch {
+		case unicode.IsLetter(r):
+			letter = true
+		case r == '_', !first && unicode.IsDigit(r):
+		case !first && r == '.':
+			first = true
+			continue
+		default:
+			return false
+		}
+		first = false
+	}
+	return letter && !first
+}
+
 // Separator splits qualified names, paths and snake/kebab case.
 func Separator(r rune) bool {
 	return r == '_' || r == '-' || r == '.' || r == '/' || unicode.IsSpace(r)

@@ -10,15 +10,11 @@ import (
 // ValueTier ranks a result by how useful it is to open, lower first: 0 product
 // code, 1 tests and fixtures, 2 generated code, 3 namespace containers.
 func ValueTier(r SearchResult) int {
-	switch {
-	case containerKinds[r.Kind]:
-		return 3
-	case isGeneratedPath(r.Path):
-		return 2
-	case isTestPath(r.Path) || isFixturePath(r.Path):
+	tier := implementationSearch.priority(r)
+	if tier == 0 && isFixturePath(r.Path) {
 		return 1
 	}
-	return 0
+	return tier
 }
 
 // MatchesName checks the spelling accepted by a definition lookup.
@@ -39,24 +35,45 @@ func (e *Engine) SymbolsNamed(ctx context.Context, worktree string, names []stri
 // TaskSymbols retains individual declarations of a named method so
 // the agent can select a particular overload. When only a file matches,
 // return a compact outline with one row per logical symbol.
-func (e *Engine) TaskSymbols(ctx context.Context, worktree string, names, files []string, limit int) ([]SearchResult, error) {
-	hits, err := e.declarationMatches(ctx, worktree, nameLookup{names: names, files: files, suffixes: true})
-	if err != nil || len(hits) == 0 || limit <= 0 {
+func (e *Engine) TaskSymbols(ctx context.Context, worktree string, hints TaskHints, limit int) ([]SearchResult, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	if hints.TypeQuestion() {
+		return e.typeMatches(ctx, worktree, hints, "", "", limit, false)
+	}
+	hits, named, err := e.taskDeclarations(ctx, worktree, hints, "", "")
+	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(names, hits[0].MatchesName) {
+	if !named {
 		return dedupBySymbol(hits, limit), nil
+	}
+	return hits[:min(limit, len(hits))], nil
+}
+
+// taskDeclarations resolves a stated target before any page limit. Return
+// file-only rows separately so search never presents them as name matches.
+func (e *Engine) taskDeclarations(ctx context.Context, worktree string, h TaskHints, kind, lang string) ([]SearchResult, bool, error) {
+	hits, err := e.declarationMatches(ctx, worktree, nameLookup{
+		names: h.Names, files: h.Files, suffixes: true, kind: kind, lang: lang,
+	})
+	if err != nil || len(hits) == 0 || !slices.ContainsFunc(h.Names, hits[0].MatchesName) {
+		return hits, false, err
 	}
 	types := make(map[string]bool)
 	for _, hit := range hits {
-		if typeLikeKinds[hit.Kind] && slices.ContainsFunc(names, hit.MatchesName) {
+		if typeLikeKinds[hit.Kind] && slices.ContainsFunc(h.Names, hit.MatchesName) {
 			types[hit.QualifiedName] = true
 		}
 	}
 	hits = slices.DeleteFunc(hits, func(hit SearchResult) bool {
-		return !slices.ContainsFunc(names, hit.MatchesName) || ownedByType(hit.Kind, hit.QualifiedName, types)
+		return !slices.ContainsFunc(h.Names, hit.MatchesName) || ownedByType(hit.Kind, hit.QualifiedName, types)
 	})
-	return hits[:min(limit, len(hits))], nil
+	if h.Definition {
+		hits = h.preferDeclarations(hits)
+	}
+	return hits, true, nil
 }
 
 type nameLookup struct {
@@ -114,7 +131,15 @@ func (e *Engine) lookup(ctx context.Context, worktree string, q nameLookup, limi
 	if err != nil {
 		return nil, err
 	}
-	return dedupBySymbol(hits, limit), nil
+	out := dedupBySymbol(hits, limit)
+	for i := range out {
+		// Case-folded candidate guesses can fill the page, but cannot
+		// displace an exact spelling from a different repository.
+		if !q.fold || slices.ContainsFunc(q.names, out[i].MatchesName) {
+			out[i].origin = explicitMatch
+		}
+	}
+	return out, nil
 }
 
 func (e *Engine) declarationMatches(ctx context.Context, worktree string, q nameLookup) ([]SearchResult, error) {
@@ -141,7 +166,7 @@ func (e *Engine) declarationMatches(ctx context.Context, worktree string, q name
 	// ValueTier comes from the path in Go. A SQL limit could discard product
 	// matches for tests that sort earlier by path.
 	stmt := `
-SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line, f.content_hash, n.signature
+SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line, f.content_hash, n.is_test, n.signature
   FROM nodes n JOIN files f ON f.id = n.file_id
  WHERE f.worktree = ? AND (` + strings.Join(conditions, " OR ") + `)`
 	if q.kind != "" {
@@ -163,7 +188,7 @@ SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line,
 	for rows.Next() {
 		var r SearchResult
 		if err := rows.Scan(&r.NodeID, &r.Name, &r.QualifiedName, &r.Kind,
-			&r.Language, &r.Path, &r.Line, &r.fileHash, &r.Signature); err != nil {
+			&r.Language, &r.Path, &r.Line, &r.fileHash, &r.isTest, &r.Signature); err != nil {
 			return nil, err
 		}
 		if q.suffixes {

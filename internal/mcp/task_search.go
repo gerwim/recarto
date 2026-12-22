@@ -22,6 +22,7 @@ type taskSource uint8
 const (
 	rankedTask taskSource = iota
 	namedTask
+	hierarchyTask
 	fileOutline
 )
 
@@ -30,34 +31,45 @@ type taskParts [][]graph.SearchResult
 // Use the most specific evidence available across all repositories.
 // An explicit symbol takes priority, followed by a question scoped to
 // named files, then a short outline if only the file matched.
-func taskMatches(ctx context.Context, rs []repoState, task string, names, files []string) ([]taskMatch, error) {
+func taskMatches(ctx context.Context, rs []repoState, task string, clues graph.TaskHints) ([]taskMatch, error) {
+	files := clues.Files
 	anchors := make(taskParts, len(rs))
 	hasFile := false
 	// An explicit single-word request may be a simple name such as
 	// "Run" that would be too noisy to act on inside an automatic hook.
-	literals := names
-	if len(names)+len(files) == 0 && strings.IndexFunc(task, unicode.IsSpace) < 0 {
-		literals = []string{task}
+	if len(clues.Names)+len(files) == 0 && strings.IndexFunc(task, unicode.IsSpace) < 0 {
+		clues.Names = []string{task}
 	}
+	literals := clues.Names
 	if len(literals)+len(files) > 0 {
 		for i, s := range rs {
 			if s.empty {
 				continue
 			}
-			hits, err := s.rc.Graph.TaskSymbols(ctx, s.rc.Git.Worktree, literals, files, taskSymbolLimit+1)
+			hits, err := s.rc.Graph.TaskSymbols(ctx, s.rc.Git.Worktree, clues, taskSymbolLimit+1)
 			if err != nil {
 				return nil, err
 			}
 			anchors[i] = hits
 			hasFile = hasFile || len(hits) > 0
 		}
+		if clues.TypeQuestion() {
+			return anchors.merge(rs, hierarchyTask), nil
+		}
 		if named := anchors.named(literals, files); named != nil {
 			matches := named.merge(rs, namedTask)
+			if clues.Definition {
+				matches = slices.DeleteFunc(matches, func(m taskMatch) bool { return m.hit.Score < matches[0].hit.Score })
+			}
 			markAlternatives(matches, literals)
 			return matches, nil
 		}
 	}
 
+	if clues.Direction != "" {
+		// A similarly named definition would answer a different call question.
+		return nil, nil
+	}
 	ranked := make(taskParts, len(rs))
 	found := false
 	for i, s := range rs {
@@ -69,7 +81,10 @@ func taskMatches(ctx context.Context, rs []repoState, task string, names, files 
 		if hasFile {
 			hits, err = s.rc.Graph.SearchInFiles(ctx, s.rc.Git.Worktree, task, files, taskSymbolLimit+1)
 		} else {
-			hits, err = s.rc.Graph.SearchGuided(ctx, s.rc.Git.Worktree, task, names, "", "", taskSymbolLimit+1)
+			// No explicit name resolved. A word from a missing identifier
+			// can still help match the question, but treating it as an
+			// agent-supplied guess bypasses the normal evidence checks.
+			hits, err = s.rc.Graph.Search(ctx, s.rc.Git.Worktree, task, "", "", taskSymbolLimit+1)
 		}
 		if err != nil {
 			return nil, err
@@ -130,6 +145,19 @@ func (parts taskParts) merge(rs []repoState, source taskSource) []taskMatch {
 				out = append(out, taskMatch{repo: rs[i], hit: hits[rank], source: source})
 			}
 		}
+	}
+	if source == hierarchyTask {
+		// Prefer a resolved edge over a matching external base name,
+		// including when the two come from different repositories.
+		slices.SortStableFunc(out, func(a, b taskMatch) int {
+			if a.hit.NameOnly() == b.hit.NameOnly() {
+				return 0
+			}
+			if a.hit.NameOnly() {
+				return 1
+			}
+			return -1
+		})
 	}
 	if source == namedTask {
 		// Only literal scores (name, path or both) are comparable across repos.

@@ -70,7 +70,7 @@ func Compact(ctx context.Context, a *app.App, w io.Writer, args []string) (rerr 
 		}
 	}
 	rep, memErr := a.Engine.Compact(ctx, memory.CompactOptions{
-		Force: *force, DryRun: *dry, BudgetTokens: *budget,
+		Force: *force, DryRun: *dry, BudgetTokens: *budget, SyncEnabled: a.Sync != nil,
 	})
 	if memErr == nil {
 		if err := writeCompactReport(w, rep, *dry); err != nil {

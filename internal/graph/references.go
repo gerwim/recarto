@@ -74,7 +74,7 @@ func (e *Engine) References(ctx context.Context, worktree, symbol string, limit 
 	// target is not evidence for this one, even if its spelling matches.
 	const edgeSelect = `
 SELECT f.path AS path, e2.line AS line, e2.kind AS kind, COALESCE(sn.qualified_name,'') AS fromq,
-       CASE WHEN e2.dst_node_id IS NULL THEN 'name' ELSE 'resolved' END AS matched
+       CASE WHEN e2.dst_node_id IS NULL THEN 'name' ELSE 'resolved' END AS matched, coalesce(sn.is_test,0)
   FROM edges e2
   JOIN files f ON f.id = e2.file_id
   LEFT JOIN nodes sn ON sn.id = e2.src_node_id
@@ -97,11 +97,13 @@ UNION` + edgeSelect + `e2.dst_node_id IS NULL AND e2.dst_name = ?`
 	seen := make(map[referenceSite]bool)
 	for rows.Next() {
 		var r Reference
-		if err := rows.Scan(&r.Path, &r.Line, &r.Kind, &r.From, &r.Match); err != nil {
+		if err := rows.Scan(&r.Path, &r.Line, &r.Kind, &r.From, &r.Match, &r.IsTest); err != nil {
 			_ = rows.Close()
 			return nil, meta, err
 		}
-		r.IsTest = isTestPath(r.Path)
+		if r.From == "" {
+			r.IsTest = isTestPath(r.Path)
+		}
 		refs = append(refs, r)
 		seen[referenceSite{r.Path, r.Line}] = true
 	}
@@ -163,7 +165,7 @@ func (e *Engine) textSweep(ctx context.Context, worktree, symbol string, limit i
 			break
 		}
 		refs = append(refs, Reference{
-			Path: m.Path, Line: m.Line, Kind: "text", Match: "text", From: m.Symbol, Text: m.Text, IsTest: isTestPath(m.Path),
+			Path: m.Path, Line: m.Line, Kind: "text", Match: "text", From: m.Symbol, Text: m.Text, IsTest: m.isTest || isTestPath(m.Path),
 		})
 	}
 	return refs, truncated, nil

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -218,7 +219,7 @@ func TestStructuredPagesReportOnlyActualOmissions(t *testing.T) {
 	a.Git.Worktree = wt
 	source := `namespace Shop;
 interface IJob {}
-[Queue] class FirstJob : IJob {}
+[Queue] class FirstJob : Vendor.Job, IJob {}
 [Queue] class SecondJob : IJob {}
 `
 	if err := os.WriteFile(filepath.Join(wt, "Jobs.cs"), []byte(source), 0o600); err != nil {
@@ -226,6 +227,19 @@ interface IJob {}
 	}
 	if err := a.Graph.Reconcile(ctx, wt, graph.FSSource{Root: wt}); err != nil {
 		t.Fatal(err)
+	}
+	row, err := searchGraph(ctx, a, SearchGraphInput{Query: "FirstJob", IncludeRefs: true, Limit: 1})
+	if err != nil || len(row.Results) != 1 || row.Results[0].Ref == "" {
+		t.Fatalf("definition: %+v, %v", row, err)
+	}
+	up, err := findImplementations(ctx, a, FindImplementationsInput{Symbol: row.Results[0].Ref, Direction: "up"})
+	if err != nil || len(up.Results) != 2 || up.Results[0].Relation != "implements" ||
+		up.Results[0].Match != "" || up.Results[1].QualifiedName != "Vendor.Job" || up.Results[1].Match != "name" {
+		t.Errorf("resolved and external base: %+v %v", up, err)
+	}
+	down, err := findImplementations(ctx, a, FindImplementationsInput{Symbol: "Vendor.Job"})
+	if err != nil || len(down.Results) != 1 || down.Results[0].Match != "name" || down.Results[0].Line != 3 {
+		t.Errorf("external subtype: %+v %v", down, err)
 	}
 	for _, limit := range []int{1, 2, 10} {
 		check := func(tool string, count int, truncated bool, err error) {
@@ -240,5 +254,84 @@ interface IJob {}
 		check("find_implementations", impls.Count, impls.Truncated, err)
 		attrs, err := findAnnotated(ctx, a, FindAnnotatedInput{Attribute: "Queue", Limit: limit})
 		check("find_annotated", attrs.Count, attrs.Truncated, err)
+	}
+}
+
+func BenchmarkSnippetBudget(b *testing.B) {
+	const budget = 550
+	body := strings.Repeat("run(π)\n", 128<<10)
+	b.Run("Single", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			out := GetCodeSnippetOutput{Found: true, Path: "worker.go", Snippet: body}
+			if err := out.fitBody("", budget, true); err != nil || out.NextCursor == "" {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Batch", func(b *testing.B) {
+		in := GetCodeSnippetInput{TokenBudget: budget}
+		var src []BatchSnippet
+		for i := range maxBatchSnippets {
+			name := fmt.Sprintf("Run%d", i)
+			in.Symbols = append(in.Symbols, name)
+			s := body[:len(body)/maxBatchSnippets]
+			if i == 0 {
+				s = "run()"
+			}
+			src = append(src, BatchSnippet{Found: true, Symbol: name, Snippet: s})
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			out := GetCodeSnippetOutput{Snippets: src}
+			if err := out.fitSnippet(in, budget); err != nil || len(out.Snippets) != 1 || len(out.Skipped) != len(src)-1 {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestLargeSnippetUsesCompatibleCursor(t *testing.T) {
+	body := strings.Repeat("a<😀>&\t\"\n", 120_000)
+	full := GetCodeSnippetOutput{Found: true, Repo: "shop", Path: "job.go", StartLine: 3, QualifiedName: "App.Start", Snippet: body}
+	digest := sha256.Sum256([]byte("shop\x00job.go\x00App.Start\x003\x00" + body))
+	want := fmt.Sprintf("%x", digest[:8])
+	if full.bodyVersion() != want {
+		t.Fatalf("cursor version changed: %q, want %q", full.bodyVersion(), want)
+	}
+	for _, budget := range []int{92, 111, 200, 550} {
+		out := full
+		if err := out.fitBody("", budget, true); err != nil {
+			t.Fatal(err)
+		}
+		checkBudget(t, out, out.BudgetUsed, budget)
+		cursor := want + fmt.Sprintf(":%d", len(out.Snippet))
+		if !out.Truncated || !utf8.ValidString(out.Snippet) || out.Snippet == "" || out.NextCursor != cursor {
+			t.Fatalf("budget %d: invalid cursor or body", budget)
+		}
+		next := full
+		if err := next.fitBody(cursor, budget, true); err != nil {
+			t.Fatal(err)
+		}
+		checkBudget(t, next, next.BudgetUsed, budget)
+		if !strings.HasPrefix(body, out.Snippet+next.Snippet) || next.Snippet == "" {
+			t.Fatalf("budget %d: split Unicode or skipped content", budget)
+		}
+	}
+}
+
+func TestBatchPreflightReportsTheFullSkippedSuffix(t *testing.T) {
+	in := GetCodeSnippetInput{TokenBudget: 200, Symbols: []string{"Small", "Large", "Other", "Excess"}}
+	out := GetCodeSnippetOutput{Skipped: in.Symbols[3:], Snippets: []BatchSnippet{
+		{Symbol: "Small", Found: true, Snippet: "pass"},
+		{Symbol: "Large", Found: true, Snippet: strings.Repeat("x", 1<<20)},
+		{Symbol: "Other", Found: true, Snippet: "ok"},
+	}}
+	if err := out.fitSnippet(in, in.TokenBudget); err != nil {
+		t.Fatal(err)
+	}
+	checkBudget(t, out, out.BudgetUsed, in.TokenBudget)
+	if len(out.Snippets) != 1 || !out.Truncated || !slices.Equal(out.Skipped, in.Symbols[1:]) {
+		t.Errorf("kept %d, skipped %v, truncated %t", len(out.Snippets), out.Skipped, out.Truncated)
 	}
 }

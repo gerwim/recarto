@@ -523,3 +523,56 @@ pub fn invoke() { add!(build()); choose![a]; rows! { b } }
 		}
 	}
 }
+
+func TestRustStructuralImplNamesAndBindings(t *testing.T) {
+	parse := rustParser(t)
+	for _, tc := range []struct{ owner, want string }{
+		{"u32", "u32"}, {"str", "str"}, {"&'a str", "str"}, {"!", "!"}, {"()", "()"},
+		{"*const T", "*const T"}, {"*mut T", "*mut T"},
+		{"&'a mut [u8]", "[u8]"}, {"[MaybeUninit<T>; N]", "[MaybeUninit<T>; N]"},
+		{"(T,)", "(T,)"}, {"(Bound<T>, Bound<T>)", "(Bound<T>, Bound<T>)"},
+		{"(T,\n  bool)", "(T, bool)"}, {"fn(&T) -> u8", "fn(&T) -> u8"},
+		{"wrapper!(*const T)", "wrapper!(*const T)"},
+		{"(dyn Reader)", "Reader"}, {"&crate::Reader<X>", "Reader"},
+	} {
+		src := fmt.Sprintf("impl Report for %s { fn report(&self, x: %s) {} }", tc.owner, tc.owner)
+		p := parse(src)
+		if len(p.Symbols) < 1 || p.Symbols[0].Kind != "impl" || p.Symbols[0].Name != tc.want {
+			t.Errorf("%s: expected impl %s, got %+v", tc.owner, tc.want, p.Symbols)
+		}
+		for _, name := range []string{"self", "Self", "x"} {
+			if !slices.ContainsFunc(p.Bindings, func(b TypeBinding) bool { return b.Name == name && b.TypeName == tc.want }) {
+				t.Errorf("%s: missing %s binding to %s in %+v", tc.owner, name, tc.want, p.Bindings)
+			}
+		}
+	}
+	// Arbitrary expressions in length arguments and macros must never
+	// become symbol names or get replicated into all the method names.
+	for _, owner := range []string{`[T; { count("data") }]`, `wrapper!("data")`, "[" + strings.Repeat("X", 512) + "]"} {
+		p := parse("impl Report for " + owner + " { fn report(&self) {} }")
+		if slices.ContainsFunc(p.Symbols, func(s Symbol) bool { return s.Kind == "impl" }) || len(p.Bindings) > 0 {
+			t.Errorf("unsafe owner captured: %+v %+v", p.Symbols, p.Bindings)
+		}
+	}
+}
+
+func TestRustNegativeImplKeepsOnlyATraitReference(t *testing.T) {
+	res := rustParser(t)(`
+impl !Send for ThreadLocal {}
+impl<T> ! /* a gap */ crate::Marker<T> for Restricted<T> {}
+impl Allowed for ! {}
+impl Allowed for wrapper!(T) {}
+trait Super: Send {}
+`)
+	var got []string
+	for _, e := range res.Edges {
+		if e.Kind == "extends" || e.Syntax == "negative_impl" {
+			got = append(got, fmt.Sprintf("%d %s %s %s", e.Line, e.Kind, e.DstName, e.Syntax))
+		}
+	}
+	want := []string{"2 references Send negative_impl", "3 references Marker negative_impl",
+		"4 extends Allowed ", "5 extends Allowed ", "6 extends Send "}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

@@ -123,7 +123,7 @@ func TestRecallLoadsReferencesAcrossBatches(t *testing.T) {
 			t.Fatalf("bad overlap or refs: %s: %v, %v", r.ID, r.Refs, hit.Signals)
 		}
 	}
-	if err := e.loadVotes(ctx, records); err != nil {
+	if err := loadVotes(ctx, e.st.DB, records); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range records {
@@ -133,7 +133,7 @@ func TestRecallLoadsReferencesAcrossBatches(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := e.loadRefs(cancelled, records); !errors.Is(err, context.Canceled) {
+	if err := loadRefs(cancelled, e.st.DB, records); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 }
@@ -164,5 +164,37 @@ func TestRecallFiltersIncompatibleAnchorsBeforeLimit(t *testing.T) {
 	})
 	if err != nil || len(got) != 1 || got[0].Record.ID != "rule0079" {
 		t.Fatalf("compatible record lost to the result limit: %v, %v", resultIDs(got), err)
+	}
+}
+
+func TestRecallUsageAndLedgerCommitAcrossBatches(t *testing.T) {
+	ctx := t.Context()
+	const count = 524
+	e := newAnchoredStore(t, count)
+	rs, err := e.Ranked(ctx, RecallQuery{Files: []string{"store.go"}, Limit: count})
+	if err != nil || len(rs) != count {
+		t.Fatalf("ranked %d: %v", len(rs), err)
+	}
+	if _, err := e.st.DB.Exec(`CREATE TRIGGER stop_usage BEFORE INSERT ON counters WHEN NEW.metric='recall_tokens_injected'
+   BEGIN SELECT RAISE(FAIL,'accounting interrupted'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.stampRecalled(ctx, rs, true); err == nil {
+		t.Fatal("expected accounting failure")
+	}
+	for _, want := range []int64{0, count} {
+		if want > 0 {
+			if _, err := e.st.DB.Exec(`DROP TRIGGER stop_usage`); err != nil {
+				t.Fatal(err)
+			}
+			e.NoteQueryResults(ctx, rs)
+		}
+		var hits int64
+		if err := e.st.DB.QueryRow(`SELECT sum(recall_count) FROM memories`).Scan(&hits); err != nil || hits != want {
+			t.Fatalf("recalls=%d want %d, %v", hits, want, err)
+		}
+		if n, err := e.led.Get(ctx, "lifetime", "memories_recalled"); err != nil || n != want {
+			t.Fatalf("accounted=%d want %d, %v", n, want, err)
+		}
 	}
 }

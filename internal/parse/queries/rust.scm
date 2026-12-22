@@ -62,7 +62,7 @@
 (use_list [(identifier) @name (scoped_identifier name: (identifier) @name)] @reference.import)
 
 ; `impl Trait for Type` and supertraits `trait A: B` are extends edges: the
-; edge impls and interface dispatch read
+; edge impls and interface dispatch read. Negative impls remain references.
 (impl_item trait: [
   (type_identifier) @name
   (scoped_type_identifier name: (type_identifier) @name)

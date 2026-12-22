@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // ---------------------------------------------------------------------------
@@ -39,7 +41,7 @@ func pageSizeOf(t *testing.T, path string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer storetest.Close(t, f)
 	hdr := make([]byte, 100)
 	if _, err := f.ReadAt(hdr, 0); err != nil {
 		t.Fatal(err)
@@ -67,7 +69,7 @@ func smashPagesFrom(t *testing.T, path string, off int64) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer storetest.Close(t, f)
 	junk := make([]byte, ps)
 	for i := range junk {
 		junk[i] = 0xA5
@@ -93,7 +95,7 @@ func smashHeader(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer storetest.Close(t, f)
 	if _, err := f.WriteAt([]byte("NOT A DATABASE\x00\x00"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +280,7 @@ func assertCorrupt(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer storetest.Close(t, db)
 	err = checkIntegrity(context.Background(), db, `PRAGMA quick_check`)
 	if err == nil {
 		t.Fatal("expected the seeded store to be corrupt, but quick_check passed")
@@ -327,7 +329,7 @@ func TestRepairSalvagesPreciousTablesAndDropsDerivedGraph(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open repaired store: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	for _, tc := range []struct {
 		name, query string
@@ -412,7 +414,7 @@ func TestRepairSurvivesAFreshProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer storetest.Close(t, db)
 	if got := scalar(t, db, `SELECT count(*) FROM memories`); got != seedMemories {
 		t.Fatalf("fresh connection sees %d memories, want %d", got, seedMemories)
 	}
@@ -475,7 +477,7 @@ func TestRepairRebuildsFromAnUnreadableSource(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	smashHeader(t, path)
 
 	stats, err := Repair(path)
@@ -499,7 +501,7 @@ func TestRepairRebuildsFromAnUnreadableSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repaired store does not open: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if got := scalar(t, st.DB, `SELECT count(*) FROM memories`); got != 0 {
 		t.Errorf("memories = %d, want 0", got)
 	}
@@ -723,7 +725,7 @@ func TestRepairSalvagesWhenSchemaEnumerationFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if got := scalar(t, st.DB, `SELECT count(*) FROM memories`); got != seedMemories {
 		t.Errorf("memories = %d after repair, want %d", got, seedMemories)
 	}
@@ -789,7 +791,7 @@ CREATE TABLE memories (
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if got := scalar(t, st.DB, `SELECT count(*) FROM memories`); got != 3 {
 		t.Errorf("memories = %d in the repaired store, want 3", got)
 	}
@@ -881,7 +883,7 @@ func TestRepairSalvagesFromAnOlderSchema(t *testing.T) {
 	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	storetest.Close(t, db)
 
 	stats, err := Repair(path)
 	if err != nil {
@@ -901,7 +903,7 @@ func TestRepairSalvagesFromAnOlderSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	var title string
 	if err := st.DB.QueryRow(`SELECT title FROM memories WHERE id='old-1'`).Scan(&title); err != nil {
 		t.Fatalf("older-schema memory not salvaged: %v", err)
@@ -933,7 +935,7 @@ func TestRepairOnAMissingStoreCreatesAHealthyOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if got := scalar(t, st.DB, `SELECT count(*) FROM memories`); got != 0 {
 		t.Errorf("memories = %d, want 0", got)
 	}

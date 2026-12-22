@@ -86,3 +86,13 @@ var errBoom = &boomErr{}
 type boomErr struct{}
 
 func (*boomErr) Error() string { return "boom" }
+
+func TestReadRejectsUnsupportedHeader(t *testing.T) {
+	_, err := Read(strings.NewReader(`{"format":"recarto-export/v9"}`), func(syncwire.ExportEntry) error {
+		t.Fatal("unrecognized header reached import")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("missing error")
+	}
+}

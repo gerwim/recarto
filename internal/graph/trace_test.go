@@ -44,7 +44,8 @@ func TestTracePartialQualifiedName(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, suggestions, err := e.TraceCallPathFiltered(ctx, "/wt", "Svc.M", "callees", 2, 0)
+	result, err := e.TraceCallPath(ctx, "/wt", "Svc.M", "callees", 2, 0)
+	chains, suggestions := result.Chains, result.Suggestions
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +82,8 @@ func TestTraceCallersAggregatesAmbiguousBareName(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, err := e.TraceCallPath(ctx, "/wt", "Handle", "callers", 1)
+	result, err := e.TraceCallPath(ctx, "/wt", "Handle", "callers", 1, 0)
+	chains := result.Chains
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +120,8 @@ func TestTraceCallersResolvedDeadEndIsNotAMiss(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, suggestions, err := e.TraceCallPathFiltered(ctx, "/wt", "Loop", "callers", 3, 0)
+	result, err := e.TraceCallPath(ctx, "/wt", "Loop", "callers", 3, 0)
+	chains, suggestions := result.Chains, result.Suggestions
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +162,8 @@ func TestTraceCallPathCallersRespectsResolution(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, err := e.TraceCallPath(ctx, "/wt", "X.A.Handle", "callers", 1)
+	result, err := e.TraceCallPath(ctx, "/wt", "X.A.Handle", "callers", 1, 0)
+	chains := result.Chains
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +190,8 @@ func TestCallNeighborsAnnotatesConfidence(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, err := e.TraceCallPath(ctx, "/wt", "N.Svc.M", "callees", 2)
+	result, err := e.TraceCallPath(ctx, "/wt", "N.Svc.M", "callees", 2, 0)
+	chains := result.Chains
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +222,8 @@ func TestTraceCallPathCallees(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, err := e.TraceCallPath(ctx, "/wt", "A", "callees", 3)
+	result, err := e.TraceCallPath(ctx, "/wt", "A", "callees", 3, 0)
+	chains := result.Chains
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +249,8 @@ func TestTraceSuggestsOnMiss(t *testing.T) {
 	if err := e.IndexFile(ctx, "/wt", "sample.go", src, 1, int64(len(src))); err != nil {
 		t.Fatal(err)
 	}
-	chains, suggestions, err := e.TraceCallPathFiltered(ctx, "/wt", "Gree", "callees", 3, 0)
+	result, err := e.TraceCallPath(ctx, "/wt", "Gree", "callees", 3, 0)
+	chains, suggestions := result.Chains, result.Suggestions
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +279,8 @@ func TestTraceRootCarriesKind(t *testing.T) {
 	if err := e.IndexFile(ctx, "/wt", "f.cs", src, 1, int64(len(src))); err != nil {
 		t.Fatal(err)
 	}
-	chains, _, err := e.TraceCallPathFiltered(ctx, "/wt", "IFoo", "callers", 3, 0)
+	result, err := e.TraceCallPath(ctx, "/wt", "IFoo", "callers", 3, 0)
+	chains := result.Chains
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,5 +295,45 @@ func TestTraceRootCarriesKind(t *testing.T) {
 	}
 	if IsTypeKind("method") {
 		t.Error("IsTypeKind(method) = true, want false")
+	}
+}
+
+func TestTracePrefersTypedUseOverEarlierGuess(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"worker.cs": []byte(`namespace N;
+class Api { public void Save() {} }
+class Other { public void Save() {} }
+class Worker {
+    private readonly Api _api;
+    void Begin(dynamic unknown) {
+        unknown.Save();
+        _api.Save();
+    }
+}`),
+	})
+	for _, tc := range []struct{ symbol, direction, want string }{
+		{"N.Api.Save", "callers", "Begin"},
+		{"N.Worker.Begin", "callees", "Save"},
+	} {
+		result, err := e.TraceCallPath(t.Context(), wt, tc.symbol, tc.direction, 1, 0)
+		chains := result.Chains
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chains) == 0 || len(chains[0]) != 2 || chains[0][1].Name != tc.want || chains[0][1].Confidence != "high" {
+			t.Errorf("%s did not lead with the typed binding: %+v", tc.direction, chains)
+		}
+	}
+}
+
+func TestTraceReturnsGraphReadErrors(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"main.go": []byte("package p\nfunc Main() { Work() }\nfunc Work() {}\n"),
+	})
+	if _, err := e.st.DB.Exec("DROP TABLE edge_candidates"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.TraceCallPath(t.Context(), wt, "Main", "callees", 1, 0); err == nil {
+		t.Fatal("broken edge index reported as a successful trace")
 	}
 }

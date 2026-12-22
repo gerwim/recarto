@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func TestOpenAppliesPragmas(t *testing.T) {
@@ -20,7 +22,7 @@ func TestOpenAppliesPragmas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	var journal string
 	if err := st.DB.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
@@ -59,7 +61,7 @@ func TestWriteTxBulkRestoresPragmas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1) // one conn: the post-tx PRAGMA check reuses it
 	ctx := context.Background()
 
@@ -150,7 +152,7 @@ func TestWriteTxBulkDiscardsConnOnFailedRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 	ctx := context.Background()
 
@@ -192,7 +194,7 @@ func TestWriteTxBulkCleansProfileOnSetupFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 	ctx := context.Background()
 
@@ -243,7 +245,7 @@ func TestWriteTxBulkDiscardsConnOnFailedSetupRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 	ctx := context.Background()
 
@@ -283,7 +285,7 @@ func TestWriteTxBulkRestoresProfileOnCanceledContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -326,7 +328,7 @@ func TestWriteTxRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	// Hold the single WAL writer lock from an independent connection.
@@ -334,7 +336,7 @@ func TestWriteTxRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Close()
+	defer storetest.Close(t, blocker)
 	bconn, err := blocker.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -375,7 +377,7 @@ func TestWriteTxCommitsAndRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	if _, err := st.DB.ExecContext(ctx, `CREATE TABLE t (n INTEGER)`); err != nil {
@@ -483,7 +485,7 @@ func TestOpenAutoRepairsAnUnopenableStore(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	smashHeader(t, path)
 
 	// Sanity: without repair this open fails.
@@ -497,7 +499,7 @@ func TestOpenAutoRepairsAnUnopenableStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open did not self-heal: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if err := st.WriteTx(context.Background(), func(c Conn) error {
 		_, err := c.ExecContext(context.Background(),
 			`INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at)
@@ -524,7 +526,7 @@ func TestOpenHonorsAutoRepairKillSwitch(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	smashHeader(t, path)
 
 	if _, err := Open(path); err == nil {
@@ -558,7 +560,7 @@ func TestOpenWithQuickCheckRepairsAStoreThatOpensCleanly(t *testing.T) {
 	if err := plain.DB.QueryRow(`SELECT count(*) FROM memories`).Scan(&n); err != nil {
 		t.Fatalf("memory reads should still work on this store: %v", err)
 	}
-	plain.Close()
+	storetest.Close(t, plain)
 	if q := quarantines(t, path); len(q) != 0 {
 		t.Fatalf("a plain open must not repair: %v", q)
 	}
@@ -567,7 +569,7 @@ func TestOpenWithQuickCheckRepairsAStoreThatOpensCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open with quick check: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 1 {
 		t.Fatalf("quick check did not repair the store (quarantines: %v)", q)
 	}
@@ -600,7 +602,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	if _, err := os.Stat(quickCheckStamp(path)); err != nil {
 		t.Fatalf("a passing quick check must leave a stamp: %v", err)
 	}
@@ -617,7 +619,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	smashPagesFrom(t, path, fi.Size())
 	assertCorrupt(t, path)
 
@@ -626,7 +628,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 0 {
 		t.Fatalf("the check ran despite a fresh stamp: %v", q)
 	}
@@ -640,7 +642,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 1 {
 		t.Fatalf("an expired stamp must let the check run again (quarantines: %v)", q)
 	}
@@ -656,7 +658,7 @@ func TestQuickCheckIntervalZeroDisablesTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 0 {
 		t.Fatalf("the check ran despite RECARTO_QUICKCHECK_INTERVAL=0: %v", q)
 	}
@@ -681,7 +683,7 @@ func TestWriteTxWrapsCorruptionWithGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("this store is supposed to open cleanly: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	ctx := context.Background()
 	err = st.WriteTx(ctx, func(c Conn) error {
@@ -709,7 +711,7 @@ func TestWriteTxWrapsCorruptionWithGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("next open did not heal the store: %v", err)
 	}
-	defer healed.Close()
+	defer storetest.Close(t, healed)
 	if err := healed.WriteTx(ctx, func(c Conn) error {
 		_, err := c.ExecContext(ctx, `UPDATE memories SET title = title || '!'`)
 		return err

@@ -4,79 +4,30 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"path"
-	"regexp"
-	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
+	"github.com/gerwim/recarto/internal/graph"
 	"github.com/gerwim/recarto/internal/memory"
-	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/secretfilter"
 	"github.com/gerwim/recarto/internal/store"
 )
 
 const (
 	maxPromptBytes = 32 << 10
-	maxTaskClues   = 12
 	maxTaskHint    = 1100
 	maxTaskHits    = 4
 )
-
-var taskWord = regexp.MustCompile(`[\pL\pN_./-]+(?:::[\pL\pN_./-]+)*`)
-
-// TaskClues extracts code-shaped identifiers and repo-relative source paths.
-// Ordinary prose is only used for ranking on an explicit MCP request. Hooks
-// never send the prompt to an embedding service or save it in the ledger.
-func TaskClues(text string) (names, files []string) {
-	text = strings.ReplaceAll(text, `\`, "/")
-	for _, loc := range taskWord.FindAllStringIndex(text, -1) {
-		raw := strings.TrimRight(text[loc[0]:loc[1]], ".")
-		if len(raw) < 2 || len(raw) > 256 {
-			continue
-		}
-		call := loc[1] < len(text) && text[loc[1]] == '('
-		quoted := loc[0] > 0 && text[loc[0]-1] == '`'
-		// Check call and Rust path syntax before treating a final
-		// segment like "go" or "rs" as a source extension.
-		word := strings.ReplaceAll(raw, "::", ".")
-		if _, ok := parse.LangForExt(raw); ok && !call && word == raw {
-			file := path.Clean(raw)
-			if !path.IsAbs(file) && file != ".." && !strings.HasPrefix(file, "../") && !slices.Contains(files, file) {
-				files = append(files, file)
-			}
-		} else if !strings.ContainsAny(word, "-/") && isIdentChain(word) &&
-			(quoted || call || strings.ContainsAny(word, "_.") || mixedCase(word)) && !slices.Contains(names, word) {
-			names = append(names, word)
-		}
-		if len(names)+len(files) == maxTaskClues {
-			break
-		}
-	}
-	return names, files
-}
-
-func mixedCase(word string) bool {
-	lower := false
-	for _, r := range word {
-		if lower && unicode.IsUpper(r) {
-			return true
-		}
-		lower = lower || unicode.IsLower(r)
-	}
-	return false
-}
 
 // HasTaskClues lets adapters skip opening any stores for routine messages.
 func HasTaskClues(prompt string) bool {
 	if prompt == "" || len(prompt) > maxPromptBytes || strings.HasPrefix(strings.TrimSpace(prompt), "/") {
 		return false
 	}
-	names, files := TaskClues(prompt)
-	return len(names)+len(files) > 0 && secretfilter.CheckText("prompt", prompt) == nil
+	clues := graph.ParseTask(prompt)
+	return len(clues.Names)+len(clues.Files) > 0 && secretfilter.CheckText("prompt", prompt) == nil
 }
 
 func handleTaskContext(ctx context.Context, a *app.App, ev Event) (Result, error) {
@@ -87,15 +38,18 @@ func handleTaskContext(ctx context.Context, a *app.App, ev Event) (Result, error
 	// worktree sweep. A missing hint is preferable to delaying the user.
 	ctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()
-	names, files := TaskClues(ev.Prompt)
+	clues := graph.ParseTask(ev.Prompt)
 	repos := a.AllRepos()
 	var hits []hintHit
 	for _, rc := range repos {
-		rows, err := rc.Graph.TaskSymbols(ctx, rc.Git.Worktree, names, files, maxTaskHits)
+		rows, err := rc.Graph.TaskSymbols(ctx, rc.Git.Worktree, clues, maxTaskHits)
 		if err != nil {
 			continue
 		}
 		for _, row := range rows {
+			if row.NodeID == "" || row.NameOnly() {
+				continue
+			}
 			hits = append(hits, hintHit{rc: rc, r: row})
 		}
 	}

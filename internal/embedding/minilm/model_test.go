@@ -195,3 +195,105 @@ func BenchmarkEmbed(b *testing.B) {
 		})
 	}
 }
+
+func TestEmbedBatch(t *testing.T) {
+	model := Default()
+	texts := []string{"read bytes", "", "clock", "cfg", "two words", "a single request", "clock"}
+	for _, batch := range [][]string{nil, texts[:1], texts} {
+		got := model.EmbedBatch(t.Context(), batch)
+		if len(got) != len(batch) {
+			t.Fatalf("got %d vectors for %d documents", len(got), len(batch))
+		}
+		for i, text := range batch {
+			if !slices.Equal(got[i], model.Embed(t.Context(), text)) {
+				t.Errorf("vector %d differs from individual inference", i)
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for i, v := range model.EmbedBatch(ctx, texts) {
+		if v != nil {
+			t.Errorf("unexpected vector %d after cancellation", i)
+		}
+	}
+}
+
+func TestWorkspaceReuseAcrossLengths(t *testing.T) {
+	m := Default()
+	ctx := t.Context()
+	const short = "refresh the cache"
+	want := m.Embed(ctx, short)
+	// Exercise all slots at the maximum sequence length, then use an
+	// incomplete tile. Neither vector can alias the borrowed workspace.
+	full := strings.Repeat("data ", limit)
+	for _, text := range []string{full, short} {
+		fresh := m.encode(ctx, new(workspace), m.tokenIDs(text))
+		for range cap(slots) {
+			if got := m.Embed(ctx, text); !slices.Equal(got, fresh) {
+				t.Fatal("prior sequence changed the result")
+			}
+		}
+	}
+	if len(want) != Dim || !slices.Equal(m.Embed(ctx, short), want) {
+		t.Fatal("previously returned vector changed")
+	}
+}
+
+func TestQuantizeActivations(t *testing.T) {
+	// Both matrices use signed int8 and a separate scale per token.
+	// Include a zero row, signed endpoints and halves rounded to even.
+	rng := rand.New(rand.NewPCG(319, 79))
+	w := new(workspace)
+	for _, width := range []int{Dim, inner} {
+		for _, n := range []int{1, 2, 7, limit} {
+			src := make([]float32, n*width)
+			for i := range src {
+				switch i / width {
+				case 0:
+				case 1:
+					src[i] = []float32{-127, -2.5, -1.5, -.5, .5, 1.5, 2.5, 127}[i%8]
+				case 2:
+					src[i] = rng.Float32() * 1e-14
+				default:
+					src[i] = rng.Float32()*16 - 8
+				}
+			}
+			w.quantize(src, n)
+			for i := range n {
+				row := src[i*width : (i+1)*width]
+				peak := float32(1e-12)
+				for _, v := range row {
+					peak = max(peak, v, -v)
+				}
+				scale := peak / 127
+				if scale != w.scales[i] {
+					t.Fatalf("scale token %d: %v, want %v", i, w.scales[i], scale)
+				}
+				for j, v := range row {
+					want := int8(math.RoundToEven(float64(v * (1 / scale))))
+					if got := w.quant[i*width+j]; got != want {
+						t.Fatalf("token %d channel %d: %d, want %d", i, j, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+func BenchmarkQuantize(b *testing.B) {
+	w := new(workspace)
+	rng := rand.New(rand.NewPCG(319, 79))
+	for _, width := range []int{Dim, inner} {
+		b.Run(fmt.Sprint(width), func(b *testing.B) {
+			const tokens = 32
+			row := make([]float32, tokens*width)
+			for i := range row {
+				row[i] = rng.Float32()*12 - 6
+			}
+			b.SetBytes(int64(tokens * width * 4))
+			for b.Loop() {
+				w.quantize(row, tokens)
+			}
+		})
+	}
+}

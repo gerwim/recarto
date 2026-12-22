@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/ledger"
+	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Recall scoring weights. Structural overlap is strongest; lexical and semantic
@@ -73,20 +75,24 @@ type RecallResult struct {
 	DriftedRefs  []Ref // code refs whose normalized hash changed since last verified (nil if none)
 }
 
+// Keep the explanation's per-signal weights in sync with scoreRecord.
+func textWeight(hasSemantic bool) float64 {
+	if hasSemantic {
+		return wRelevance / 2
+	}
+	return wRelevance
+}
+
 // MatchedOn names the signals that drove this result's score, ordered by weighted
 // contribution (desc), keeping any whose contribution is at least 20% of the top
 // signal's. It lets a consuming LLM see *why* a memory surfaced. Returns nil when
 // nothing contributed.
 func (r RecallResult) MatchedOn() []string {
-	arms := 1.0
+	_, hasSemantic := r.Signals["semantic"]
+	relevance := textWeight(hasSemantic)
 	weights := map[string]float64{
-		"structural": wStructural, "lexical": wRelevance, "recency": wRecency,
+		"structural": wStructural, "lexical": relevance, "semantic": relevance, "recency": wRecency,
 		"reinforcement": wReinforcement, "branch": wBranch,
-	}
-	if _, ok := r.Signals["semantic"]; ok {
-		arms = 2
-		weights["lexical"] = wRelevance / arms
-		weights["semantic"] = wRelevance / arms
 	}
 	type contrib struct {
 		name string
@@ -147,7 +153,7 @@ func (e *Engine) Recall(ctx context.Context, q RecallQuery) (RecallResultSet, er
 		_ = e.led.Incr(ctx, "lifetime", "recall_misses", 1)
 		return RecallResultSet{}, nil
 	}
-	e.noteRecalled(ctx, out, !q.Baseline)
+	_ = e.stampRecalled(ctx, out, !q.Baseline)
 	return RecallResultSet{Results: out, TokensUsed: used, Truncated: truncated}, nil
 }
 
@@ -171,25 +177,44 @@ func (e *Engine) NoteQueryResults(ctx context.Context, rs []RecallResult) {
 		_ = e.led.Incr(ctx, "lifetime", "recall_misses", 1)
 		return
 	}
-	e.noteRecalled(ctx, rs, true)
+	_ = e.stampRecalled(ctx, rs, true)
 }
 
 // NoteRecalled counts rs as recalled and stamps recall_count without refreshing
 // last_used_epoch (used by passive SessionStart / baseline callers).
 func (e *Engine) NoteRecalled(ctx context.Context, rs []RecallResult) {
-	e.noteRecalled(ctx, rs, false)
+	_ = e.stampRecalled(ctx, rs, false)
 }
 
-func (e *Engine) noteRecalled(ctx context.Context, rs []RecallResult, refreshEpoch bool) {
-	used := 0
-	for _, r := range rs {
-		used += ledger.EstimateTokens(r.Record.Title + " " + r.Record.Body)
+// Record usage and accounting for one delivered page together. Passive
+// suggestions and repeatedly noisy memories do not refresh their age.
+func (e *Engine) stampRecalled(ctx context.Context, rs []RecallResult, refreshEpoch bool) error {
+	if len(rs) == 0 {
+		return nil
 	}
-	_ = e.led.Incr(ctx, "lifetime", "memories_recalled", int64(len(rs)))
-	_ = e.led.Incr(ctx, "lifetime", "recall_tokens_injected", int64(used))
-	// Stamp recall usage so decay can measure "epochs since last used"
-	// (Phase 3 compaction). Best-effort — must not fail the recall.
-	_ = e.stampRecalled(ctx, rs, refreshEpoch)
+	used := 0
+	ids := make([]string, len(rs))
+	for i, r := range rs {
+		used += r.Record.estimatedTokens()
+		ids[i] = r.Record.ID
+	}
+	return e.st.WriteTx(ctx, func(c store.Conn) error {
+		epoch, err := getMetaInt(ctx, c, metaActivityEpoch, 1)
+		if err != nil {
+			return err
+		}
+		if err := execIn(ctx, c, `UPDATE memories
+     SET last_used_epoch=CASE WHEN ?=1 AND NOT (noise_count>=2 AND upvote_count=0)
+                             THEN ? ELSE last_used_epoch END,
+         recall_count=recall_count+1
+     WHERE id IN (%s)`, ids, refreshEpoch, epoch); err != nil {
+			return err
+		}
+		if err := ledger.IncrIn(ctx, c, "lifetime", "memories_recalled", int64(len(rs))); err != nil {
+			return err
+		}
+		return ledger.IncrIn(ctx, c, "lifetime", "recall_tokens_injected", int64(used))
+	})
 }
 
 type textRank struct{ lexical, semantic float64 }
@@ -207,6 +232,7 @@ func reciprocalRank(position int) float64 {
 // Filter text evidence before adding independent anchors and pins. A
 // memory admitted by those signals must not regain a rejected text rank.
 func (e *Engine) rankText(ctx context.Context, q RecallQuery, n int) (textMatches, error) {
+	q.TaskHint = terms.Focus(q.TaskHint)
 	text := lexicalQueryText(q)
 	lex, err := e.lex.Search(ctx, text, q.Kind, n)
 	if err != nil {
@@ -322,10 +348,6 @@ func (e *Engine) scored(ctx context.Context, q RecallQuery) ([]RecallResult, int
 // any anchored code ref has drifted.
 func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now int64,
 	text textRank, structural float64, hasSem bool) (RecallResult, error) {
-	arms := 1.0
-	if hasSem {
-		arms = 2
-	}
 	sig := map[string]float64{
 		"lexical":       text.lexical,
 		"structural":    structural,
@@ -339,7 +361,7 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 	if r.Branch == "" || r.Branch == q.Branch {
 		sig["branch"] = 1
 	}
-	score := (wStructural*sig["structural"] + wRelevance*(text.lexical+text.semantic)/arms +
+	score := (wStructural*sig["structural"] + textWeight(hasSem)*(text.lexical+text.semantic) +
 		wRecency*sig["recency"] + wReinforcement*sig["reinforcement"] +
 		wBranch*sig["branch"]) * r.Confidence * trustFactor(r)
 
@@ -406,13 +428,11 @@ func selectWithinBudget(scored []RecallResult, budget, limit int) (out []RecallR
 	sort.Slice(pinned, func(i, j int) bool { return byScore(pinned[i], pinned[j]) })
 	sort.Slice(rest, func(i, j int) bool { return byScore(rest[i], rest[j]) })
 
-	tokensOf := func(r *Record) int { return ledger.EstimateTokens(r.Title + " " + r.Body) }
-
 	// Pins: the top-ranked pin is always included (the §9.2 floor); add further
 	// pins by score only while the dedicated sub-budget allows.
 	pinBudget := budget / pinSubBudgetDivisor
 	for i, s := range pinned {
-		t := tokensOf(s.Record)
+		t := s.Record.estimatedTokens()
 		if i > 0 && used+t > pinBudget {
 			truncated = true
 			continue
@@ -428,7 +448,7 @@ func selectWithinBudget(scored []RecallResult, budget, limit int) (out []RecallR
 			truncated = true
 			break
 		}
-		t := tokensOf(s.Record)
+		t := s.Record.estimatedTokens()
 		if used+t > budget {
 			truncated = true
 			continue
@@ -505,10 +525,10 @@ func (e *Engine) addRefMatches(ctx context.Context, refs queryRefs, kind Kind, i
         FROM memory_refs AS r JOIN memories AS m ON m.id=r.memory_id
         WHERE m.status='active' AND (?='' OR m.kind=?)
           AND r.ref_type=? AND r.ref_value IN (%s)`
-	if err := e.queryIn(ctx, query, slices.Collect(maps.Keys(refs.files)), add, kind, kind, RefFile); err != nil {
+	if err := queryIn(ctx, e.st.DB, query, slices.Collect(maps.Keys(refs.files)), add, kind, kind, RefFile); err != nil {
 		return false, err
 	}
-	if err := e.queryIn(ctx, query, slices.Collect(maps.Keys(refs.symbols)), add, kind, kind, RefSymbol); err != nil {
+	if err := queryIn(ctx, e.st.DB, query, slices.Collect(maps.Keys(refs.symbols)), add, kind, kind, RefSymbol); err != nil {
 		return false, err
 	}
 	return found, nil
@@ -573,4 +593,9 @@ func (e *Engine) baselineIDs(ctx context.Context, branch string, kind Kind, limi
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// estimatedTokens is the cost of the title, a space and the body.
+func (r *Record) estimatedTokens() int {
+	return ledger.EstimateTokensBytes(len(r.Title) + 1 + len(r.Body))
 }

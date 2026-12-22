@@ -127,3 +127,28 @@ void rc_attention(int tokens, int width, const float *restrict q, const float *r
         }
     }
 }
+
+// All model widths are multiples of 16. Independent maxima allow
+// compilers to vectorize the reduction. Keep each row's own scale.
+void rc_quantize(int tokens, int width, const float *restrict x,
+                 signed char *restrict dst, float *restrict scales) {
+    for (int i = 0; i < tokens; ++i) {
+        float maxima[16] = {0};
+        for (int j = 0; j < width; j += 16) {
+            for (int k = 0; k < 16; ++k) {
+                float v = fabsf(x[j + k]);
+                maxima[k] = fmaxf(v, maxima[k]);
+            }
+        }
+        float peak = 1e-12f;
+        for (int j = 0; j < 16; ++j)
+            if (maxima[j] > peak)
+                peak = maxima[j];
+        scales[i] = peak / 127;
+        float inv = 1 / scales[i];
+        for (int j = 0; j < width; ++j)
+            dst[j] = (signed char)rintf(x[j] * inv);
+        x += width;
+        dst += width;
+    }
+}

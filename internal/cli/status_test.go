@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/gerwim/recarto/internal/graph"
-
 	"github.com/gerwim/recarto/internal/memory"
 )
 
@@ -82,5 +83,51 @@ func TestStatusShowsStoreAndWorktrees(t *testing.T) {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("status missing %q:\n%s", want, buf.String())
 		}
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+func TestStatusCapturesCountersBeforeWriting(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := t.Context()
+	if err := a.Ledger.IncrBatch(ctx, "lifetime", map[string]int64{"graph_queries": 7, "graph_tokens_saved": 391, "reads": 11}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	updated := false
+	w := writerFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, []byte("ledger (lifetime)")) && !updated {
+			updated = true
+			if err := a.Ledger.Incr(ctx, "lifetime", "reads", 10); err != nil {
+				return 0, err
+			}
+		}
+		return out.Write(p)
+	})
+	if err := Status(ctx, a, w); err != nil {
+		t.Fatal(err)
+	}
+	if !updated {
+		t.Fatal("did not exercise interleaved update")
+	}
+	for _, pattern := range []string{`(?m)^  reads\s+11$`, `graph_queries\s+7`, `graph_tokens_saved\s+391`, `estimate`} {
+		if !regexp.MustCompile(pattern).Match(out.Bytes()) {
+			t.Errorf("missing %s", pattern)
+		}
+	}
+}
+
+func TestStatusPropagatesOutputErrors(t *testing.T) {
+	a := newTestApp(t, "main")
+	if err := Status(t.Context(), a, writerFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, []byte("sync:")) {
+			return 0, io.ErrClosedPipe
+		}
+		return len(p), nil
+	})); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("lost output error: %v", err)
 	}
 }

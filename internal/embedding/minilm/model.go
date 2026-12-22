@@ -131,10 +131,13 @@ func (m *Model) tokenIDs(text string) []int32 {
 }
 
 // Share the CPU and scratch-space limits across concurrent MCP calls.
-// Each active sentence needs about 2.1 MiB of temporary buffers.
+// Allocate a workspace (about 1.3 MiB) only when concurrency requires
+// another one. Repeated collections must not force a new allocation.
+// Every checkout reserves a slot first, so returning a workspace before
+// releasing its slot always has room in the idle queue.
 var (
-	slots   = make(chan struct{}, min(runtime.GOMAXPROCS(0), 4))
-	scratch = sync.Pool{New: func() any { return new(workspace) }}
+	slots = make(chan struct{}, min(runtime.GOMAXPROCS(0), maxWorkers))
+	idle  = make(chan *workspace, cap(slots))
 )
 
 // Embed returns a caller-owned unit vector, or nil for empty input,
@@ -152,8 +155,15 @@ func (m *Model) Embed(ctx context.Context, text string) []float32 {
 	case <-ctx.Done():
 		return nil
 	}
-	defer func() { <-slots }()
-	w := scratch.Get().(*workspace)
-	defer scratch.Put(w)
+	var w *workspace
+	select {
+	case w = <-idle:
+	default:
+		w = new(workspace)
+	}
+	defer func() {
+		idle <- w
+		<-slots
+	}()
 	return m.encode(ctx, w, ids)
 }

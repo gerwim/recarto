@@ -3,20 +3,18 @@ package memory
 import (
 	"hash/fnv"
 	"math"
-	"strings"
 
 	"github.com/gerwim/recarto/internal/memtext"
 )
 
 const (
-	// shingleSize = 2: research-backed for short, identifier-heavy memory bodies.
+	// Word pairs: research-backed for short, identifier-heavy memory bodies.
 	// 3-word shingles are too brittle here (a single reworded word on a ~10-word
 	// body drops Jaccard to ~0.80, and heavy rewording falls BELOW topically-
 	// related distinct facts — no threshold separates them). Bigrams keep enough
 	// word-order signal to separate realistic re-statements (>=0.60) from distinct
 	// same-kind facts (<=0.29). See dedupThreshold in engine.go.
-	shingleSize = 2 // words per shingle
-	numHashes   = 128
+	numHashes = 128
 	// lshBands = 32 (rows = 4): the LSH S-curve knee ((1/b)^(1/r)) must sit at or
 	// below dedupThreshold so true near-dups actually collide on a band at
 	// candidate-generation time. 16x8 has a knee ~0.71 → only ~24% recall at
@@ -26,27 +24,45 @@ const (
 )
 
 // shingleSet returns the set of word-level k-shingles of text. Texts with fewer
-// than shingleSize distinct tokens (tokenize deduplicates) fall back to the set
+// than two distinct tokens (tokenize deduplicates) fall back to the set
 // of individual words.
 func shingleSet(text string) map[string]struct{} {
 	words := memtext.Tokenize(text)
-	set := map[string]struct{}{}
-	if len(words) < shingleSize {
-		for _, w := range words {
-			set[w] = struct{}{}
-		}
-		return set
+	set := make(map[string]struct{}, len(words))
+	if len(words) == 1 {
+		set[words[0]] = struct{}{}
 	}
-	for i := 0; i+shingleSize <= len(words); i++ {
-		set[strings.Join(words[i:i+shingleSize], " ")] = struct{}{}
+	for i := 1; i < len(words); i++ {
+		set[words[i-1]+" "+words[i]] = struct{}{}
 	}
 	return set
 }
 
+// Tokenize returns unique, whitespace-free words in order. Each adjacent
+// pair therefore occurs at most once. Count matches directly to avoid
+// constructing a second set for every MinHash candidate.
+func shingleOverlap(set map[string]struct{}, words []string) float64 {
+	count := len(words)
+	matches := 0
+	if count == 1 {
+		if _, ok := set[words[0]]; ok {
+			matches++
+		}
+	} else if count > 1 {
+		count--
+		for i := 1; i < len(words); i++ {
+			if _, ok := set[words[i-1]+" "+words[i]]; ok {
+				matches++
+			}
+		}
+	}
+	return jaccardRatio(len(set), count, matches)
+}
+
 // jaccard returns |a∩b| / |a∪b|. Two empty sets are defined as identical (1).
 func jaccard(a, b map[string]struct{}) float64 {
-	if len(a) == 0 && len(b) == 0 {
-		return 1
+	if len(a) > len(b) {
+		a, b = b, a
 	}
 	inter := 0
 	for k := range a {
@@ -54,9 +70,13 @@ func jaccard(a, b map[string]struct{}) float64 {
 			inter++
 		}
 	}
-	union := len(a) + len(b) - inter
+	return jaccardRatio(len(a), len(b), inter)
+}
+
+func jaccardRatio(a, b, inter int) float64 {
+	union := a + b - inter
 	if union == 0 {
-		return 0
+		return 1
 	}
 	return float64(inter) / float64(union)
 }

@@ -25,6 +25,9 @@ type Engine struct {
 	reg *parse.Registry
 	emb Embedder // optional semantic tier; nil => lexical-only search
 
+	descriptions descriptionCache // bounded code embeddings for question reranking
+	goMethods    goMethodCache
+
 	// Background-refresh singleflight (see EnsureFresh): at most one in-flight
 	// reconcile per worktree in this process; failed runs linger for a cooldown.
 	freshMu   sync.Mutex

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // resolveSignature is a canonical, id-independent fingerprint of how every node,
@@ -61,7 +63,7 @@ SELECT 'CAND', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte,
 		}
 		cols, err := rows.Columns()
 		if err != nil {
-			rows.Close()
+			storetest.Close(t, rows)
 			t.Fatal(err)
 		}
 		for rows.Next() {
@@ -71,7 +73,7 @@ SELECT 'CAND', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte,
 				ptrs[i] = &vals[i]
 			}
 			if err := rows.Scan(ptrs...); err != nil {
-				rows.Close()
+				storetest.Close(t, rows)
 				t.Fatal(err)
 			}
 			strs := make([]string, len(vals))
@@ -87,7 +89,7 @@ SELECT 'CAND', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte,
 			}
 			lines = append(lines, strings.Join(strs, "|"))
 		}
-		rows.Close()
+		storetest.Close(t, rows)
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -415,7 +417,7 @@ func TestResolveIncrementalWritesOnlyChangedRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	var got []string
 	for rows.Next() {
 		var verb, recv string

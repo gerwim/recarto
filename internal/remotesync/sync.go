@@ -98,79 +98,79 @@ func (s *Syncer) Pull(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, rec := range resp.Records {
-			if _, _, err := s.eng.SyncApply(ctx, rec); err != nil {
+		if resp.Cursor == cursor {
+			return nil
+		}
+		next, err := s.applyPage(ctx, cursor, resp)
+		if err != nil {
+			return err
+		}
+		if next == resp.Cursor && !resp.More {
+			return nil
+		}
+		cursor = next
+	}
+}
+
+// A different process may have advanced or reset the cursor during the HTTP
+// request. Discard such a page instead of applying stale data. Keep the
+// check, the entire merge and the new watermark in one write transaction.
+func (s *Syncer) applyPage(ctx context.Context, since int64, page syncwire.ChangesResponse) (int64, error) {
+	var next int64
+	err := s.st.WriteTx(ctx, func(c store.Conn) error {
+		current, err := readCursor(ctx, c)
+		if err != nil {
+			return err
+		}
+		if current != since {
+			next = current
+			return nil
+		}
+		for _, rec := range page.Records {
+			if _, _, err := s.eng.SyncApplyTx(ctx, c, rec); err != nil {
 				return err
 			}
 		}
-		cursor = resp.Cursor
-		if err := s.setCursor(ctx, cursor); err != nil {
-			return err
-		}
-		if !resp.More {
-			return nil
-		}
-	}
+		next = page.Cursor
+		return writeCursor(ctx, c, next)
+	})
+	return next, err
 }
 
-// pushItem is one queued outgoing change, carrying both its wire record and
-// the outbox/tombstone version it was read at — see memory.IDVersion for why
-// the version must travel with it (a race guard against a write landing on
-// the same id while this exact item is still in flight over HTTP).
-type pushItem struct {
-	rec     syncwire.Record
-	version int64
-	tomb    bool
-}
-
-// Push sends every locally-authored change (the outbox) and pending tombstone
-// to the server, in bounded batches, clearing each batch's local queue entries
-// only after the server confirms it — and only up to the version actually
-// sent, so a write that races an in-flight push is never silently dropped
-// (see memory.IDVersion).
+// Push confirms only the versions the server actually saw. A later
+// change to the same id must survive the acknowledgement.
 func (s *Syncer) Push(ctx context.Context) error {
-	recs, err := s.eng.PendingPush(ctx)
-	if err != nil {
-		return err
+	return s.eng.WalkPending(ctx, pushBatchSize, func(items []memory.PendingPushItem) error {
+		return s.pushPage(ctx, items)
+	})
+}
+
+func (s *Syncer) pushPage(ctx context.Context, items []memory.PendingPushItem) error {
+	records := make([]syncwire.Record, len(items))
+	for i, item := range items {
+		records[i] = item.Record
 	}
-	tombs, err := s.eng.PendingTombstones(ctx)
-	if err != nil {
-		return err
-	}
-	all := make([]pushItem, 0, len(recs)+len(tombs))
-	for _, r := range recs {
-		all = append(all, pushItem{rec: r.Record, version: r.Version})
-	}
-	for _, t := range tombs {
-		// PendingTombstones' UpdatedAt IS the tombstone's version (deleted_at).
-		all = append(all, pushItem{rec: t, version: t.UpdatedAt, tomb: true})
-	}
-	for start := 0; start < len(all); start += pushBatchSize {
-		end := min(start+pushBatchSize, len(all))
-		batch := all[start:end]
-		wire := make([]syncwire.Record, len(batch))
-		for i, it := range batch {
-			wire[i] = it.rec
-		}
-		if _, err := s.client.Push(ctx, s.repoKey, wire); err != nil {
+	if _, err := s.client.Push(ctx, s.repoKey, records); err != nil {
+		// A proxy can have a smaller body limit than the server. Split only
+		// on an explicit size rejection, preserving order and stopping at one.
+		var status *httpStatusError
+		if len(items) == 1 || !errors.As(err, &status) || status.code != http.StatusRequestEntityTooLarge {
 			return err
 		}
-		var pushed, tombPushed []memory.IDVersion
-		for _, it := range batch {
-			if it.tomb {
-				tombPushed = append(tombPushed, memory.IDVersion{ID: it.rec.ID, Version: it.version})
-			} else {
-				pushed = append(pushed, memory.IDVersion{ID: it.rec.ID, Version: it.version})
-			}
-		}
-		if err := s.eng.ClearPushed(ctx, pushed); err != nil {
+		mid := len(items) / 2
+		if err := s.pushPage(ctx, items[:mid]); err != nil {
 			return err
 		}
-		if err := s.eng.MarkTombstonesPushed(ctx, tombPushed); err != nil {
-			return err
-		}
+		return s.pushPage(ctx, items[mid:])
 	}
-	return nil
+	versions := make([]memory.IDVersion, len(items))
+	for i, item := range items {
+		versions[i] = memory.IDVersion{ID: item.Record.ID, Version: item.Version}
+	}
+	if records[0].Deleted {
+		return s.eng.MarkTombstonesPushed(ctx, versions)
+	}
+	return s.eng.ClearPushed(ctx, versions)
 }
 
 // Once runs a bounded, best-effort pull then push. Callers (session-start /
@@ -184,26 +184,31 @@ func (s *Syncer) Once(ctx context.Context) error {
 }
 
 func (s *Syncer) getCursor(ctx context.Context) (int64, error) {
+	return readCursor(ctx, s.st.DB)
+}
+
+func readCursor(ctx context.Context, c store.Conn) (int64, error) {
 	var v string
-	err := s.st.DB.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, metaCursor).Scan(&v)
+	err := c.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, metaCursor).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	n, _ := strconv.ParseInt(v, 10, 64)
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, errors.New("recarto sync: invalid local cursor, run recarto sync --full to reset it")
+	}
 	return n, nil
 }
 
-func (s *Syncer) setCursor(ctx context.Context, cursor int64) error {
-	return s.st.WriteTx(ctx, func(c store.Conn) error {
-		_, err := c.ExecContext(ctx,
-			`INSERT INTO meta(key, value) VALUES (?, ?)
-			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			metaCursor, strconv.FormatInt(cursor, 10))
-		return err
-	})
+func writeCursor(ctx context.Context, c store.Conn, cursor int64) error {
+	_, err := c.ExecContext(ctx,
+		`INSERT INTO meta(key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		metaCursor, strconv.FormatInt(cursor, 10))
+	return err
 }
 
 // ResetCursor rewinds the local pull cursor and outbox-independent watermark to
@@ -211,7 +216,7 @@ func (s *Syncer) setCursor(ctx context.Context, cursor int64) error {
 // to reconcile from scratch). It does not touch the outbox or tombstones — a
 // local push queue always reflects real pending local authorship regardless.
 func (s *Syncer) ResetCursor(ctx context.Context) error {
-	return s.setCursor(ctx, 0)
+	return s.st.WriteTx(ctx, func(c store.Conn) error { return writeCursor(ctx, c, 0) })
 }
 
 // RepoKeyValue returns the resolved repo key this Syncer talks to the server

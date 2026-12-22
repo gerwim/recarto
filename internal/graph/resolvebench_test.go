@@ -12,6 +12,7 @@ import (
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // resolveBenchEngine opens the store named by RECARTO_BENCH_STORE (a real,
@@ -27,7 +28,7 @@ func resolveBenchEngine(t *testing.T) (*Engine, string) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() { storetest.Close(t, st) })
 	e, err := New(st, ledger.New(st), clock.NewFake(time.UnixMilli(1_700_000_000_000)))
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -38,9 +39,10 @@ func resolveBenchEngine(t *testing.T) (*Engine, string) {
 		t.Fatalf("worktree: %v", err)
 	}
 	var nf, nn, ne int
-	_ = st.DB.QueryRow(`SELECT COUNT(*) FROM files`).Scan(&nf)
-	_ = st.DB.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&nn)
-	_ = st.DB.QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&ne)
+	if err := st.DB.QueryRow(`SELECT (SELECT COUNT(*) FROM files),
+		(SELECT COUNT(*) FROM nodes), (SELECT COUNT(*) FROM edges)`).Scan(&nf, &nn, &ne); err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("store=%s worktree=%s files=%d nodes=%d edges=%d", path, wt, nf, nn, ne)
 	return e, wt
 }
@@ -50,7 +52,7 @@ func resolveBenchEngine(t *testing.T) (*Engine, string) {
 // digests computed before and after a code change on the SAME store are comparable.
 func resolvedDigest(t *testing.T, e *Engine) (string, int, int, int) {
 	t.Helper()
-	h := sha256.New()
+	h := sha256.New() // hash.Hash.Write never returns an error.
 	rows, err := e.st.DB.Query(`SELECT edge_id, dst_node_id, CAST(ROUND(confidence,4) AS TEXT), method
 		FROM edge_candidates ORDER BY edge_id, dst_node_id, method`)
 	if err != nil {
@@ -60,13 +62,13 @@ func resolvedDigest(t *testing.T, e *Engine) (string, int, int, int) {
 	for rows.Next() {
 		var eid, dst, conf, method string
 		if err := rows.Scan(&eid, &dst, &conf, &method); err != nil {
-			rows.Close()
+			storetest.Close(t, rows)
 			t.Fatal(err)
 		}
-		fmt.Fprintf(h, "C\x1f%s\x1f%s\x1f%s\x1f%s\x1e", eid, dst, conf, method)
+		_, _ = fmt.Fprintf(h, "C\x1f%s\x1f%s\x1f%s\x1f%s\x1e", eid, dst, conf, method)
 		cands++
 	}
-	rows.Close()
+	storetest.Close(t, rows)
 
 	callResolved, nonCallResolved := 0, 0
 	rows, err = e.st.DB.Query(`SELECT id, kind, COALESCE(dst_node_id,'') FROM edges
@@ -77,10 +79,10 @@ func resolvedDigest(t *testing.T, e *Engine) (string, int, int, int) {
 	for rows.Next() {
 		var id, kind, dst string
 		if err := rows.Scan(&id, &kind, &dst); err != nil {
-			rows.Close()
+			storetest.Close(t, rows)
 			t.Fatal(err)
 		}
-		fmt.Fprintf(h, "E\x1f%s\x1f%s\x1f%s\x1e", id, kind, dst)
+		_, _ = fmt.Fprintf(h, "E\x1f%s\x1f%s\x1f%s\x1e", id, kind, dst)
 		if dst != "" {
 			if kind == "calls" {
 				callResolved++
@@ -89,7 +91,7 @@ func resolvedDigest(t *testing.T, e *Engine) (string, int, int, int) {
 			}
 		}
 	}
-	rows.Close()
+	storetest.Close(t, rows)
 	return hex.EncodeToString(h.Sum(nil)), cands, callResolved, nonCallResolved
 }
 

@@ -2,17 +2,27 @@ package graph
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+
+	"github.com/gerwim/recarto/internal/fileio"
 )
 
 // worktreeFiles is opened once for a scan. The implementation must reject
 // paths outside its directory even when the checkout changes during a read.
 type worktreeFiles interface {
-	read(name string, buf *bytes.Buffer) ([]byte, error)
+	open(name string) (sourceFile, int64, error)
 	Close() error
+}
+
+// Keep the checked descriptor open for every pass over this version.
+type sourceFile interface {
+	io.ReaderAt
+	io.Closer
 }
 
 type portableWorktree struct{ *os.Root }
@@ -25,28 +35,12 @@ func openPortableWorktree(dir string) (worktreeFiles, error) {
 	return portableWorktree{root}, nil
 }
 
-func (root portableWorktree) read(name string, buf *bytes.Buffer) ([]byte, error) {
-	// Skip links and check for special files before opening a possible FIFO.
-	info, err := root.Lstat(name)
+func (root portableWorktree) open(name string) (sourceFile, int64, error) {
+	f, info, err := fileio.OpenPath(root.Root, name)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
-	}
-	f, err := root.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	info, err = f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
-	}
-	return readSourceBytes(f, info.Size(), buf)
+	return f, info.Size(), nil
 }
 
 func readSourceFile(worktree, path string) ([]byte, error) {
@@ -60,20 +54,52 @@ func readSourceFile(worktree, path string) ([]byte, error) {
 
 // A worker can reuse its buffer once it has copied any matching passages.
 func readRegular(root worktreeFiles, rel string, buf *bytes.Buffer) ([]byte, error) {
-	name := filepath.FromSlash(rel)
-	if !fs.ValidPath(rel) || !filepath.IsLocal(name) {
-		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
-	}
-	return root.read(name, buf)
-}
-
-func readSourceBytes(f io.Reader, size int64, buf *bytes.Buffer) ([]byte, error) {
-	buf.Reset()
-	// Leave room for ReadFrom to check EOF without growing a second time.
-	// Don't trust a huge or sparse file's advertised size for allocation.
-	buf.Grow(int(min(size, 1<<20)) + bytes.MinRead)
-	if _, err := buf.ReadFrom(f); err != nil {
+	f, size, err := openRegular(root, rel)
+	if err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	defer func() { _ = f.Close() }()
+	return readSourceBytes(f, size, buf)
+}
+
+func openRegular(root worktreeFiles, rel string) (sourceFile, int64, error) {
+	name := filepath.FromSlash(rel)
+	if !fs.ValidPath(rel) || !filepath.IsLocal(name) {
+		return nil, 0, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
+	}
+	return root.open(name)
+}
+
+var errFileGrew = errors.New("source file grew while reading")
+
+// Probe one byte past the advertised size. A concurrent append must not
+// turn a small read into an unbounded allocation or a partial search.
+func readSourceBytes(f io.ReaderAt, size int64, buf *bytes.Buffer) ([]byte, error) {
+	if size < 0 || size >= math.MaxInt {
+		return nil, io.ErrShortBuffer
+	}
+	buf.Reset()
+	var data []byte
+	if size <= 1<<20 {
+		buf.Grow(int(size) + 1)
+		data = buf.AvailableBuffer()[:int(size)+1]
+		n, err := f.ReadAt(data, 0)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		data = data[:n]
+	} else {
+		// Avoid allocating a large or sparse file's advertised size up front.
+		if _, err := buf.ReadFrom(io.NewSectionReader(f, 0, size+1)); err != nil {
+			return nil, err
+		}
+		data = buf.Bytes()
+	}
+	switch {
+	case int64(len(data)) < size:
+		return nil, io.ErrUnexpectedEOF
+	case int64(len(data)) > size:
+		return nil, errFileGrew
+	}
+	return data, nil
 }

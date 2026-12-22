@@ -32,7 +32,7 @@ func TestExcerptUTF8AndFit(t *testing.T) {
 		t.Errorf("excerpt = %q", short)
 	}
 	for budget := 1; budget <= len(text); budget++ {
-		got := fitMemory(text, "resume writer", func(s string) bool { return len(s) <= budget })
+		got := fitMemory(text, "resume writer", budget, func(s string) bool { return len(s) <= budget })
 		if len(got) > budget || !utf8.ValidString(got) {
 			t.Fatalf("budget %d, got %q", budget, got)
 		}

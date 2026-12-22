@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/gerwim/recarto/internal/ledger"
 )
 
 const defaultSnippetBudget = 2000
@@ -22,6 +24,17 @@ func (out *GetCodeSnippetOutput) fitSnippet(in GetCodeSnippetInput, budget int) 
 	}
 	if len(in.Symbols) > 0 {
 		before := len(out.Snippets)
+		// JSON cannot shorten source text. Exclude an oversized suffix
+		// before serializing any bodies, preserving the original order.
+		left := ledger.ByteLimit(budget)
+		for i, item := range out.Snippets {
+			if len(item.Snippet) > left {
+				out.Snippets = out.Snippets[:i]
+				out.Skipped = in.Symbols[i:]
+				break
+			}
+			left -= len(item.Snippet)
+		}
 		out.Truncated = len(out.Skipped) > 0
 		for measureBudget(out, &out.BudgetUsed) > budget {
 			n := len(out.Snippets)
@@ -44,7 +57,15 @@ func (out *GetCodeSnippetOutput) fitSnippet(in GetCodeSnippetInput, budget int) 
 // cannot accidentally stitch two versions of an edited function together.
 func (out *GetCodeSnippetOutput) bodyVersion() string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%s", out.Repo, out.Path, out.QualifiedName, out.StartLine, out.Snippet)
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00", out.Repo, out.Path, out.QualifiedName, out.StartLine)
+	// A continuation may refer to a megabyte-long generated function.
+	// Keep the cursor format stable and bound the string-to-byte copy.
+	buf := make([]byte, min(len(out.Snippet), 16<<10))
+	for rest := out.Snippet; len(rest) > 0; {
+		n := copy(buf, rest)
+		_, _ = h.Write(buf[:n])
+		rest = rest[n:]
+	}
 	return fmt.Sprintf("%x", h.Sum(nil)[:8])
 }
 
@@ -60,7 +81,8 @@ func (out *GetCodeSnippetOutput) fitBody(cursor string, budget int, explicit boo
 		offset = n
 		out.Snippet = out.Snippet[n:]
 	}
-	if measureBudget(out, &out.BudgetUsed) <= budget {
+	maxBytes := ledger.ByteLimit(budget)
+	if len(out.Snippet) <= maxBytes && measureBudget(out, &out.BudgetUsed) <= budget {
 		if !explicit {
 			out.BudgetUsed = 0
 		}
@@ -75,7 +97,7 @@ func (out *GetCodeSnippetOutput) fitBody(cursor string, budget int, explicit boo
 		out.NextCursor = version + ":" + strconv.Itoa(offset+len(body))
 		return measureBudget(out, &out.BudgetUsed) <= budget
 	}
-	body := fitText(out.Snippet, fits)
+	body := fitText(out.Snippet, maxBytes, fits)
 	if body == "" || !fits(body) {
 		return fmt.Errorf("raise token_budget to fit snippet metadata")
 	}

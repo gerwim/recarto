@@ -54,18 +54,12 @@ func scanContent(ctx context.Context, root worktreeFiles, paths []string, matche
 			var buf bytes.Buffer
 			remaining := opts.Offset + min(opts.Limit, math.MaxInt-opts.Offset)
 			for i := stripe; i < len(paths) && ctx.Err() == nil; i += workers {
-				content, err := readRegular(root, paths[i], &buf)
+				scan, err := scanFile(ctx, root, matcher, paths[i], min(opts.MaxPerFile, remaining), opts.NoSymbols, &buf)
 				if err != nil {
-					// Git can list a tracked deletion, a submodule or a
-					// symlink. Report unexpected I/O errors separately.
 					results[i].unreadable = !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrInvalid) &&
 						!errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, syscall.ELOOP)
 					continue
 				}
-				if looksBinary(content) || !matcher.possible(content) {
-					continue
-				}
-				scan := scanLines(ctx, matcher, paths[i], content, min(opts.MaxPerFile, remaining), opts.NoSymbols)
 				results[i] = scan
 				remaining -= len(scan.hits)
 			}
@@ -77,6 +71,26 @@ func scanContent(ctx context.Context, root worktreeFiles, paths []string, matche
 
 // Regex anchors apply to the text of one logical line. Keep byte offsets
 // in the original file, including both bytes of CRLF terminators.
+// Small files stay in a reusable worker buffer. Large files share the
+// same checked descriptor while scanning and fetching excerpts.
+const streamThreshold = 512 << 10
+
+func scanFile(ctx context.Context, root worktreeFiles, matcher lineMatcher, path string, keep int, noSymbols bool, buf *bytes.Buffer) (fileScan, error) {
+	f, size, err := openRegular(root, path)
+	if err != nil {
+		return fileScan{}, err
+	}
+	defer func() { _ = f.Close() }()
+	if size > streamThreshold {
+		return scanStream(ctx, f, size, matcher, path, keep, noSymbols)
+	}
+	content, err := readSourceBytes(f, size, buf)
+	if err != nil || looksBinary(content) || !matcher.possible(content) {
+		return fileScan{}, err
+	}
+	return scanLines(ctx, matcher, path, content, keep, noSymbols), nil
+}
+
 func scanLines(ctx context.Context, matcher lineMatcher, path string, content []byte, keep int, noSymbols bool) fileScan {
 	var scan fileScan
 	var hash string

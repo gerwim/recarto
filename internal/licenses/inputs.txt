@@ -125,6 +125,7 @@ import darwin/arm64 github.com/tree-sitter/tree-sitter-ruby/bindings/go
 import darwin/arm64 github.com/tree-sitter/tree-sitter-rust/bindings/go
 import darwin/arm64 github.com/tree-sitter/tree-sitter-scala/bindings/go
 import darwin/arm64 github.com/tree-sitter/tree-sitter-typescript/bindings/go
+import darwin/arm64 golang.org/x/mod/modfile
 import darwin/arm64 golang.org/x/mod/semver
 import darwin/arm64 golang.org/x/sys/cpu
 import darwin/arm64 golang.org/x/sys/unix
@@ -175,6 +176,7 @@ import linux/amd64 github.com/tree-sitter/tree-sitter-ruby/bindings/go
 import linux/amd64 github.com/tree-sitter/tree-sitter-rust/bindings/go
 import linux/amd64 github.com/tree-sitter/tree-sitter-scala/bindings/go
 import linux/amd64 github.com/tree-sitter/tree-sitter-typescript/bindings/go
+import linux/amd64 golang.org/x/mod/modfile
 import linux/amd64 golang.org/x/mod/semver
 import linux/amd64 golang.org/x/sys/cpu
 import linux/amd64 golang.org/x/sys/unix
@@ -225,6 +227,7 @@ import windows/amd64 github.com/tree-sitter/tree-sitter-ruby/bindings/go
 import windows/amd64 github.com/tree-sitter/tree-sitter-rust/bindings/go
 import windows/amd64 github.com/tree-sitter/tree-sitter-scala/bindings/go
 import windows/amd64 github.com/tree-sitter/tree-sitter-typescript/bindings/go
+import windows/amd64 golang.org/x/mod/modfile
 import windows/amd64 golang.org/x/mod/semver
 import windows/amd64 golang.org/x/sys/cpu
 import windows/amd64 golang.org/x/sys/windows

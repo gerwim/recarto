@@ -38,48 +38,54 @@ func taskApp(t *testing.T) *app.App {
 	return a
 }
 
-func TestTaskContextAndImpactOverMCP(t *testing.T) {
-	a := taskApp(t)
-	ctx := context.Background()
-	cs := connect(t, a)
-	call := func(name string, args map[string]any, out any) {
-		t.Helper()
-		result, err := cs.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if result.IsError {
-			t.Fatalf("%s: %s", name, resultText(result))
-		}
-		if len(result.Content) != 1 || result.StructuredContent == nil {
-			t.Fatalf("expected one compatible text result and structured content: %+v", result)
-		}
-		raw, err := json.Marshal(result.StructuredContent)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(raw, out); err != nil {
-			t.Fatal(err)
-		}
-		if !json.Valid([]byte(result.Content[0].(*sdk.TextContent).Text)) {
-			t.Fatal("invalid text fallback")
-		}
+func callTaskTool(t *testing.T, cs *sdk.ClientSession, name string, args map[string]any, out any) {
+	t.Helper()
+	result, err := cs.CallTool(t.Context(), &sdk.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if result.IsError {
+		t.Fatalf("%s: %s", name, resultText(result))
+	}
+	if len(result.Content) != 1 || result.StructuredContent == nil {
+		t.Fatalf("expected one compatible text result and structured content: %+v", result)
+	}
+	raw, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid([]byte(result.Content[0].(*sdk.TextContent).Text)) {
+		t.Fatal("invalid text fallback")
+	}
+}
+
+func TestTaskContextAndImpactOverMCP(t *testing.T) {
+	cs := connect(t, taskApp(t))
+
 	var got TaskContextOutput
-	call("get_task_context", map[string]any{"task": "Fix CheckoutOrder", "token_budget": 300}, &got)
+	callTaskTool(t, cs, "get_task_context", map[string]any{"task": "Fix CheckoutOrder", "token_budget": 300}, &got)
 	checkBudget(t, got, got.BudgetUsed, 300)
 	if len(got.Symbols) != 1 || got.Symbols[0].Snippet != "" || got.Symbols[0].Symbol != "CheckoutOrder" || len(got.Tests) != 1 || got.Tests[0].Symbol != "TestPurchase" || len(got.Memories) != 1 || got.Memories[0].Kind != "bug" || !strings.Contains(got.Memories[0].Fix, "idempotency") {
 		t.Fatalf("missing context: %+v", got)
 	}
 	var withBody TaskContextOutput
-	call("get_task_context", map[string]any{"task": "Fix CheckoutOrder", "include_snippet": true}, &withBody)
+	callTaskTool(t, cs, "get_task_context", map[string]any{"task": "Fix CheckoutOrder", "include_snippet": true}, &withBody)
 	checkBudget(t, withBody, withBody.BudgetUsed, 550)
 	if len(withBody.Symbols) != 1 || withBody.Symbols[0].Snippet != "func CheckoutOrder() int { return 1 }" ||
 		len(withBody.Tests) != 1 || len(withBody.Memories) != 1 || withBody.Memories[0].Excerpt != "" || withBody.Memories[0].Fix != "Use an idempotency key" {
 		t.Fatalf("expected one complete targeted answer: %+v", withBody)
 	}
+	var callers TaskContextOutput
+	callTaskTool(t, cs, "get_task_context", map[string]any{"task": "Who calls CheckoutOrder?"}, &callers)
+	checkBudget(t, callers, callers.BudgetUsed, 550)
+	if len(callers.Calls) != 1 || callers.Calls[0].Caller != "Purchase" || callers.Calls[0].Callee != "CheckoutOrder" || len(callers.Memories) != 1 {
+		t.Errorf("missing direct call or related fix: %+v", callers)
+	}
 	var impact AnalyzeImpactOutput
-	call("analyze_impact", map[string]any{"symbol": got.Symbols[0].Symbol}, &impact)
+	callTaskTool(t, cs, "analyze_impact", map[string]any{"symbol": got.Symbols[0].Symbol}, &impact)
 	checkBudget(t, impact, impact.BudgetUsed, 800)
 	if !impact.Found || len(impact.Uses) != 1 || impact.Uses[0].Symbol != "Purchase" || len(impact.Tests) != 1 || impact.Tests[0].Via != "Purchase" || impact.Tests[0].Depth != 2 {
 		t.Fatalf("impact: %+v", impact)
@@ -440,5 +446,43 @@ func TestBugDiagnosisIsSearchableWithoutChangingTheError(t *testing.T) {
 	got, err := getMemory(ctx, a, GetMemoryInput{ID: bug.ID})
 	if err != nil || !got.Found || got.Memory.Title != symptom || got.Memory.Body != symptom || got.Memory.RootCause != diagnosis {
 		t.Fatalf("stored record = %+v, %v", got.Memory, err)
+	}
+}
+
+func TestTaskRanksTheQuestionWhenAnIdentifierIsMissing(t *testing.T) {
+	a := taskApp(t)
+	indexBudgetFile(t, a, `package shop
+func RenewPaymentToken() {}
+func OpenInventory() {}
+func CloudReceipt() {}
+`)
+	for _, tc := range []struct{ task, want string }{
+		{"Which function renews a payment token for OpenCloud?", "RenewPaymentToken"},
+		{"Which lunar radar does OpenCloud use to predict eclipses?", ""},
+	} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: tc.task})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" && len(got.Symbols) > 0 || tc.want != "" && (len(got.Symbols) == 0 || got.Symbols[0].Symbol != tc.want) {
+			t.Errorf("%q got %+v, want %q", tc.task, got.Symbols, tc.want)
+		}
+	}
+}
+
+func TestTaskDefinitionOnlyAddsTestsWhenRequested(t *testing.T) {
+	a := taskApp(t)
+	for _, input := range []struct {
+		task  string
+		tests int
+	}{
+		{"Where is Purchase defined?", 0},
+		{"Show the definition of Purchase. Include tests.", 1},
+		{"Fix Purchase()", 1},
+	} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: input.task, IncludeSnippet: true})
+		if err != nil || len(got.Symbols) != 1 || got.Symbols[0].Symbol != "Purchase" || !strings.Contains(got.Symbols[0].Snippet, "CheckoutOrder()") || len(got.Tests) != input.tests {
+			t.Errorf("%q: got %+v, %v", input.task, got, err)
+		}
 	}
 }

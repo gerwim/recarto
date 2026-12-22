@@ -41,10 +41,10 @@ func taskExcerpt(text, hint string) string {
 // JSON escapes can make equally long passages cost different amounts.
 // Compute the available space with the real envelope and recheck after
 // moving the start. Keep a prefix for very small budgets.
-func fitMemory(text, hint string, fits func(string) bool) string {
-	prefix := fitText(text, fits)
+func fitMemory(text, hint string, maxBytes int, fits func(string) bool) string {
+	prefix := fitText(text, maxBytes, fits)
 	if snippet := passage(text, hint, len(prefix)); len(snippet) < len(text) {
-		if fitted := fitText(snippet, func(part string) bool { return fits(excerptMarker + part) }); fitted != "" {
+		if fitted := fitText(snippet, maxBytes, func(part string) bool { return fits(excerptMarker + part) }); fitted != "" {
 			return excerptMarker + fitted
 		}
 	}
@@ -94,7 +94,7 @@ func passage(text, hint string, width int) string {
 func bestTerms(text, hint string, width int) (lo, hi int) {
 	const maxTerms = 24
 	query := make(map[string]int)
-	for _, raw := range terms.Words(hint) {
+	for _, raw := range terms.Words(terms.Focus(hint)) {
 		word := terms.Fold(raw)
 		if len(word) < 2 || terms.IsPromptWord(word) {
 			continue

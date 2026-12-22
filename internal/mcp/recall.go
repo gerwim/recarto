@@ -6,6 +6,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
+	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
 )
 
@@ -116,11 +117,12 @@ func recallMemory(ctx context.Context, a *app.App, in RecallMemoryInput) (Recall
 		v := r.view()
 		out.Memories = append(out.Memories, v)
 		out.Count++
-		if measureBudget(&out, &out.BudgetUsed) > cap {
+		maxBytes := ledger.ByteLimit(cap)
+		if len(v.Body) > maxBytes || measureBudget(&out, &out.BudgetUsed) > cap {
 			out.Truncated = true
 			if out.Count == 1 {
 				out.Memories[0].BodyTruncated = true
-				out.Memories[0].Body = fitMemory(v.Body, in.TaskHint, func(prefix string) bool {
+				out.Memories[0].Body = fitMemory(v.Body, in.TaskHint, maxBytes, func(prefix string) bool {
 					out.Memories[0].Body = prefix
 					return measureBudget(&out, &out.BudgetUsed) <= cap
 				})

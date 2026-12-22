@@ -178,9 +178,15 @@ func graphCallersCallees(ctx context.Context, a *app.App, w io.Writer, wt, sub s
 		dir = "callers"
 	}
 	sym := rest[0]
-	chains, suggestions, err := a.Graph.TraceCallPathFiltered(ctx, wt, sym, dir, 4, 0)
+	trace, err := a.Graph.TraceCallPath(ctx, wt, sym, dir, 4, 0)
+	chains, suggestions := trace.Chains, trace.Suggestions
 	if err != nil {
 		return err
+	}
+	if trace.Truncated {
+		if _, err := fmt.Fprintln(w, "… trace truncated. Use a qualified symbol to narrow the results."); err != nil {
+			return err
+		}
 	}
 	if len(chains) == 0 {
 		fmt.Fprintf(w, "(no symbol named %q)\n", sym)
@@ -213,7 +219,7 @@ func graphCallersCallees(ctx context.Context, a *app.App, w io.Writer, wt, sub s
 		if dir == "callers" && len(ch) >= 2 {
 			anyCaller = true
 			for _, n := range ch[1:] {
-				if !graph.IsTestPath(n.Path) {
+				if !n.IsTest {
 					allTest = false
 				}
 			}
@@ -249,7 +255,7 @@ func formatChainParts(ch []graph.CallNode, reverse bool) []string {
 		if n.Receiver != "" {
 			label += " recv:" + n.Receiver
 		}
-		if graph.IsTestPath(n.Path) {
+		if n.IsTest {
 			label += " [test]"
 		}
 		parts[i] = label
@@ -316,9 +322,13 @@ func graphImpls(ctx context.Context, a *app.App, w io.Writer, wt, sub string, re
 		return err
 	}
 	for _, r := range rels {
+		name := r.QualifiedName
+		if name == "" {
+			name = r.Name
+		}
 		if r.NodeID == "" {
 			// A base type can live in an SDK or an unindexed dependency.
-			if _, err := fmt.Fprintf(w, "• [unresolved] %s  (no indexed definition)\n", r.Name); err != nil {
+			if _, err := fmt.Fprintf(w, "• [unresolved] %s  (no indexed definition)\n", name); err != nil {
 				return err
 			}
 			continue
@@ -327,9 +337,13 @@ func graphImpls(ctx context.Context, a *app.App, w io.Writer, wt, sub string, re
 		if r.Line > 0 {
 			loc = fmt.Sprintf("%s:%d", r.Path, r.Line)
 		}
-		name := r.QualifiedName
-		if name == "" {
-			name = r.Name
+		switch r.Match {
+		case "pointer_methods":
+			loc += "  (pointer method set)"
+		case "methods":
+			loc += "  (value method set)"
+		case "name":
+			loc += "  (base matched by name only)"
 		}
 		if _, err := fmt.Fprintf(w, "• [%s] %s  %s\n", r.Kind, name, loc); err != nil {
 			return err

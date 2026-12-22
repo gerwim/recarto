@@ -619,7 +619,7 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 	// Absorb a teammate's committed memory snapshot when it changed (best-effort).
 	if a.Features.On(features.TeamSnapshot) {
 		for _, rc := range repos {
-			_, _ = snapshot.SyncOnSessionStart(ctx, rc.Engine, rc.Store, rc.Git.Worktree)
+			_, _ = snapshot.SyncOnSessionStart(ctx, rc.Engine, rc.Git.Worktree)
 		}
 	}
 
@@ -649,7 +649,7 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 	// recalls stamp the freshly-advanced epoch. Never blocks the agent.
 	if a.Features.On(features.AutoCompact) {
 		for _, rc := range repos {
-			_, _ = rc.Engine.Compact(ctx, memory.CompactOptions{})
+			_, _ = rc.Engine.Compact(ctx, memory.CompactOptions{SyncEnabled: rc.Sync != nil})
 		}
 	}
 }

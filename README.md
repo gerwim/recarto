@@ -286,6 +286,9 @@ the relevant definition, tests and a previous fix in a single call. Use
 
 ```sh
 recarto graph context 'Where do we retry a failed payment?' --include-snippet
+recarto graph context 'Which classes implement IPaymentGateway?'
+recarto graph context 'Who calls Payment.Retry?'
+recarto graph context 'What does Payment.Retry call?'
 recarto graph search 'Which function removes expired reservations?'
 recarto graph search --lang=rust 'Worker::run'
 ```
@@ -294,9 +297,25 @@ An exact name takes priority, including qualified names such as `Worker.run`.
 If a task names a source file, Recarto can rank definitions inside it. When
 several definitions tie for the requested name, `get_task_context` returns
 alternatives with versioned references. Pass the chosen `ref` as the `symbol`
-argument of `get_code_snippet`.
+argument of `get_code_snippet`, `trace_call_path`, `find_implementations` or
+`analyze_impact`.
 
-For questions, Recarto searches names, declarations, paths and nearby
+For an explicit call question about one symbol, task context returns up to
+four direct calls in place of indirect test suggestions. Each row names the
+caller and callee and points to the call site in the caller. A question
+like `Which tests call Payment.Retry?` filters to test callers before taking
+the first four results. Only medium and high confidence bindings appear.
+Use `trace_call_path` for longer chains and weaker candidates, or
+`analyze_impact` for tests that exercise the code indirectly.
+
+For `Where is X defined?` Recarto looks for the declaration. For
+`What implements X?` or `What does X extend?` it follows direct type
+relationships. Use `find_implementations` for a larger page or to select
+a specific type by `ref`. A response with `match=name` has an unresolved base.
+For Go, `match=methods` means `T` implements the interface and
+`match=pointer_methods` means it requires `*T`. See the [language coverage limits](docs/languages.md).
+
+For behavior questions, Recarto searches names, declarations, paths and nearby
 documentation. It ranks candidates by how well they cover the request and
 how closely their meaning matches it. This runs locally and adds no
 per-symbol vector index. Only an explicit search uses your question for
@@ -577,15 +596,19 @@ integrity check can take minutes on a large store; `recarto doctor --quick` runs
 faster quick check instead. On Windows it warns when the Claude Code on PATH is too old
 for Recarto's hooks.
 
-**Is it doing useful work?** Run `recarto status` after a few agent sessions and watch
-the lifetime ledger counters:
+Run `recarto status` after a few sessions to see how agents use Recarto.
+The counters are cumulative for the local store.
 
-- `memories_recalled` climbing while `recall_misses` stays low → recall is hitting.
-- `recall_tokens_injected` → how much context is injected at session start.
-- `reads` / `repeated_reads_blocked` → the just-in-time bug/read surfacing is firing.
-- `graph_index_runs` → how often a worktree was indexed; a session start in an unchanged worktree adds none.
-- `live tokens N / 250000` → how full the live-set budget is (compaction prunes as it
-  approaches the cap).
+- `memories_recalled` counts delivered memories. `recall_misses` counts requests
+  with no delivered memory. Neither measures whether the advice was correct.
+- `recall_tokens_injected` estimates the text delivered by memory recall.
+- `reads` and `repeated_reads_blocked` track reads and duplicate notices.
+- `graph_index_runs` counts indexing runs. `graph_queries` tracks graph lookups.
+- `graph_tokens_saved` estimates how much source text was omitted when an agent
+  received a snippet instead of reading its whole file. A batch counts each
+  file once. Paging counts the whole definition once on the first page.
+  This estimate excludes tool metadata, prompts and model responses.
+- `live tokens N / 250000` shows how full the active memory budget is.
 
 **Is it fast?** Recarto has no built-in timing, so measure the two heavy operations —
 the graph index and recall — directly. Hooks are exit-0 CLI calls, so their latency is
@@ -640,7 +663,7 @@ Measure-Command { recarto recall "auth flow" }
   Rust, Go, C#, F#, Java, C++, Python, TypeScript, TSX, Vue and Svelte.
   Run `recarto graph languages` anywhere to list them. See
   [language coverage](docs/languages.md) for examples and limitations.
-- **Upgrading.** Schema 33 rebuilds each worktree's derived code graph once on
+- **Upgrading.** Schema 39 rebuilds each worktree's derived code graph once on
   next use. Saved memories, bugs and todos are preserved. Run `recarto index`
   in a checkout to do the rebuild ahead of its first query.
 

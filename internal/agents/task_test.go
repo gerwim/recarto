@@ -7,16 +7,18 @@ import (
 	"testing"
 
 	"github.com/gerwim/recarto/internal/features"
+	"github.com/gerwim/recarto/internal/graph"
 )
 
 func TestTaskClues(t *testing.T) {
-	names, files := TaskClues("Fix CheckoutClient and CheckoutClient. See src/lib.rs, Calc::add_one, getUser() and `flush`.")
+	clues := graph.ParseTask("Fix CheckoutClient and CheckoutClient. See src/lib.rs, Calc::add_one, getUser() and `flush`.")
+	names, files := clues.Names, clues.Files
 	if !slices.Equal(names, []string{"CheckoutClient", "Calc.add_one", "getUser", "flush"}) ||
 		!slices.Equal(files, []string{"src/lib.rs"}) {
 		t.Fatalf("names %q files %q", names, files)
 	}
 	for _, prompt := range []string{
-		"Thanks, keep going.", "", "/clear FooBar", "why does the server crash?", "../outside.go",
+		"Thanks, keep going.", "Explain `the ticket lifecycle`.", "", "/clear FooBar", "why does the server crash?", "../outside.go",
 		"Fix FooBar " + strings.Repeat("x", maxPromptBytes),
 		"Fix FooBar using https://person:veryprivatepass123@internal.corp",
 	} {
@@ -27,7 +29,8 @@ func TestTaskClues(t *testing.T) {
 }
 
 func TestTaskCluesDistinguishFilesAndCalls(t *testing.T) {
-	names, files := TaskClues(`Check Worker.Go(), Clock::go and w::rs. Compare .\src\server.go:3 and src/server.go.`)
+	clues := graph.ParseTask(`Check Worker.Go(), Clock::go and w::rs. Compare .\src\server.go:3 and src/server.go.`)
+	names, files := clues.Names, clues.Files
 	if !slices.Equal(names, []string{"Worker.Go", "Clock.go", "w.rs"}) || !slices.Equal(files, []string{"src/server.go"}) {
 		t.Fatalf("names %q files %q", names, files)
 	}
@@ -95,6 +98,27 @@ func TestTaskHintUsesLiteralSuffixAndFile(t *testing.T) {
 	} {
 		got, err := Handle(context.Background(), a, Event{Kind: KindTaskContext, Prompt: tc.prompt})
 		if err != nil || !strings.Contains(got.Context, tc.want) || strings.Contains(got.Context, tc.absent) {
+			t.Errorf("%s: %q, %v", tc.prompt, got.Context, err)
+		}
+	}
+}
+
+func TestTaskTypeHintShowsOnlyResolvedResults(t *testing.T) {
+	a := newTestApp(t, "main")
+	ctx := t.Context()
+	src := []byte("interface Reporter {}\nclass Sender : Reporter {}\nclass Unknown : ExternalReporter {}\n")
+	if err := a.Graph.ReindexFileIncremental(ctx, a.Git.Worktree, "report.cs", src, 2, int64(len(src))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ prompt, want string }{
+		{"Where is Reporter defined?", "Reporter  report.cs:1"},
+		{"Which classes implement Reporter?", "Sender  report.cs:2"},
+		{"What does Sender implement?", "Reporter  report.cs:1"},
+		{"Which classes implement ExternalReporter?", ""},
+		{"What does Unknown extend?", ""},
+	} {
+		got, err := Handle(ctx, a, Event{Kind: KindTaskContext, Prompt: tc.prompt})
+		if err != nil || tc.want == "" && got.Context != "" || !strings.Contains(got.Context, tc.want) {
 			t.Errorf("%s: %q, %v", tc.prompt, got.Context, err)
 		}
 	}

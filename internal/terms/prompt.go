@@ -12,17 +12,19 @@ var queryStopwords = map[string]bool{
 	"when": true, "where": true, "who": true, "a's": true, "per": true,
 }
 
-var promptWords = func() map[string]bool {
-	m := map[string]bool{}
-	for _, word := range strings.Fields(`about actually after again against all already also am another any because been before being both but
+var promptWords = vocabulary(`about actually after again against all already also am another any because been before being both but
 		class code component could currently did doing done during each enough even every file files find function
 		give had has have haven having help here if just let lets like many me method might more much my need one other our over particular
 		please re routine same should show some still tell than there these they thing those
-		through too tool up us using via was we were while why will would you your`) {
+		through too tool up us using via was we were while why will would you your`)
+
+func vocabulary(words string) map[string]bool {
+	m := map[string]bool{}
+	for word := range strings.FieldsSeq(words) {
 		m[word] = true
 	}
 	return m
-}()
+}
 
 // IsStopword reports common function words in lowercase query text.
 func IsStopword(word string) bool { return queryStopwords[word] }

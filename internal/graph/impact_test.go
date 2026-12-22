@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -59,5 +60,84 @@ func TestImpactRustUnitTest(t *testing.T) {
 	got, err := e.Impact(ctx, wt, "", "persist_value", 2)
 	if err != nil || len(got.Tests) != 1 || got.Tests[0].Symbol != "tests.persists" {
 		t.Fatalf("inline test: %+v %v", got, err)
+	}
+}
+
+func impactFanout(t testing.TB, callers, repeats int) (*Engine, string) {
+	t.Helper()
+	e, wt := newTestEngine(t), t.TempDir()
+	var src strings.Builder
+	src.WriteString("package pay\nfunc Settle() {}\n")
+	for i := range callers {
+		fmt.Fprintf(&src, "func Update%04d() { %s }\n", i, strings.Repeat("Settle();", repeats))
+	}
+	for file, code := range map[string]string{
+		"a.go":      src.String(),
+		"z_test.go": "package pay\nfunc TestSettle(){ Settle() }\n",
+	} {
+		if err := e.IndexFile(t.Context(), wt, file, []byte(code), 1, int64(len(code))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Resolve(t.Context(), wt, noopProgress{}); err != nil {
+		t.Fatal(err)
+	}
+	return e, wt
+}
+
+func TestImpactLimitsDistinctCallersAndReservesTests(t *testing.T) {
+	for _, tc := range []struct{ callers, repeats int }{
+		{2, impactRowLimit + 1},
+		{impactRowLimit, 1},
+		{impactRowLimit + 1, 1},
+	} {
+		e, wt := impactFanout(t, tc.callers, tc.repeats)
+		got, err := e.Impact(t.Context(), wt, "", "Settle", 1)
+		if err != nil || len(got.Uses) != min(tc.callers, impactRowLimit) || len(got.Tests) != 1 || got.Tests[0].Symbol != "TestSettle" || got.Truncated != (tc.callers > impactRowLimit) {
+			t.Errorf("%d callers, %d repetitions: %d uses, %d tests, truncated=%t, err=%v", tc.callers, tc.repeats, len(got.Uses), len(got.Tests), got.Truncated, err)
+		}
+	}
+}
+
+func TestImpactFollowsStrongerPathAfterWeakDirectHit(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{"run.go": []byte(`package main
+func Target() {}
+func Adapter() { Target() }
+func Runner() {
+ Target()
+ Adapter()
+}
+func Launch() { Runner() }
+`)})
+	// A name collision is a weaker explanation than a resolved path.
+	if _, err := e.st.DB.Exec("UPDATE edge_candidates SET confidence=CASE WHEN edge_id IN (SELECT id FROM edges WHERE line=5) THEN .2 ELSE .95 END"); err != nil {
+		t.Fatal(err)
+	}
+	direct, err := e.Impact(t.Context(), wt, "", "Target", 1)
+	if err != nil || len(direct.Uses) != 2 || direct.Uses[1].Symbol != "Runner" || direct.Uses[1].Confidence != "low" {
+		t.Fatalf("direct: %+v %v", direct.Uses, err)
+	}
+	got, err := e.Impact(t.Context(), wt, "", "Target", 3)
+	if err != nil || len(got.Uses) != 3 || got.Uses[1].Symbol != "Runner" || got.Uses[1].Via != "Adapter" || got.Uses[1].Confidence != "high" || got.Uses[1].Line != 6 || got.Uses[2].Symbol != "Launch" || got.Uses[2].Depth != 3 {
+		t.Fatalf("transitive: %+v %v", got.Uses, err)
+	}
+}
+
+func BenchmarkImpactCallers(b *testing.B) {
+	for _, tc := range []struct {
+		name             string
+		callers, repeats int
+	}{
+		{"small", 8, 1}, {"duplicates", 8, 100}, {"wide", 1024, 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			e, wt := impactFanout(b, tc.callers, tc.repeats)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := e.Impact(b.Context(), wt, "", "Settle", 1); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

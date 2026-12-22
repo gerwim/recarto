@@ -111,7 +111,10 @@ var nonCallTarget = `
      AND (ef.language <> 'rust' OR CASE edges.kind
           WHEN 'imports' THEN n.kind NOT IN ('impl','method')
           WHEN 'extends' THEN n.kind='trait'
-          WHEN 'references' THEN edges.syntax <> 'macro' OR (n.kind='macro' AND n.dispatch='')
+          WHEN 'references' THEN CASE edges.syntax
+               WHEN 'macro' THEN n.kind='macro' AND n.dispatch=''
+               WHEN 'negative_impl' THEN n.kind='trait'
+               ELSE 1 END
           WHEN 'annotates' THEN CASE WHEN edges.syntax='derive' THEN n.kind='trait' OR n.dispatch='derive'
                                     ELSE n.dispatch='attribute' END
           ELSE 1 END)

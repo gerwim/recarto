@@ -27,7 +27,7 @@ func (e *Engine) attributeBatch(ctx context.Context, worktree string, batch []co
 	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?),", len(batch)), ",")
 	rows, err := e.st.DB.QueryContext(ctx, `
 WITH hits(idx,path,hash,pos) AS (VALUES `+values+`)
-SELECT h.idx,n.qualified_name,n.kind
+SELECT h.idx,n.qualified_name,n.kind,n.is_test
   FROM hits h
   JOIN files f ON f.worktree=? AND f.path=h.path AND f.content_hash=h.hash
   JOIN nodes n ON n.file_id=f.id
@@ -42,12 +42,14 @@ SELECT h.idx,n.qualified_name,n.kind
 	for rows.Next() {
 		var i int
 		var name, kind string
-		if err := rows.Scan(&i, &name, &kind); err != nil {
+		var isTest bool
+		if err := rows.Scan(&i, &name, &kind, &isTest); err != nil {
 			return err
 		}
 		if i != last {
 			batch[i].Symbol = name
 			batch[i].Kind = kind
+			batch[i].isTest = isTest
 			last = i
 		}
 	}

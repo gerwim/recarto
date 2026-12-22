@@ -63,6 +63,25 @@ func memoryTaskFixture(t *testing.T) (*app.App, []memoryTaskCase) {
 
 func TestTaskMemoryRetrieval(t *testing.T) {
 	a, cases := memoryTaskFixture(t)
+	t.Run("short", func(t *testing.T) { evaluateTaskMemories(t, a, cases) })
+	t.Run("with instructions", func(t *testing.T) {
+		data, err := os.ReadFile("testdata/agent_requests.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		forms := strings.Split(strings.TrimSpace(string(data)), "\n")
+		for i := range cases {
+			form := strings.TrimSpace(forms[i%len(forms)])
+			if strings.Count(form, "{task}") != 1 {
+				t.Fatalf("invalid task template %q", form)
+			}
+			cases[i].task = strings.Replace(form, "{task}", cases[i].task, 1)
+		}
+		evaluateTaskMemories(t, a, cases)
+	})
+}
+
+func evaluateTaskMemories(t *testing.T, a *app.App, cases []memoryTaskCase) {
 	var first, found, positive, empty, negative, tokens, notes int
 	for _, q := range cases {
 		out, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: q.task})

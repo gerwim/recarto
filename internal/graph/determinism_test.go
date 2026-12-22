@@ -60,7 +60,8 @@ func TestQueryOutputsStableAcrossIndexOrder(t *testing.T) {
 		for _, r := range qres {
 			out = append(out, fmt.Sprintf("query %s %s:%d", r.QualifiedName, r.Path, r.Line))
 		}
-		chains, err := e.TraceCallPath(ctx, wt, "Helper", "callers", 3)
+		result, err := e.TraceCallPath(ctx, wt, "Helper", "callers", 3, 0)
+		chains := result.Chains
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -52,7 +52,7 @@ func (e *Engine) textEvidence(ctx context.Context, terms, ids []string, kind Kin
 	docs := make(map[string]textEvidence, len(ids))
 	const query = `SELECT id, search_text FROM memories
         WHERE status='active' AND (?='' OR kind=?) AND id IN (%s)`
-	err = e.queryIn(ctx, query, ids, func(rows *sql.Rows) error {
+	err = queryIn(ctx, e.st.DB, query, ids, func(rows *sql.Rows) error {
 		for rows.Next() {
 			var id, text string
 			if err := rows.Scan(&id, &text); err != nil {
@@ -92,7 +92,7 @@ func (e *Engine) idfWeights(ctx context.Context, terms []string) (map[string]flo
 		return nil, err
 	}
 	df := make(map[string]int, len(terms))
-	err := e.queryIn(ctx, `SELECT term, doc FROM memories_fts_vocab WHERE term IN (%s)`, terms, func(rows *sql.Rows) error {
+	err := queryIn(ctx, e.st.DB, `SELECT term, doc FROM memories_fts_vocab WHERE term IN (%s)`, terms, func(rows *sql.Rows) error {
 		for rows.Next() {
 			var term string
 			var count int

@@ -33,8 +33,9 @@ type SnippetCandidate struct {
 	QualifiedName string
 	Ref           string
 
-	startByte, endByte, endLine int
-	id, fileHash                string
+	startByte, endByte, endLine  int
+	id, fileHash, name, language string
+	isTest                       bool
 }
 
 const maxSnippetCandidates = 25
@@ -91,50 +92,52 @@ func (e *Engine) ReadSnippet(ctx context.Context, worktree, path, symbol string)
 // definitions is shared by snippets and impact analysis. A truncated set can
 // only be returned for disambiguation, never used as a complete root set.
 func definitions(ctx context.Context, db store.Conn, worktree, path, symbol string) ([]SnippetCandidate, bool, error) {
+	cands, more, err := definitionRows(ctx, db, worktree, path, symbol, maxSnippetCandidates)
+	if err != nil || more {
+		// A partial list cannot establish that all matches belong to one type.
+		return cands, more, err
+	}
+	return collapseOwnedConstructors(cands), false, nil
+}
+
+// definitionRows shares reference validation and exact-over-suffix precedence
+// across snippets, impact analysis and call traces. Traces can aggregate a
+// wider set of root definitions and retain individual constructors.
+func definitionRows(ctx context.Context, db store.Conn, worktree, path, symbol string, limit int) ([]SnippetCandidate, bool, error) {
 	symbol = canonicalSymbol(symbol)
 	cond, args := snippetMatch(path, symbol)
 	args = append([]any{symbol, worktree}, args...)
-	rows, err := db.QueryContext(ctx, `
+	var cands []SnippetCandidate
+	err := store.ReadRows(ctx, db, `
 SELECT f.path, n.start_line, n.kind, n.qualified_name, n.start_byte, n.end_byte,
-       n.end_line, f.content_hash, n.id, (n.qualified_name = ?) AS exact
+       n.end_line, f.content_hash, n.id, n.name, f.language, n.is_test, (n.qualified_name = ?) AS exact
   FROM nodes n JOIN files f ON f.id = n.file_id
  WHERE f.worktree = ? AND `+cond+`
- ORDER BY exact DESC, f.path, `+nodeOrderSQL+` LIMIT ?`, append(args, maxSnippetCandidates+1)...)
-	if err != nil {
-		return nil, false, err
-	}
-	var cands []SnippetCandidate
-	var qualified bool
-	for rows.Next() {
-		var c SnippetCandidate
-		var exact bool
-		if err := rows.Scan(&c.Path, &c.StartLine, &c.Kind, &c.QualifiedName, &c.startByte,
-			&c.endByte, &c.endLine, &c.fileHash, &c.id, &exact); err != nil {
-			rows.Close()
-			return nil, false, err
+ ORDER BY exact DESC, f.path, `+nodeOrderSQL+` LIMIT ?`, func(rows *sql.Rows) error {
+		var qualified bool
+		for rows.Next() {
+			var c SnippetCandidate
+			var exact bool
+			if err := rows.Scan(&c.Path, &c.StartLine, &c.Kind, &c.QualifiedName, &c.startByte,
+				&c.endByte, &c.endLine, &c.fileHash, &c.id, &c.name, &c.language, &c.isTest, &exact); err != nil {
+				return err
+			}
+			if qualified && !exact {
+				break
+			}
+			qualified = exact
+			c.Ref = symbolRef(c.id, c.fileHash)
+			cands = append(cands, c)
 		}
-		if qualified && !exact {
-			break // exact matches sort first and win over suffixes
-		}
-		qualified = exact
-		c.Ref = symbolRef(c.id, c.fileHash)
-		cands = append(cands, c)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+		return nil
+	}, append(args, limit+1)...)
+	if err != nil || len(cands) == 0 {
 		return nil, false, err
-	}
-	if len(cands) == 0 {
-		return nil, false, nil
 	}
 	if strings.HasPrefix(symbol, "ref:") && cands[0].Ref != symbol {
 		return nil, false, errors.New("graph: stale symbol reference, search again for the current definition")
 	}
-	// A partial list cannot establish that all matches belong to one type.
-	if len(cands) > maxSnippetCandidates {
-		return cands[:maxSnippetCandidates], true, nil
-	}
-	return collapseOwnedConstructors(cands), false, nil
+	return cands[:min(len(cands), limit)], len(cands) > limit, nil
 }
 
 // HasSymbol reports whether worktree's graph holds a symbol the read tools
@@ -156,18 +159,27 @@ func (e *Engine) HasSymbol(ctx context.Context, worktree, path, symbol string) (
 // dot, the end of its qualified name after a dot (Type.Method). Names compare
 // byte for byte, including case, underscores and percent signs.
 func literalSymbol(symbol string) (cond string, args []any) {
+	cond, args = declarationSymbol(symbol)
+	if lastDot(symbol) < 0 {
+		return cond, args
+	}
+	// Declarations with a dot in the name itself, notably C# namespaces,
+	// live in the smaller idx_nodes_dotted index.
+	suffix := "." + symbol
+	return "(" + cond + ` OR n.rowid IN (SELECT rowid FROM nodes WHERE instr(name,'.') > 0
+		AND substr(qualified_name, -length(?)) = ?))`, append(args, suffix, suffix)
+}
+
+// Graph construction appends the declared name to its qualifier. Seek by
+// the last path segment before checking a suffix. This covers type edges
+// without scanning every dotted namespace on each hierarchy lookup.
+func declarationSymbol(symbol string) (cond string, args []any) {
 	if dot := lastDot(symbol); dot >= 0 {
-		// buildFileGraph appends the declared name to its qualifier. Seek by
-		// the final segment first. Declarations with a dot in the name itself
-		// (notably C# namespaces) live in the small idx_nodes_dotted index.
 		suffix := "." + symbol
 		return `(n.name = ? OR n.qualified_name = ?
-			OR (n.name = ? AND substr(n.qualified_name, -length(?)) = ?)
-			OR n.rowid IN (SELECT rowid FROM nodes WHERE instr(name,'.') > 0
-				AND substr(qualified_name, -length(?)) = ?))`,
-			[]any{symbol, symbol, symbol[dot+1:], suffix, suffix, suffix, suffix}
+			OR (n.name = ? AND substr(n.qualified_name, -length(?)) = ?))`,
+			[]any{symbol, symbol, symbol[dot+1:], suffix, suffix}
 	}
-	// SQLite's length() stops at a NUL, so a "\x00" sentinel would not stay inert.
 	return `(n.name = ? OR n.qualified_name = ?)`, []any{symbol, symbol}
 }
 
@@ -275,7 +287,7 @@ func (e *Engine) readDefinitions(ctx context.Context, worktree string, cands []S
 		res.Snippet = b.String()
 	}
 	res.Usage = SnippetUsage{
-		ledger: e.led, path: first.Path, file: ledger.EstimateTokens(string(content)),
+		ledger: e.led, path: first.Path, file: ledger.EstimateTokensBytes(len(content)),
 		body: ledger.EstimateTokens(res.Snippet),
 	}
 	return res, nil
@@ -307,11 +319,20 @@ func RecordSnippets(ctx context.Context, delivered ...SnippetUsage) {
 		}
 		savings[key] -= u.body
 	}
+	// One transaction per store, regardless of the number of files.
+	totals := make(map[*ledger.Ledger]map[string]int64)
 	for key, saved := range savings {
-		if saved > 0 {
-			_ = key.ledger.Incr(ctx, "lifetime", "graph_tokens_saved", int64(saved))
+		if totals[key.ledger] == nil {
+			totals[key.ledger] = make(map[string]int64)
 		}
-		_ = key.ledger.Incr(ctx, "lifetime", "graph_queries", 1)
+		counts := totals[key.ledger]
+		counts["graph_queries"]++
+		if saved > 0 {
+			counts["graph_tokens_saved"] += int64(saved)
+		}
+	}
+	for l, counts := range totals {
+		_ = l.IncrBatch(ctx, "lifetime", counts)
 	}
 }
 

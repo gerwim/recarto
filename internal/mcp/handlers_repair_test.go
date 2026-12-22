@@ -10,6 +10,7 @@ import (
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // damageAfter overwrites every complete database page at or after off with a
@@ -23,7 +24,7 @@ func damageAfter(t *testing.T, path string, off int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer storetest.Close(t, f)
 	hdr := make([]byte, 100)
 	if _, err := f.ReadAt(hdr, 0); err != nil {
 		t.Fatal(err)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func moduleNamesOf(a Architecture) []string {
@@ -228,7 +229,7 @@ func TestArchitectureQueriesReadOnlyTheWorktree(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	for _, q := range []string{archNodesQuery, archEdgesQuery} {
-		for _, step := range explainPlan(t, st.DB, q, "/wt") {
+		for _, step := range storetest.Plan(t, st.DB, q, "/wt") {
 			if strings.HasPrefix(step, "SCAN") {
 				t.Errorf("plan of %q has a full scan: %q", q, step)
 			}

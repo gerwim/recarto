@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/parse"
 )
 
 func TestDocumentationVocabulary(t *testing.T) {
@@ -12,8 +14,6 @@ func TestDocumentationVocabulary(t *testing.T) {
 		{"rust", "/// Recharge the battery.\n", "fn run() {}", "battery", ""},
 		{"java", "/** Return a preferred currency. */\n", "int read() {}", "currency", ""},
 		{"javascript", "/**\n * Open the mailbox.\n */\n", "function read() {}", "mailbox", ""},
-		{"python", "# unrelated\n", "def flush(data):\n    \"\"\"Drain the outbound queue.\"\"\"\n    pass", "outbound queue", "unrelated"},
-		{"python", "", "def flush(data):\n    value = 'private'\n    print(value)", "", "private"},
 		{"csharp", "/// <summary>Fetch cached orders.</summary>\r\n", "[Audit] public int Read() => 3;", "cached orders", ""},
 		{"go", "// Nothing below\n\n", "func Flush() {}", "", "nothing"},
 		{"go", "// Other declaration\nfunc A(){}; ", "func B() {}", "", "other"},
@@ -21,7 +21,7 @@ func TestDocumentationVocabulary(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.lang, func(t *testing.T) {
 			src := []byte(tc.before + tc.code)
-			words := strings.Fields(docTerms(src, uint(len(tc.before)), uint(len(src)), tc.lang))
+			words := strings.Fields(docTerms(src, &parse.Symbol{StartByte: uint(len(tc.before)), EndByte: uint(len(src))}, tc.lang))
 			for _, word := range strings.Fields(tc.want) {
 				if !slices.Contains(words, word) {
 					t.Errorf("%v missing %q", words, word)
@@ -35,7 +35,7 @@ func TestDocumentationVocabulary(t *testing.T) {
 
 	key := "sk-proj-" + strings.Repeat("x", 40)
 	s := "// " + key + "\n"
-	if got := docTerms([]byte(s), uint(len(s)), uint(len(s)), "go"); got != "" {
+	if got := documentationWords(precedingComment([]byte(s), "go")); got != "" {
 		t.Fatal("documentation marked as sensitive was indexed")
 	}
 	if got := declarationTerms(`func Code() string { return "private" }`); strings.Contains(got, "private") {
@@ -101,4 +101,93 @@ func BenchmarkIndexTerms(b *testing.B) {
 			declarationTerms("public Task<OrderDTO[]> GetPendingOrdersAsync(UserID id, CancellationToken cancellationToken)")
 		}
 	})
+}
+
+func TestDocumentationPrefersTheBeginningOfLongComments(t *testing.T) {
+	body := strings.Repeat("More words describing the platform.\n", 140)
+	for _, tc := range []struct{ lang, block string }{
+		{"rust", "/// Zips two iterators into pairs.\n/// " + strings.ReplaceAll(body, "\n", "\n/// ") + "exampleonly\n"},
+		{"java", "/** Zips two iterators into pairs.\n" + body + "exampleonly */\n"},
+		{"python", "# Zips two iterators into pairs.\n# " + strings.ReplaceAll(body, "\n", "\n# ") + "exampleonly\n"},
+	} {
+		src := []byte(tc.block)
+		doc := documentationWords(precedingComment(src, tc.lang))
+		if !strings.HasPrefix(doc, "zips two iterators into pairs") || strings.Contains(doc, "exampleonly") {
+			t.Errorf("%s indexed the wrong end of a comment: %q", tc.lang, doc)
+		}
+	}
+}
+
+func TestLanguageSpecificComments(t *testing.T) {
+	for _, tc := range []struct{ lang, block, want string }{
+		{"c", "#include <engine.h>\n", ""},
+		{"csharp", "#region Checkout\n", ""},
+		{"go", "--count\n", ""},
+		{"javascript", "--remaining;\n", ""},
+		{"csharp", "int i = 0; /* previous statement */\n", ""},
+		{"erlang", "%% Release resources\n", "release resources"},
+		{"lua", "-- Release resources\n", "release resources"},
+		{"ocaml", "(** Release resources *)\n", "release resources"},
+		{"haskell", "{- Release resources -}\n", "release resources"},
+		{"powershell", "<# Release resources #>\n", "release resources"},
+		{"php", "# Release resources\n", "release resources"},
+		{"sql", "-- Release resources\r\n  ", "release resources"},
+	} {
+		src := []byte(tc.block)
+		if got := documentationWords(precedingComment(src, tc.lang)); got != tc.want {
+			t.Errorf("%s %q returned %q, want %q", tc.lang, tc.block, got, tc.want)
+		}
+	}
+}
+
+func TestPythonDocstringIsTheFirstStatement(t *testing.T) {
+	e := newTestEngine(t)
+	indexGo(t, e, "accounts.py", `
+class Wallet: 'Collect purchases'
+
+# Unrelated introduction
+@logged("trace")
+async def settle(
+    account: str,
+):  # details
+    # another note
+    r"""Settle outstanding invoices."""
+    return account
+
+def join():
+    ("Combine "
+     "pending credits")
+    pass
+
+def nested(): # body begins below
+    if active:
+        """nested block"""
+    pass
+
+def late():
+    total = 0
+    """not a docstring"""
+
+def formatted(): f"formatted {customer}"
+def literal(): b"private bytes"
+def pair(): "unrelated", "tuple"
+def simple():
+    """Drain the outbound queue."""
+    pass
+
+def hidden():
+    value = 'private'
+    print(value)
+`)
+	for name, want := range map[string]string{
+		"Wallet": "collect purchases", "settle": "settle outstanding invoices", "join": "combine pending credits",
+		"simple": "drain the outbound queue", "hidden": "", "late": "", "nested": "", "formatted": "", "literal": "", "pair": "",
+	} {
+		var terms string
+		err := e.st.DB.QueryRowContext(t.Context(), `SELECT coalesce(t.documentation,'') FROM nodes_fts_stem t
+			JOIN nodes n ON n.id=t.node_id WHERE n.name=?`, name).Scan(&terms)
+		if err != nil || terms != want {
+			t.Errorf("%s returned %q, %v, want %q", name, terms, err, want)
+		}
+	}
 }

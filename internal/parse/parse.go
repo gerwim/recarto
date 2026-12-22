@@ -33,6 +33,9 @@ type Symbol struct {
 	NameByte uint
 	NameLine uint // 1-based
 	BodyHash string
+	// Optional half-open span of a documentation literal inside the
+	// declaration. Source bytes are owned by the indexing caller.
+	DocStart, DocEnd uint
 }
 
 // Edge is a reference (call/import/extends/implements) anchored at a byte offset
@@ -41,7 +44,8 @@ type Edge struct {
 	Kind    string // calls | imports | extends | implements | references
 	DstName string
 	// Syntax limits otherwise ambiguous lookups. "new" is explicit
-	// construction. Rust also uses "member", "path", "macro" and "derive".
+	// construction. Rust distinguishes member calls, paths, macros, derives
+	// and negative impls.
 	// "type_hint" only limits name-based guesses, never typed dispatch.
 	Syntax    string
 	Recv      string // receiver expression text for a member/selector call, else ""
@@ -343,6 +347,7 @@ func (f *extraction) declarationNode(m *match, s *Symbol) *sitter.Node {
 	case "ruby":
 		f.rubyDefinition(m, s)
 	case "python":
+		f.pythonDocstring(n, s)
 		n = f.py.declaration(n, s)
 	}
 	return n
@@ -379,9 +384,31 @@ func withAttributes(n *sitter.Node, kind string) []*sitter.Node {
 	return append(nodes, n)
 }
 
+// A selector may follow a receiver on a different line. Point at the
+// referenced name so navigation and text search agree on the call site.
+// Some grammars infer a target from outside the reference (C# target-typed
+// new, for example). Keep the expression's own position in that case.
+func (m *match) referenceSite() *sitter.Node {
+	site := m.name
+	if site == nil {
+		site = m.typ
+	}
+	if site == nil || site.StartByte() < m.node.StartByte() || site.EndByte() > m.node.EndByte() {
+		return m.node
+	}
+	return site
+}
+
+func (e *Edge) pointAt(site *sitter.Node) {
+	if site != nil {
+		e.StartByte = site.StartByte()
+		e.Line = site.StartPosition().Row + 1
+	}
+}
+
 func (f *extraction) addReference(m *match) {
-	e := Edge{Kind: edgeKind(m.reference), DstName: f.text(m.name), Recv: f.text(m.receiver),
-		StartByte: m.node.StartByte(), Line: m.node.StartPosition().Row + 1}
+	e := Edge{Kind: edgeKind(m.reference), DstName: f.text(m.name), Recv: f.text(m.receiver)}
+	e.pointAt(m.referenceSite())
 	switch m.reference {
 	case "creation":
 		e.Syntax = "new"
@@ -468,7 +495,7 @@ func (f *extraction) bindingType(n *sitter.Node) string {
 	case "go":
 		return goType(n, f.src)
 	case "java", "kotlin", "scala":
-		return jvmType(n, f.src)
+		return f.text(jvmType(n))
 	case "csharp":
 		return f.csharpType(n)
 	case "typescript", "tsx":

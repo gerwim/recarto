@@ -399,7 +399,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		// Build the full graph here, in the parse worker, so the serial writer only
 		// binds and inserts (graph construction is otherwise the writer's CPU floor).
 		return outcome{pf: parsedFile{
-			path: fe.Path, lang: res.Language, graph: buildFileGraph(content, res),
+			path: fe.Path, lang: res.Language, graph: buildFileGraph(fe.Path, content, res),
 			hash: hash, anchorHash: anchorHashFor(content, hash), mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
 			listed: listed,
 		}}

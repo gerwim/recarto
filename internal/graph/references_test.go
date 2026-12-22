@@ -299,3 +299,18 @@ func TestReferencesPreferResolvedUses(t *testing.T) {
 		t.Errorf("first result: %+v %+v %v", refs, meta, err)
 	}
 }
+
+func TestMultilineCallIsNotRepeatedAsText(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{"runner.go": []byte(`package main
+type Client struct{}
+func (c Client) Flush() {}
+func Run(c Client) {
+    c.
+        Flush()
+}
+`)})
+	got, meta, err := e.References(t.Context(), wt, "Client.Flush", 10)
+	if err != nil || len(got) != 1 || got[0].Kind != "calls" || got[0].Line != 6 || got[0].From != "Run" || !meta.Resolved {
+		t.Fatalf("multiline use: %+v %+v %v", got, meta, err)
+	}
+}

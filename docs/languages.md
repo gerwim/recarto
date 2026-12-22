@@ -83,11 +83,20 @@ Language filters stay exact even when a call crosses one of these boundaries.
   attributes with or without the `Attribute` suffix, and local functions.
   Alias expansion is file-local. Project-wide global imports, inferred
   return types and extension methods can require more context.
+- Go type questions use an offline method-set check on indexed source
+  with the host's default build constraints. The checkout must be available.
+  The check excludes `_test.go`, generic roots, aliases as separate results,
+  empty interfaces and type constraints. It reads local `go.mod` module
+  names. Outside the index it can compare imported names by package path
+  but cannot inspect dependency methods or follow module replacements.
+  A method-set match does not establish a runtime call.
 - Rust distinguishes methods such as `reader.read()` from paths such as
   `io::read()`. Trait bounds on parameters and in `where` clauses can
   supply methods. Macro invocations are references. Recarto recognizes
   calls inside common macro arguments without expanding macros, evaluating
-  conditional compilation or running build scripts.
+  conditional compilation or running build scripts. A negative trait impl
+  such as `impl !Send for Handle` appears as a reference to the trait and
+  is excluded from implementation results.
 - For C# and Rust, capitalization can rule out a weak match to an unrelated
   function. For example, `Arc::new()` needs stronger evidence than a free
   function named `new`. Explicit types and qualified matches take priority.
@@ -106,7 +115,7 @@ Language filters stay exact even when a call crosses one of these boundaries.
 
 ## Indexing and upgrades
 
-Schema 33 invalidates the derived code graph once, including worktrees with
+Schema 39 invalidates the derived code graph once, including worktrees with
 unchanged source files. The next index discovers newly supported files and
 rebuilds the graph. Memories, bugs and todos remain in the store.
 

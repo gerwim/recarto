@@ -55,7 +55,9 @@ func (f *extraction) swiftDefinition(m *match, s *Symbol) {
 
 func (f *extraction) swiftReference(m *match, e *Edge) {
 	if m.typ != nil {
-		e.DstName = f.text(swiftType(m.typ))
+		typ := swiftType(m.typ)
+		e.DstName = f.text(typ)
+		e.pointAt(typ)
 	}
 	if e.Recv == "self" {
 		e.Recv = "this"

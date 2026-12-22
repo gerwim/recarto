@@ -70,12 +70,29 @@ func TestBugDiagnosisTracksCanonicalContent(t *testing.T) {
 	check("brokenconsumer", "sync")
 	check("stalecause", "")
 	check("finalizetransfer", "sync")
+	// Only independently recorded copies with the same diagnosis should merge.
 	rec.ID = "alias"
+	rec.Extra["root_cause"] = "BrokenConsumer"
 	rec.Refs = []syncwire.Ref{{Type: "file", Value: "listener.go"}}
 	apply()
 	check("brokenconsumer", "sync")
 	check("stalecause", "")
 	check("listener", "sync")
+
+	// The alias owner later diagnoses a different cause for the same symptom.
+	// Retain both diagnoses under their own IDs for future queries.
+	rec.UpdatedAt = 40
+	rec.Extra["root_cause"] = "LostNotification"
+	if out, id, err := e.SyncApply(ctx, rec); err != nil || id != "alias" || out != SyncInserted {
+		t.Fatalf("changed alias: outcome=%v id=%q err=%v", out, id, err)
+	}
+	check("brokenconsumer", "sync")
+	check("lostnotification", "alias")
+	if out, id, err := e.SyncApply(ctx, syncwire.Record{ID: "alias", UpdatedAt: 2000, Deleted: true}); err != nil || id != "alias" || out != SyncTombstoned {
+		t.Fatalf("delete changed alias: outcome=%v id=%q err=%v", out, id, err)
+	}
+	check("brokenconsumer", "sync")
+	check("lostnotification", "")
 }
 
 func TestBugDiagnosisChangedDuringInference(t *testing.T) {
@@ -106,5 +123,50 @@ func TestBugDiagnosisChangedDuringInference(t *testing.T) {
 	}
 	if len(emb.calls) != 2 || emb.calls[0] != msg+"\nLock order" || emb.calls[1] != msg+"\nLeaked lock" {
 		t.Fatalf("embedded %q", emb.calls)
+	}
+}
+
+func TestReinforcementIndexesAddedRefsAndPreservesPin(t *testing.T) {
+	for _, path := range []string{"record", "snapshot"} {
+		t.Run(path, func(t *testing.T) {
+			e := newTestEngine(t, clock.NewFake(time.UnixMilli(1234)))
+			ctx := t.Context()
+			nm := NewMemory{
+				Kind: KindBug, Title: "missing report", Body: "workers retry after a transient drive outage",
+				Extra: map[string]any{"root_cause": "StalledDispatcher"},
+				Refs:  []Ref{{Type: RefTag, Value: "repairqueue"}},
+			}
+			id, _, _, err := e.Record(ctx, nm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nm.Pinned = true
+			nm.Refs = []Ref{{Type: RefFile, Value: "delivery/RefundJournal.go"}, {Type: RefSymbol, Value: "RebuildIndex"}}
+			switch path {
+			case "record":
+				if got, reinforced, _, err := e.Record(ctx, nm); err != nil || !reinforced || got != id {
+					t.Fatalf("record: %v %v %v", got, reinforced, err)
+				}
+			case "snapshot":
+				im := ImportMemory{ID: "other", Kind: nm.Kind, Title: nm.Title, Body: nm.Body,
+					Extra: nm.Extra, Refs: nm.Refs, Pinned: nm.Pinned, CreatedAt: 1}
+				if out, got, err := e.ImportMemory(ctx, im); err != nil || out != ImportReinforced || got != id {
+					t.Fatalf("import: %v %v %v", got, out, err)
+				}
+			}
+			got, err := e.GetByID(ctx, id)
+			if err != nil || got == nil {
+				t.Fatalf("read: %v", err)
+			}
+			if !got.Pinned || got.UpdatedAt <= got.CreatedAt || len(got.Refs) != 3 {
+				t.Errorf("pin=%v created=%d updated=%d refs=%+v", got.Pinned, got.CreatedAt, got.UpdatedAt, got.Refs)
+			}
+			for _, q := range []string{"stalleddispatcher", "repairqueue", "refundjournal", "rebuildindex"} {
+				hits, err := e.lex.Search(ctx, q, KindBug, 10)
+				if err != nil || len(hits) != 1 || hits[0].ID != id || !strings.Contains(got.SearchText, q) {
+					t.Errorf("lexical search %q: %+v, %v, index=%q", q, hits, err, got.SearchText)
+				}
+			}
+		})
 	}
 }

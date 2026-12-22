@@ -28,7 +28,7 @@ func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byt
 	if err != nil {
 		return err
 	}
-	g := buildFileGraph(src, res)
+	g := buildFileGraph(path, src, res)
 	hash := sha256hex(src)
 	anchorHash := anchorHashFor(src, hash)
 	t := e.clk.Now()
@@ -169,9 +169,9 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 		return st
 	}
 	s.node = prep(`INSERT INTO nodes(id,file_id,kind,name,qualified_name,parent_name,signature,
-		   start_byte,end_byte,start_line,end_line,body_hash,dispatch,local_start_byte,local_end_byte)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	s.nodeUpd = prep(`UPDATE nodes SET parent_name=?,signature=?,start_byte=?,end_byte=?,start_line=?,end_line=?,body_hash=?,dispatch=?,local_start_byte=?,local_end_byte=?
+		   start_byte,end_byte,start_line,end_line,body_hash,dispatch,local_start_byte,local_end_byte,is_test)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	s.nodeUpd = prep(`UPDATE nodes SET parent_name=?,signature=?,start_byte=?,end_byte=?,start_line=?,end_line=?,body_hash=?,dispatch=?,local_start_byte=?,local_end_byte=?,is_test=?
 		 WHERE id=?`)
 	s.ftsRow = prep(`INSERT INTO node_fts_rows(node_id) VALUES (?)`)
 	// OR REPLACE: a mapping rowid may land on an orphaned FTS row (its node deleted
@@ -244,6 +244,7 @@ type fileGraph struct {
 }
 
 type nodeRow struct {
+	isTest                                    bool
 	id, kind, name, qn, parentName, signature string
 	startByte, endByte, startLine, endLine    int64
 	bodyHash                                  string
@@ -273,8 +274,9 @@ type containsRow struct {
 // buildFileGraph computes the rows for one file in a parse worker. Only the
 // serial writer needs a database connection. Preserve capture order so it
 // can match declarations against existing rows on an incremental update.
-func buildFileGraph(src []byte, res parse.Result) fileGraph {
+func buildFileGraph(path string, src []byte, res parse.Result) fileGraph {
 	spans := indexSpans(res.Symbols)
+	testFile := isTestPath(path)
 	g := fileGraph{
 		nodes:    make([]nodeRow, len(res.Symbols)),
 		edges:    make([]edgeRow, 0, len(res.Edges)),
@@ -323,10 +325,11 @@ func buildFileGraph(src []byte, res parse.Result) fileGraph {
 		}
 		signature := signatureOf(src, sigFrom, 200)
 		g.nodes[i] = nodeRow{
-			id: ids.NewNode(), kind: s.Kind, name: s.Name, qn: qn, parentName: parentSegment(qn),
+			isTest: testFile || s.Kind == "test" || res.Language == "rust" && rustTestMember(qn),
+			id:     ids.NewNode(), kind: s.Kind, name: s.Name, qn: qn, parentName: parentSegment(qn),
 			signature:     signature,
 			declaration:   declarationTerms(signature),
-			documentation: docTerms(src, s.StartByte, s.EndByte, res.Language),
+			documentation: docTerms(src, &s, res.Language),
 			startByte:     int64(s.StartByte), endByte: int64(s.EndByte),
 			startLine: int64(declLine), endLine: int64(s.EndLine),
 			bodyHash: s.BodyHash, dispatch: s.Dispatch, localStart: int64(s.LocalStart), localEnd: int64(s.LocalEnd),
@@ -345,11 +348,24 @@ func buildFileGraph(src []byte, res parse.Result) fileGraph {
 		var owner any
 		if i := spans.enclosing(ed.StartByte); i >= 0 {
 			owner = g.nodes[i].id
+			if ed.Kind == "annotates" && ed.Syntax != "derive" && testAnnotation(res.Language, ed.DstName) {
+				g.nodes[i].isTest = true
+			}
 		}
 		g.edges = append(g.edges, edgeRow{
 			src: owner, dstName: ed.DstName, recv: ed.Recv, kind: ed.Kind,
 			line: int64(ed.Line), syntax: ed.Syntax, startByte: int64(ed.StartByte),
 		})
+	}
+
+	// Propagate a fixture or test method's classification to its
+	// children after all attributes have been assigned to their owners.
+	if !testFile {
+		for _, i := range spans.order {
+			if parent := spans.parent[i]; parent >= 0 && g.nodes[parent].isTest {
+				g.nodes[i].isTest = true
+			}
+		}
 	}
 
 	// Prefer the lexical scope when available. Other bindings belong to
@@ -455,7 +471,7 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		rowID, exists := kept[n.id]
 		if exists {
 			if _, err := st.nodeUpd.ExecContext(ctx, n.parentName, n.signature,
-				n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.id); err != nil {
+				n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest, n.id); err != nil {
 				return err
 			}
 		} else {
@@ -500,7 +516,7 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 func (s *writeStmts) insertNode(ctx context.Context, fileID string, n *nodeRow) (int64, error) {
 	if _, err := s.node.ExecContext(ctx,
 		n.id, fileID, n.kind, n.name, n.qn, n.parentName, n.signature,
-		n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash, n.dispatch, n.localStart, n.localEnd); err != nil {
+		n.startByte, n.endByte, n.startLine, n.endLine, n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest); err != nil {
 		return 0, err
 	}
 	result, err := s.ftsRow.ExecContext(ctx, n.id)

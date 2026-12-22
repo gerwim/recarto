@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func TestMigrateCreatesTables(t *testing.T) {
@@ -14,7 +16,7 @@ func TestMigrateCreatesTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	want := []string{"meta", "memories", "memory_refs", "memory_minhash", "counters", "sessions"}
 	for _, tbl := range want {
@@ -42,13 +44,13 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st1.Close()
+	storetest.Close(t, st1)
 	// Re-open: must not error or re-run migrations.
 	st2, err := Open(p)
 	if err != nil {
 		t.Fatalf("reopen failed: %v", err)
 	}
-	defer st2.Close()
+	defer storetest.Close(t, st2)
 	var v int
 	if err := st2.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
@@ -64,7 +66,7 @@ func TestMemoriesKindConstraint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	_, err = st.DB.Exec(
 		`INSERT INTO memories(id,kind,created_at,updated_at) VALUES('x','bogus',1,1)`)
 	if err == nil {
@@ -78,7 +80,7 @@ func TestMigrateCreatesFTS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	var name string
 	err = st.DB.QueryRow(
@@ -102,7 +104,7 @@ func TestMigrateCreatesGraphTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	for _, table := range []string{"files", "nodes", "edges", "nodes_fts"} {
 		var name string
@@ -145,7 +147,7 @@ func TestLatestGraphMigrationRebuildsIndex(t *testing.T) {
 	// signature backfill). Seed an old user_version so the reopen re-runs that
 	// graph-wipe chain and clears the rows seeded above.
 	mustExec(t, st, `PRAGMA user_version = 10`)
-	st.Close()
+	storetest.Close(t, st)
 
 	// Reopening with the current binary must invalidate the stale derived graph so
 	// the next reconcile rebuilds it with the fixed parser/FTS; memories are kept.
@@ -153,7 +155,7 @@ func TestLatestGraphMigrationRebuildsIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
+	defer storetest.Close(t, st2)
 	for _, tbl := range []string{"files", "nodes", "edges", "nodes_fts"} {
 		var n int
 		if err := st2.DB.QueryRow("SELECT COUNT(*) FROM " + tbl).Scan(&n); err != nil {
@@ -192,7 +194,7 @@ func TestFTSRowIDMigrationBackfillsExistingRows(t *testing.T) {
 	if err := migrateOnce(context.Background(), st.DB, migrations[:25]); err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	for _, table := range []string{"nodes_fts", "nodes_fts_stem", "nodes_fts_tri"} {
 		var mapped, indexed int64
 		if err := st.DB.QueryRow(`SELECT r.fts_rowid, f.rowid FROM node_fts_rows r
@@ -236,7 +238,7 @@ func TestConstructorLinkMigration(t *testing.T) {
 	if err := migrateOnce(context.Background(), st.DB, migrations[:27]); err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	for _, tc := range []struct {
 		edge     string
 		cands    int
@@ -291,7 +293,7 @@ func TestMigrateV9AddsResolutionSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	// New tables exist.
 	for _, table := range []string{"type_bindings", "edge_candidates"} {
@@ -306,7 +308,7 @@ func TestMigrateV9AddsResolutionSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	hasRecv := false
 	for rows.Next() {
 		var cid int
@@ -345,13 +347,13 @@ func TestV9MigrationPreservesMemories(t *testing.T) {
 	// Seed just before v11 so the reopen runs a graph wipe and we can assert it
 	// preserved memories while clearing the rebuildable graph.
 	mustExec(t, st, `PRAGMA user_version = 10`)
-	st.Close()
+	storetest.Close(t, st)
 
 	st2, err := Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
+	defer storetest.Close(t, st2)
 	var mem int
 	if err := st2.DB.QueryRow(`SELECT COUNT(*) FROM memories`).Scan(&mem); err != nil {
 		t.Fatal(err)
@@ -373,13 +375,13 @@ func TestMigrateAddsCompactionColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	// The v4 columns must exist and be selectable.
 	rows, err := st.DB.Query(`SELECT last_used_epoch, recall_count, archived_epoch FROM memories LIMIT 0`)
 	if err != nil {
 		t.Fatalf("compaction columns missing: %v", err)
 	}
-	rows.Close()
+	storetest.Close(t, rows)
 }
 
 func TestMigrateV12AllowsTodoAndDone(t *testing.T) {
@@ -387,7 +389,7 @@ func TestMigrateV12AllowsTodoAndDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	// New kind accepted.
 	mustExec(t, st, `INSERT INTO memories(id,kind,title,body,created_at,updated_at)
@@ -419,13 +421,13 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 	// A column added by an ALTER migration must survive the writable_schema edit.
 	mustExec(t, st, `UPDATE memories SET last_used_epoch=7 WHERE id='m1'`)
 	mustExec(t, st, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion-1))
-	st.Close()
+	storetest.Close(t, st)
 
 	st2, err := Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st2.Close()
+	defer storetest.Close(t, st2)
 	var epoch int
 	if err := st2.DB.QueryRow(`SELECT last_used_epoch FROM memories WHERE id='m1'`).Scan(&epoch); err != nil {
 		t.Fatalf("row/column lost after migration: %v", err)
@@ -437,12 +439,12 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs38(t *testing.T) {
-	if schemaVersion != 38 {
-		t.Fatalf("schemaVersion = %d, want 38", schemaVersion)
+func TestSchemaVersionIs39(t *testing.T) {
+	if schemaVersion != 39 {
+		t.Fatalf("schemaVersion = %d, want 39", schemaVersion)
 	}
-	if len(migrations) != 38 {
-		t.Fatalf("len(migrations) = %d, want 38", len(migrations))
+	if len(migrations) != 39 {
+		t.Fatalf("len(migrations) = %d, want 39", len(migrations))
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -453,8 +455,8 @@ func TestSchemaVersionIs38(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 38 {
-		t.Fatalf("user_version = %d, want 38", v)
+	if v != 39 {
+		t.Fatalf("user_version = %d, want 39", v)
 	}
 }
 
@@ -521,13 +523,13 @@ func TestMigrationV30And1100Compatibility(t *testing.T) {
 
 	// Idempotent replay of migration 30 when user_version is set back to 29.
 	mustExec(t, st, `PRAGMA user_version = 29`)
-	st.Close()
+	storetest.Close(t, st)
 
 	st2, err := Open(p)
 	if err != nil {
 		t.Fatalf("reopen from v29: %v", err)
 	}
-	defer st2.Close()
+	defer storetest.Close(t, st2)
 
 	var title string
 	if err := st2.DB.QueryRow(`SELECT title FROM memories WHERE id='m1'`).Scan(&title); err != nil || title != "T" {
@@ -576,7 +578,7 @@ func checkGraphTokenReset(t *testing.T, from int) {
 		VALUES('n1','f1','function','F','F','',0,1,1,1)`)
 	mustExec(t, st, `INSERT INTO meta(key,value) VALUES('graph_token:/wt','tok'),('keep','1')`)
 	mustExec(t, st, fmt.Sprintf(`PRAGMA user_version = %d`, from))
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	if err := migrateOnce(context.Background(), st.DB, migrations[:from+1]); err != nil {
 		t.Fatal(err)
@@ -601,7 +603,7 @@ func TestV22CreatesMemoryVectorsAndVocab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	for _, table := range []string{"memory_vectors", "memories_fts_vocab"} {
 		var count int
 		if err := st.DB.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name=?`, table).Scan(&count); err != nil {
@@ -638,7 +640,7 @@ func TestMigrateV17AllowsFeedbackAndResolved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	mustExec(t, st, `INSERT INTO memories(id,kind,title,body,created_at,updated_at)
 		VALUES('f1','feedback','search_content rejected query','body',1,1)`)
@@ -658,7 +660,7 @@ func TestV19CreatesGraphDeltas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 	if _, err := st.DB.ExecContext(ctx,
 		`INSERT INTO graph_deltas(id, worktree, path, qualified_name, kind, change, at)
@@ -716,7 +718,7 @@ func TestMigrationV31WipesGraphPreservesPreciousAnd1100Compat(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.Close()
+			defer storetest.Close(t, st)
 
 			// Derived graph and graph meta keys must be wiped.
 			for _, tbl := range []string{"files", "nodes", "nodes_fts", "node_fts_rows"} {

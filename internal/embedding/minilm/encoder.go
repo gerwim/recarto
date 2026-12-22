@@ -27,29 +27,10 @@ func (n *norm) apply(x []float32, residual []float32) {
 }
 
 type workspace struct {
-	hidden, query, key, value, mixed, temp [limit * Dim]float32
-	expanded                               [limit * inner]float32
-	quant                                  [limit * inner]int8
-	scales                                 [limit]float32
-}
-
-// Each token has its own scale. Input activations are shared across
-// the query, key and value projections.
-func (w *workspace) quantize(src []float32, n int) {
-	k := len(src) / n
-	for i := 0; i < n; i++ {
-		var peak float32
-		row := src[i*k : (i+1)*k]
-		for _, v := range row {
-			peak = max(peak, v, -v)
-		}
-		scale := max(peak, 1e-12) / 127
-		w.scales[i] = scale
-		inv := 1 / scale
-		for j, v := range row {
-			w.quant[i*k+j] = int8(math.RoundToEven(float64(v * inv)))
-		}
-	}
+	hidden, temp [limit * Dim]float32
+	expanded     [limit * inner]float32
+	quant        [limit * inner]int8
+	scales       [limit]float32
 }
 
 // Piecewise linear interpolation over [-6,6]. Outside this range
@@ -89,7 +70,12 @@ func (m *Model) encode(ctx context.Context, w *workspace, ids []int32) []float32
 		}
 	}
 	m.embedding.apply(hidden, nil)
-	tmp, expanded := w.temp[:n*Dim], w.expanded[:n*inner]
+	width := n * Dim
+	tmp, expanded := w.temp[:width], w.expanded[:n*inner]
+	// Attention needs four token matrices. Their last consumer is
+	// quantize, so the feed-forward layer can reuse the same storage.
+	query, key := expanded[:width], expanded[width:2*width]
+	value, mixed := expanded[2*width:3*width], expanded[3*width:]
 	for i := range m.layers {
 		if ctx.Err() != nil {
 			return nil
@@ -98,11 +84,11 @@ func (m *Model) encode(ctx context.Context, w *workspace, ids []int32) []float32
 
 		// Multi-head self-attention, residual connection and normalization.
 		w.quantize(hidden, n)
-		layer.query.mul(w, n, w.query[:])
-		layer.key.mul(w, n, w.key[:])
-		layer.value.mul(w, n, w.value[:])
-		w.attention(n)
-		w.quantize(w.mixed[:n*Dim], n)
+		layer.query.mul(w, n, query)
+		layer.key.mul(w, n, key)
+		layer.value.mul(w, n, value)
+		attention(n, query, key, value, mixed)
+		w.quantize(mixed, n)
 		layer.projection.mul(w, n, tmp)
 		layer.attention.apply(tmp, hidden)
 

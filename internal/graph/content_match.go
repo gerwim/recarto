@@ -15,15 +15,7 @@ import (
 // risk skipping a matching file. Zero-width assertions (\b, ^, $) are skipped
 // without invalidating their siblings, so the common `\bIdentifier\b` reference
 // search gets its identifier as the filter.
-func requiredLiteral(expr string) string {
-	re, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return ""
-	}
-	return reqLit(re.Simplify())
-}
-
-func reqLit(re *syntax.Regexp) string {
+func requiredLiteral(re *syntax.Regexp) string {
 	switch re.Op {
 	case syntax.OpLiteral:
 		if re.Flags&syntax.FoldCase != 0 || strings.ContainsRune(string(re.Rune), utf8.RuneError) {
@@ -33,18 +25,18 @@ func reqLit(re *syntax.Regexp) string {
 	case syntax.OpConcat:
 		best := ""
 		for _, s := range re.Sub {
-			if l := reqLit(s); len(l) > len(best) {
+			if l := requiredLiteral(s); len(l) > len(best) {
 				best = l
 			}
 		}
 		return best
 	case syntax.OpCapture:
-		return reqLit(re.Sub[0])
+		return requiredLiteral(re.Sub[0])
 	case syntax.OpPlus:
-		return reqLit(re.Sub[0]) // one occurrence is guaranteed
+		return requiredLiteral(re.Sub[0]) // one occurrence is guaranteed
 	case syntax.OpRepeat:
 		if re.Min >= 1 {
-			return reqLit(re.Sub[0])
+			return requiredLiteral(re.Sub[0])
 		}
 	}
 	return "" // alternation, star, quest, classes, …: nothing provably required
@@ -52,25 +44,17 @@ func reqLit(re *syntax.Regexp) string {
 
 // hasLineAnchors reports whether the pattern uses ^/$ (or \A/\z) assertions,
 // which match differently against a whole file than against a single line.
-func hasLineAnchors(expr string) bool {
-	re, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return true // unparseable here ⇒ be conservative, skip the gate
+func hasLineAnchors(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpBeginText, syntax.OpEndText, syntax.OpBeginLine, syntax.OpEndLine:
+		return true
 	}
-	var walk func(*syntax.Regexp) bool
-	walk = func(re *syntax.Regexp) bool {
-		switch re.Op {
-		case syntax.OpBeginText, syntax.OpEndText, syntax.OpBeginLine, syntax.OpEndLine:
+	for _, sub := range re.Sub {
+		if hasLineAnchors(sub) {
 			return true
 		}
-		for _, s := range re.Sub {
-			if walk(s) {
-				return true
-			}
-		}
-		return false
 	}
-	return walk(re)
+	return false
 }
 
 // compilePattern builds the line matcher. A literal pattern is quoted so regex
@@ -97,23 +81,33 @@ func CheckPattern(pattern string, regex, ignoreCase bool) error {
 // Whole-file matching is unsafe for assertions that refer to line ends.
 type lineMatcher struct {
 	re                 *regexp.Regexp
+	short              *shortPattern
 	required           []byte
 	literal, wholeFile bool
 	word               bool
 	exclude            map[string]*excludedLines
 }
 
-func newLineMatcher(re *regexp.Regexp, literal bool) lineMatcher {
-	required := []byte(requiredLiteral(re.String()))
+func newLineMatcher(re *regexp.Regexp) lineMatcher {
+	tree, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
+		return lineMatcher{re: re}
+	}
+	required := []byte(requiredLiteral(tree))
 	return lineMatcher{
-		re: re, required: required, literal: literal && len(required) > 0,
-		wholeFile: len(required) == 0 && !hasLineAnchors(re.String()),
+		re: re, short: compileShort(tree), required: required,
+		literal:   tree.Op == syntax.OpLiteral && len(required) > 0,
+		wholeFile: len(required) == 0 && !hasLineAnchors(tree),
 	}
 }
 
 func (m lineMatcher) possible(content []byte) bool {
 	if len(m.required) > 0 {
 		return bytes.Contains(content, m.required)
+	}
+	if m.short != nil {
+		i, certain := m.short.index(content)
+		return !certain || i >= 0
 	}
 	return !m.wholeFile || m.re.Match(content)
 }
@@ -126,6 +120,11 @@ func (m lineMatcher) find(line []byte, needPosition bool, skip int) (int, int, b
 	if m.literal {
 		i := bytes.Index(line, m.required)
 		return i, i + len(m.required), i >= 0
+	}
+	if m.short != nil {
+		if i, certain := m.short.index(line); certain {
+			return i, i + m.short.width, i >= 0
+		}
 	}
 	if !needPosition {
 		return 0, 0, m.re.Match(line)
@@ -144,11 +143,16 @@ func lineExcerpt(line []byte, start, end int) string {
 	left := bytes.TrimLeftFunc(line, unicode.IsSpace)
 	skip := len(line) - len(left)
 	line = bytes.TrimRightFunc(left, unicode.IsSpace)
+	return renderLine(line, start-skip, end-skip)
+}
+
+// renderLine takes an already trimmed line and match offsets relative to it.
+func renderLine(line []byte, start, end int) string {
 	if len(line) <= maxLineLen {
 		return strings.ToValidUTF8(string(line), "?")
 	}
-	start = min(len(line), max(0, start-skip))
-	end = min(len(line), max(0, end-skip))
+	start = min(len(line), max(0, start))
+	end = min(len(line), max(0, end))
 	const mark = "…"
 	room := maxLineLen - 2*len(mark)
 	// Don't drop part of an otherwise complete match to add ellipses.

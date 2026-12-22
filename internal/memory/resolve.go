@@ -148,19 +148,8 @@ func (e *Engine) ListDrifted(ctx context.Context, worktree, branch string) ([]Dr
 		args = append(args, branch)
 	}
 	q += ` ORDER BY updated_at DESC, id ASC`
-	rows, err := e.st.DB.QueryContext(ctx, q, args...)
+	recs, err := e.readRecords(ctx, true, q, args...)
 	if err != nil {
-		return nil, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return nil, err
-	}
-	if err := e.loadVotes(ctx, recs); err != nil {
 		return nil, err
 	}
 	var out []DriftedMemory

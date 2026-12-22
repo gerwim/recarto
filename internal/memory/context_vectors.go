@@ -2,8 +2,6 @@ package memory
 
 import (
 	"context"
-	"runtime"
-	"sync"
 
 	"github.com/gerwim/recarto/internal/embedding/minilm"
 )
@@ -50,7 +48,7 @@ func (e *Engine) contextScores(ctx context.Context, q RecallQuery, ids []string)
              AND v.context_model=? AND length(v.context_vec)=?
         WHERE m.status='active' AND (?='' OR m.kind=?) AND m.id IN (%s)`
 	batch := newVectorBatch()
-	if err := e.queryIn(ctx, query, ids, batch.scan, minilm.ModelID, 4*minilm.Dim, q.Kind, q.Kind); err != nil {
+	if err := queryIn(ctx, e.st.DB, query, ids, batch.scan, minilm.ModelID, 4*minilm.Dim, q.Kind, q.Kind); err != nil {
 		return nil
 	}
 	vector := encodeContext(ctx, model, q.TaskHint, batch)
@@ -88,24 +86,7 @@ func encodeContext(ctx context.Context, model *minilm.Model, task string, batch 
 	for i, src := range batch.stale {
 		inputs[i+1] = src.text()
 	}
-	outputs := make([][]float32, len(inputs))
-	jobs := make(chan int, len(inputs))
-	for i := range inputs {
-		jobs <- i
-	}
-	close(jobs)
-	var workers sync.WaitGroup
-	for range min(len(inputs), 4, runtime.GOMAXPROCS(0)) {
-		workers.Go(func() {
-			for i := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				outputs[i] = model.Embed(ctx, inputs[i])
-			}
-		})
-	}
-	workers.Wait()
+	outputs := model.EmbedBatch(ctx, inputs)
 	for i, item := range batch.stale {
 		batch.ready[item.id] = outputs[i+1]
 	}

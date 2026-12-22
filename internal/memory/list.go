@@ -40,17 +40,5 @@ func (e *Engine) List(ctx context.Context, f ListFilter) ([]*Record, error) {
 		args = append(args, f.Limit)
 	}
 
-	rows, err := e.st.DB.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return nil, err
-	}
-	return recs, nil
+	return e.readRecords(ctx, false, q, args...)
 }

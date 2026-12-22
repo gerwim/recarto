@@ -994,3 +994,100 @@ func TestGetGraphDeltaCountsTheFolderConversation(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchPageReportsOnlyRealOmissions(t *testing.T) {
+	folder, alpha, beta := searchOrderRepos(t)
+	a := codelessApp(t, folder, nil, alpha, beta)
+	for _, rc := range a.Repos {
+		indexRepo(t, rc)
+	}
+	for _, tc := range []struct {
+		repo      string
+		available int
+	}{{"alpha", 3}, {"beta", 2}, {"", 5}} {
+		for _, limit := range []int{1, tc.available, tc.available + 1} {
+			out, err := searchGraph(t.Context(), a, SearchGraphInput{Repo: tc.repo, Query: "TestHelper", Limit: limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Truncated != (limit < tc.available) || out.Count != min(limit, tc.available) || out.Count != len(out.Results) {
+				t.Errorf("repo %q, limit %d: %+v", tc.repo, limit, out)
+			}
+			if limit >= tc.available && out.Hint != "" {
+				t.Errorf("unnecessary hint for %q, limit %d: %s", tc.repo, limit, out.Hint)
+			}
+		}
+	}
+}
+
+func TestTraceReportsFanoutBeforeBudgeting(t *testing.T) {
+	a := newTestApp(t, "main")
+	wt := t.TempDir()
+	a.Git.Worktree = wt
+	var src strings.Builder
+	src.WriteString("namespace N; class Api { void Full() {} void Over() {}\n")
+	for i := range 26 {
+		fmt.Fprintf(&src, "void Run%d(){ Over();", i)
+		if i < 25 {
+			src.WriteString("Full();")
+		}
+		src.WriteString("}\n")
+	}
+	src.WriteString("}\n")
+	if err := os.WriteFile(filepath.Join(wt, "worker.cs"), []byte(src.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Graph.Reconcile(t.Context(), wt, graph.FSSource{Root: wt}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		symbol string
+		more   bool
+	}{{"Full", false}, {"Over", true}} {
+		out, err := traceCallPath(t.Context(), a, TraceCallPathInput{Symbol: tc.symbol, Direction: "callers", Depth: 1, TokenBudget: 8000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Chains) != 25 || out.Truncated != tc.more {
+			t.Errorf("%s: %d chains, truncated=%t, want 25 and %t", tc.symbol, len(out.Chains), out.Truncated, tc.more)
+		}
+	}
+}
+
+func TestTraceOneOverloadByReference(t *testing.T) {
+	a := taskApp(t)
+	ctx := t.Context()
+	wt := a.Git.Worktree
+	src := `namespace Shop;
+class Currency {
+    int Format(int count) { return Whole(); } int Format(string text) { return Fractional(); }
+    int Whole() { return 1; }
+    int Fractional() { return 2; }
+}
+`
+	index := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(wt, "Currency.cs"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Graph.Reconcile(ctx, wt, graph.FSSource{Root: wt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	index(src)
+	task, err := GetTaskContext(ctx, a, TaskContextInput{Task: "Check Currency.Format()"})
+	if err != nil || len(task.Symbols) != 2 {
+		t.Fatalf("candidates %+v, %v", task, err)
+	}
+	for i, want := range []string{"Whole", "Fractional"} {
+		ref := task.Symbols[i].Ref
+		out, err := traceCallPath(ctx, a, TraceCallPathInput{Symbol: ref, Direction: "callees"})
+		if err != nil || len(out.Chains) != 1 || len(out.Chains[0]) != 2 || out.Chains[0][1].Symbol != want || strings.Contains(out.Legend, ref) {
+			t.Fatalf("trace for overload %d: %+v, %v", i, out, err)
+		}
+	}
+	index(strings.Replace(src, "return Whole()", "return Whole() + 1", 1))
+	if _, err := traceCallPath(ctx, a, TraceCallPathInput{Symbol: task.Symbols[0].Ref}); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Errorf("stale definition selected: %v", err)
+	}
+}

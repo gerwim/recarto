@@ -3,6 +3,8 @@ package graph
 import (
 	"context"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // Check the actual target and the number of source edges. An unresolved
@@ -358,7 +360,7 @@ func TestResolveLeavesNoForeignKeyViolations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	if rows.Next() {
 		t.Fatal("PRAGMA foreign_key_check(edge_candidates) reported orphaned rows after resolve")
 	}

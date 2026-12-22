@@ -359,6 +359,49 @@ func pyRecv(n sitter.Node, src []byte, text string) string {
 	return text
 }
 
+// A Python docstring is a plain string expression at the start of the
+// suite. Use the grammar to locate it before widening a decorated item
+// to include its decorators. Never search later statements for quotes.
+func (f *extraction) pythonDocstring(n *sitter.Node, s *Symbol) {
+	body := n.ChildByFieldName("body")
+	if body == nil {
+		return
+	}
+	stmt := body.NamedChild(0)
+	if stmt == nil || stmt.Kind() != "expression_statement" || stmt.NamedChildCount() != 1 || stmt.HasError() {
+		return
+	}
+	value := stmt.NamedChild(0)
+	for value != nil && value.Kind() == "parenthesized_expression" && value.NamedChildCount() == 1 {
+		value = value.NamedChild(0)
+	}
+	if value == nil {
+		return
+	}
+	if value.Kind() == "concatenated_string" {
+		for i, count := uint(0), value.NamedChildCount(); i < count; i++ {
+			if !f.pythonTextLiteral(value.NamedChild(i)) {
+				return
+			}
+		}
+	} else if !f.pythonTextLiteral(value) {
+		return
+	}
+	s.DocStart, s.DocEnd = value.StartByte(), value.EndByte()
+}
+
+func (f *extraction) pythonTextLiteral(n *sitter.Node) bool {
+	if n == nil || n.Kind() != "string" {
+		return false
+	}
+	// A byte string or formatted expression is not a docstring.
+	raw := f.src[n.StartByte():n.EndByte()]
+	if len(raw) > 0 && strings.ContainsRune("ruRU", rune(raw[0])) {
+		raw = raw[1:]
+	}
+	return len(raw) >= 2 && (raw[0] == '\'' || raw[0] == '"')
+}
+
 // A Python def in a class body is a method. Decoration wraps the whole
 // declaration, including the lines needed to attribute @decorator edges.
 func (py *pyFile) declaration(n *sitter.Node, s *Symbol) *sitter.Node {

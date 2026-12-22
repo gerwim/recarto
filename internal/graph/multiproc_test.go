@@ -12,6 +12,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // runCmd runs args in dir and fails the test on error.
@@ -116,7 +118,7 @@ func TestMultiProcessIndexAcrossWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer storetest.Close(t, db)
 
 	var integrity string
 	if err := db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {

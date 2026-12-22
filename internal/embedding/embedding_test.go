@@ -153,3 +153,44 @@ func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
+
+func TestBufferReusesOnlyTemporaryVectors(t *testing.T) {
+	m := Default()
+	const phrase = "The scheduled worker is retrying confirmation emails."
+	owned := m.Embed(phrase)
+	want := slices.Clone(owned)
+	var buf Buffer
+	var first *float32
+	for _, text := range []string{phrase, "x", "", "Résumé SQL_ERRORS", strings.Repeat("retry ", 3000), phrase} {
+		got := buf.Embed(m, text)
+		if !slices.Equal(got, m.Embed(text)) {
+			t.Fatalf("reused vector disagrees for input of length %d", len(text))
+		}
+		if len(got) == 0 {
+			continue
+		}
+		if first == nil {
+			first = &got[0]
+		} else if first != &got[0] {
+			t.Fatal("buffer did not reuse its vector")
+		}
+	}
+	if v := buf.Embed(nil, phrase); v != nil {
+		t.Error("nil model returned a stale vector")
+	}
+	if !slices.Equal(owned, want) || &owned[0] == first {
+		t.Error("changed a caller-owned vector")
+	}
+}
+
+func TestPrintableASCIINormalization(t *testing.T) {
+	var printable strings.Builder
+	for i := 32; i <= 126; i++ {
+		printable.WriteByte(byte(i))
+	}
+	for _, s := range []string{printable.String(), "A\tB\nC\rD", "A\x00B\x7fC", "Summarize 行", "Résumé", "a\xffb"} {
+		if got, want := normalize(s), normalizeUnicode(s); got != want {
+			t.Errorf("%q normalized to %q, want %q", s, got, want)
+		}
+	}
+}

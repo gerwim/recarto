@@ -12,7 +12,7 @@ func TestIsTestPath(t *testing.T) {
 		"pkg/svc/handler_test.go",
 		"frontend/src/app/login.test.ts",
 		"frontend/src/app/login.spec.tsx",
-		"api/Foo/BarTests.cs",
+		"api/Foo/BarTests.cs", "src/Bar.Tests/Helpers.cs",
 		"pkg/test_models.py", "pkg/models_test.py", "app/conftest.py", "polls/tests.py",
 		"src/demo_SUITE.erl", "demo_tests.erl", "check_test.ml", "deploy.tftest.hcl",
 		"src/CaseTests.swift", "src/CaseTest.java", "CaseTest.php", "CaseTests.fs", "CaseTest.kt",
@@ -49,15 +49,15 @@ func TestDemoteTestsStablePartition(t *testing.T) {
 		{Name: "C", Path: "src/c.cs"},
 		{Name: "D", Path: "src/d_test.go"},
 	}
-	got := demoteTests(in, nil)
+	got := implementationSearch.order(in, nil)
 	want := []string{"A", "C", "B", "D"} // product first, each group stable
 	for i, w := range want {
 		if got[i].Name != w {
-			t.Fatalf("demoteTests order = %v, want %v", names(got), want)
+			t.Fatalf("test order = %v, want %v", names(got), want)
 		}
 	}
 	if len(got) != len(in) {
-		t.Fatalf("demoteTests dropped results: %d != %d", len(got), len(in))
+		t.Fatalf("test ordering dropped results: %d != %d", len(got), len(in))
 	}
 }
 
@@ -66,7 +66,7 @@ func TestDemoteTestsProtectsExactCandidate(t *testing.T) {
 		{Name: "Other", Path: "src/a.cs"},
 		{Name: "SnapshotTests", Path: "src/test/SnapshotTests.cs"}, // a test, but explicitly requested
 	}
-	got := demoteTests(in, map[string]bool{"snapshottests": true})
+	got := implementationSearch.order(in, map[string]bool{"snapshottests": true})
 	if got[1].Name != "SnapshotTests" {
 		t.Fatalf("protected candidate was reordered: %v", names(got))
 	}

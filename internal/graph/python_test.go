@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 var pythonShapes = []byte(`from abc import ABC, abstractmethod
@@ -324,7 +326,7 @@ SELECT COALESCE(sn.qualified_name, '<file>'), dn.qualified_name, df.path, ed.kin
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	var out []string
 	for rows.Next() {
 		var src, dst, path, method string

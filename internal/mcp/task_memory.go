@@ -28,7 +28,7 @@ func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []tas
 			AcceptRefs: taskRefFilter(rc, matches),
 		}
 		for _, m := range matches {
-			if m.source == fileOutline || rc != nil && m.repo.rc != rc {
+			if m.source == fileOutline || m.hit.NodeID == "" || rc != nil && m.repo.rc != rc {
 				continue
 			}
 			if !slices.Contains(q.Files, m.hit.Path) {

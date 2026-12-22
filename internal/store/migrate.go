@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 38
+const schemaVersion = 39
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -826,6 +826,16 @@ BEGIN
   UPDATE memory_vector_state SET revision=revision+1;
 END;
 `, run: migrateBugSearch},
+	// v39: record tests embedded in source files. Rebuild the derived
+	// graph for new Rust syntax, documentation terms and call locations.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "is_test", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
 }
 
 type migrationColumn struct{ table, name, def string }

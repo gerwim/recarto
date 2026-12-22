@@ -2,6 +2,8 @@ package parse
 
 import (
 	"slices"
+	"strings"
+	"unicode"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
 )
@@ -18,12 +20,13 @@ func recoveredRustKeyword(n *sitter.Node, src []byte) string {
 	return ""
 }
 
-// rustType returns the nominal type at the end of a path. Type paths and
-// expression paths have different node kinds even for the same Type::<T>.
+// rustType returns the nominal type at the end of a path, or a complete
+// structural receiver. A raw pointer, tuple or array is a type in its
+// own right. Its methods do not belong to the pointee or element type.
 func rustType(n *sitter.Node) *sitter.Node {
 	for n != nil {
 		switch n.Kind() {
-		case "identifier", "type_identifier":
+		case "identifier", "type_identifier", "primitive_type", "never_type", "unit_type":
 			return n
 		case "scoped_identifier", "scoped_type_identifier":
 			n = n.ChildByFieldName("name")
@@ -35,10 +38,19 @@ func rustType(n *sitter.Node) *sitter.Node {
 			n = n.NamedChild(0)
 		case "tuple_type":
 			// A parenthesized trait object, unlike a tuple, has no comma.
-			if n.ChildCount() != 3 {
-				return nil
+			if n.ChildCount() == 3 {
+				n = n.NamedChild(0)
+				continue
 			}
-			n = n.NamedChild(0)
+			return rustStructuralType(n)
+		case "function_type":
+			if trait := n.ChildByFieldName("trait"); trait != nil {
+				n = trait
+				continue
+			}
+			return rustStructuralType(n)
+		case "pointer_type", "array_type", "macro_invocation":
+			return rustStructuralType(n)
 		default:
 			return nil
 		}
@@ -46,10 +58,51 @@ func rustType(n *sitter.Node) *sitter.Node {
 	return nil
 }
 
+// A type spelling becomes the prefix of every method name. Limit its
+// length and exclude arbitrary const expressions from that prefix.
+func rustStructuralType(n *sitter.Node) *sitter.Node {
+	if n.EndByte()-n.StartByte() > 256 || n.HasError() {
+		return nil
+	}
+	if length := n.ChildByFieldName("length"); length != nil {
+		switch length.Kind() {
+		case "identifier", "scoped_identifier", "integer_literal":
+		default:
+			return nil
+		}
+	}
+	return n
+}
+
+// Use the same spelling in impls, bindings and qualified calls. Keep
+// type punctuation but reject literals, comments and embedded blocks.
+// A macro-written type retains its spelling without guessing an expansion.
+func rustReceiverName(name string) string {
+	if !strings.ContainsAny(name, "[]*()!") {
+		return name
+	}
+	var prev rune
+	for _, r := range name {
+		if r == '\'' && (unicode.IsLetter(prev) || unicode.IsNumber(prev)) {
+			return ""
+		}
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.IsMark(r) &&
+			!unicode.IsSpace(r) && !strings.ContainsRune("_#[]*()!&':,;<>-", r) {
+			return ""
+		}
+		prev = r
+	}
+	name = strings.Join(strings.Fields(name), " ")
+	return strings.ReplaceAll(name, "::", ".")
+}
+
 // A Rust associated function has no receiver. It can be named through
 // Type::method or Self::method but cannot answer value.method().
 func (f *extraction) rustDeclaration(n *sitter.Node, s *Symbol) []*sitter.Node {
 	nodes := withAttributes(n, "attribute_item")
+	if s.Kind == "impl" {
+		s.Name = rustReceiverName(s.Name)
+	}
 	if s.Kind == "impl" || s.Kind == "trait" {
 		// A leading const is a sibling. A modifier after pub is already
 		// inside the declaration span and its body hash.
@@ -126,8 +179,30 @@ func rustMacroDefinition(args *sitter.Node, src []byte) *sitter.Node {
 	return nil
 }
 
+// The bang before a trait negates an impl. A bang in the receiver
+// (the never type or a macro) has no effect on the relationship.
+func negativeRustImpl(n *sitter.Node) bool {
+	if n.Kind() != "impl_item" {
+		return false
+	}
+	trait := n.ChildByFieldName("trait")
+	if trait == nil {
+		return false
+	}
+	for prev := trait.PrevSibling(); prev != nil; prev = prev.PrevSibling() {
+		if !prev.IsExtra() {
+			return prev.Kind() == "!"
+		}
+	}
+	return false
+}
+
 func (f *extraction) rustReference(m *match, e *Edge) bool {
 	switch m.reference {
+	case "extends":
+		if negativeRustImpl(m.node) {
+			e.Kind, e.Syntax = "references", "negative_impl"
+		}
 	case "macro":
 		if name := rustMacroDefinition(m.args, f.src); name != nil {
 			// Template contents contribute no calls or references.
@@ -140,7 +215,7 @@ func (f *extraction) rustReference(m *match, e *Edge) bool {
 		e.Syntax = "derive"
 	case "call":
 		if m.owner != nil {
-			e.Recv = f.text(rustType(m.owner))
+			e.Recv = rustReceiverName(f.text(rustType(m.owner)))
 			e.Syntax = rustPathSyntax(e.Recv)
 		} else if m.receiver != nil {
 			e.Syntax = "member"
@@ -176,7 +251,7 @@ func (f *extraction) rustBindingType(n *sitter.Node) string {
 			return ""
 		}
 	}
-	return f.text(rustType(n))
+	return rustReceiverName(f.text(rustType(n)))
 }
 
 // These macros consume data, syntax or tokens as text. Their contents

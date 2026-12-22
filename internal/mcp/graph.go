@@ -99,6 +99,8 @@ type GraphSymbol struct {
 	Signature     string  `json:"signature,omitempty"`
 	Line          int     `json:"line"`
 	Score         float64 `json:"score,omitempty"`
+	Relation      string  `json:"relation,omitempty"`
+	Match         string  `json:"match,omitempty"`
 }
 type SearchGraphOutput struct {
 	Count   int           `json:"count"`
@@ -127,7 +129,7 @@ func roundScore(s float64) float64 { return math.Round(s*1e4) / 1e4 }
 func searchSymbol(r graph.SearchResult, includeRefs bool) GraphSymbol {
 	name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
 	s := GraphSymbol{Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path,
-		Signature: r.Signature, Line: r.Line, Score: roundScore(r.Score)}
+		Signature: r.Signature, Line: r.Line, Score: roundScore(r.Score), Relation: r.Relation, Match: r.Match}
 	if includeRefs {
 		s.Ref = r.Ref()
 	}
@@ -135,7 +137,10 @@ func searchSymbol(r graph.SearchResult, includeRefs bool) GraphSymbol {
 }
 
 func searchGraph(ctx context.Context, a *app.App, in SearchGraphInput) (SearchGraphOutput, error) {
-	in.Limit = rowLimit(in.Limit, graph.DefaultSearchLimit, in.TokenBudget)
+	limit := rowLimit(in.Limit, graph.DefaultSearchLimit, in.TokenBudget)
+	// Probe one more result after ranking. An exactly full page can
+	// still be complete, including searches for a single definition.
+	in.Limit = limit + 1
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return SearchGraphOutput{}, err
@@ -146,9 +151,25 @@ func searchGraph(ctx context.Context, a *app.App, in SearchGraphInput) (SearchGr
 	} else {
 		out, err = searchGraphIn(ctx, t, in, ensureFresh(ctx, t))
 	}
-	if err == nil {
-		err = fitRows(&out, &out.PageInfo, &out.Results, &out.Count, in.TokenBudget)
+	if err != nil {
+		return out, err
 	}
+	if len(out.Results) > limit {
+		out.Results = out.Results[:limit]
+		out.Truncated = true
+		if served {
+			out.Hint = sharedCapHint(a)
+		}
+	}
+	out.Count = len(out.Results)
+	if out.Count == 0 && len(in.CandidateSymbols) == 0 {
+		hint := weakResultHint
+		if graph.ParseTask(in.Query).TypeQuestion() {
+			hint = "No direct type match with an indexed definition. Check find_implementations for unresolved bases."
+		}
+		out.Hint = joinHints(out.Hint, hint)
+	}
+	err = fitRows(&out, &out.PageInfo, &out.Results, &out.Count, in.TokenBudget)
 	return out, err
 }
 
@@ -157,24 +178,10 @@ func searchGraphIn(ctx context.Context, t *app.RepoContext, in SearchGraphInput,
 	if err != nil {
 		return SearchGraphOutput{}, err
 	}
-	out := SearchGraphOutput{Count: len(res), Results: make([]GraphSymbol, 0, len(res))}
+	out := SearchGraphOutput{Hint: fresh, Results: make([]GraphSymbol, 0, len(res))}
 	for _, r := range res {
 		out.Results = append(out.Results, searchSymbol(r, in.IncludeRefs))
 	}
-	if out.Count == 0 && len(in.CandidateSymbols) == 0 {
-		out.Hint = weakResultHint
-	}
-	// A full page of ranked hits likely means more match beyond the cap. Results
-	// are relevance-ordered so the top page usually suffices, but flag it rather
-	// than imply exhaustiveness and name the levers that sharpen the ranking.
-	limit := in.Limit
-	if limit <= 0 {
-		limit = graph.DefaultSearchLimit
-	}
-	if out.Count >= limit {
-		out.Hint = "More may match. Narrow with candidate_symbols, kind or language."
-	}
-	out.Hint = joinHints(fresh, out.Hint)
 	return out, nil
 }
 
@@ -182,7 +189,7 @@ func searchGraphIn(ctx context.Context, t *app.RepoContext, in SearchGraphInput,
 
 type TraceCallPathInput struct {
 	Repo          string  `json:"repo,omitempty" jsonschema:"served repo name or path"`
-	Symbol        string  `json:"symbol" jsonschema:"name or qualified name"`
+	Symbol        string  `json:"symbol" jsonschema:"name, qualified name or ref"`
 	Direction     string  `json:"direction,omitempty" jsonschema:"callers or callees (default callees)"`
 	Depth         int     `json:"depth,omitempty" jsonschema:"max chain depth (default 3)"`
 	MinConfidence float64 `json:"min_confidence,omitempty" jsonschema:"0-1. Default 0 keeps low confidence only as fallback"`
@@ -242,18 +249,20 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 	if dir == "" {
 		dir = "callees"
 	}
-	chains, suggestions, err := t.Graph.TraceCallPathFiltered(ctx, t.Git.Worktree, in.Symbol, dir, in.Depth, in.MinConfidence)
+	trace, err := t.Graph.TraceCallPath(ctx, t.Git.Worktree, in.Symbol, dir, in.Depth, in.MinConfidence)
+	chains, suggestions := trace.Chains, trace.Suggestions
 	if err != nil {
 		return TraceCallPathOutput{}, err
 	}
 	out := TraceCallPathOutput{Chains: make([][]TraceHop, 0, len(chains)), Suggestions: suggestions}
+	out.Truncated = trace.Truncated
 	// A legend only helps when there are chains to read; an unknown-symbol miss
 	// returns empty chains + suggestions, where a legend is just noise.
 	if len(chains) > 0 {
 		if dir == "callers" {
-			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so the outer caller is first and " + leafName(in.Symbol) + " is last."
+			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so the outer caller is first and " + leafName(chains[0][0].Name) + " is last."
 		} else {
-			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so " + leafName(in.Symbol) + " is first and the deepest callee is last."
+			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so " + leafName(chains[0][0].Name) + " is first and the deepest callee is last."
 		}
 	}
 	for _, ch := range chains {
@@ -262,7 +271,7 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 			hops[i] = TraceHop{
 				Symbol: n.Name, Path: n.Path, Line: n.Line,
 				Resolution: n.Resolution, Confidence: n.Confidence, Receiver: n.Receiver,
-				IsTest: graph.IsTestPath(n.Path),
+				IsTest: n.IsTest,
 			}
 		}
 		// Reverse callers chains so the structured order matches the legend's "calls"
@@ -296,7 +305,7 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 	// code", when the truth is usually a wrapper or sibling API the trace can't
 	// see (e.g. SearchContent vs SearchContentWithMeta). Say so and steer to
 	// find_references, which sees edges and text.
-	if dir == "callers" && out.Hint == "" {
+	if dir == "callers" && out.Hint == "" && len(chains) > 0 {
 		anyCaller, allTest := false, true
 		for _, hops := range out.Chains {
 			if len(hops) < 2 {
@@ -310,7 +319,7 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 			}
 		}
 		if anyCaller && allTest {
-			leaf := leafName(in.Symbol)
+			leaf := leafName(chains[0][0].Name)
 			out.Hint = fmt.Sprintf(testCallersHint, leaf, leaf)
 		}
 	}
@@ -813,7 +822,7 @@ func outlineOut(syms []graph.OutlineSymbol, fresh string) GetFileOutlineOutput {
 
 type FindImplementationsInput struct {
 	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
-	Symbol      string `json:"symbol" jsonschema:"the type's bare or qualified name"`
+	Symbol      string `json:"symbol" jsonschema:"type name, qualified suffix or ref"`
 	Direction   string `json:"direction,omitempty" jsonschema:"down (default) or up (supertypes)"`
 	Limit       int    `json:"limit,omitempty" jsonschema:"default 50"`
 	TokenBudget int    `json:"token_budget,omitempty"`
@@ -825,7 +834,8 @@ type ImplSymbol struct {
 	Kind          string `json:"kind,omitempty"`
 	Path          string `json:"path,omitempty"`
 	Line          int    `json:"line,omitempty"`
-	Relation      string `json:"relation"` // implements | extends
+	Relation      string `json:"relation"`        // implements | extends
+	Match         string `json:"match,omitempty"` // name for unresolved, methods or pointer_methods for Go
 }
 type FindImplementationsOutput struct {
 	Count   int          `json:"count"`
@@ -833,6 +843,14 @@ type FindImplementationsOutput struct {
 	Hint    string       `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Notes   []string     `json:"notes,omitempty"`
 	PageInfo
+}
+
+func implementationSymbol(r graph.SearchResult, repo string) ImplSymbol {
+	name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
+	return ImplSymbol{
+		Repo: repo, Name: name, QualifiedName: qual, Kind: r.Kind,
+		Path: r.Path, Line: r.Line, Relation: r.Relation, Match: r.Match,
+	}
 }
 
 func findImplementations(ctx context.Context, a *app.App, in FindImplementationsInput) (FindImplementationsOutput, error) {
@@ -854,11 +872,7 @@ func findImplementations(ctx context.Context, a *app.App, in FindImplementations
 }
 
 func implementationsIn(ctx context.Context, t *app.RepoContext, in FindImplementationsInput, fresh string) (FindImplementationsOutput, error) {
-	dir := in.Direction
-	if dir == "" {
-		dir = "down"
-	}
-	rels, err := t.Graph.Implementations(ctx, t.Git.Worktree, in.Symbol, dir, in.Limit+1)
+	rels, err := t.Graph.Implementations(ctx, t.Git.Worktree, in.Symbol, in.Direction, in.Limit+1)
 	if err != nil {
 		return FindImplementationsOutput{}, err
 	}
@@ -867,11 +881,7 @@ func implementationsIn(ctx context.Context, t *app.RepoContext, in FindImplement
 	out := FindImplementationsOutput{Count: len(rels), Results: make([]ImplSymbol, 0, len(rels)), Hint: fresh}
 	out.Truncated = more
 	for _, r := range rels {
-		name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-		out.Results = append(out.Results, ImplSymbol{
-			Name: name, QualifiedName: qual, Kind: r.Kind,
-			Path: r.Path, Line: r.Line, Relation: r.Relation,
-		})
+		out.Results = append(out.Results, implementationSymbol(r, ""))
 	}
 	return out, nil
 }

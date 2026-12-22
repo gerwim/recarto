@@ -29,6 +29,15 @@ func TestParseConcept(t *testing.T) {
 	}
 }
 
+func TestConceptKeepsTopicAfterLongInstructions(t *testing.T) {
+	const prompt = "I need help with the current implementation. Please review the whole project. " +
+		"Which tests cover repeated invoice charges? Please include the relevant source lines."
+	got := parseConcept(prompt)
+	if !got.question || got.intent != testSearch || !slices.Equal(got.words, []string{"repeated", "invoice", "charges"}) {
+		t.Errorf("unexpected intent or terms: %+v", got)
+	}
+}
+
 func TestConceptSearchUsesDeclarationLocationAndDocs(t *testing.T) {
 	e := newTestEngine(t)
 	indexGo(t, e, "store/inventory.go", `package store

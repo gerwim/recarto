@@ -24,8 +24,14 @@ func (e *Engine) Forget(ctx context.Context, id, reason string) (bool, error) {
 	var found bool
 	now := e.clk.Now().UnixMilli()
 	err := e.st.WriteTx(ctx, func(c store.Conn) error {
-		var got string
-		err := c.QueryRowContext(ctx, `SELECT id FROM memories WHERE id=?`, id).Scan(&got)
+		found = false
+		// Deletion wins at equal time. The logical clock of an imported
+		// row or any alias it absorbed can be ahead of our wall clock.
+		var version int64
+		err := c.QueryRowContext(ctx, `
+			SELECT MAX(created_at, updated_at, COALESCE(
+				(SELECT MAX(updated_at) FROM memory_sync_merges WHERE canonical_id=m.id), 0))
+			FROM memories m WHERE id=?`, id).Scan(&version)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -36,7 +42,7 @@ func (e *Engine) Forget(ctx context.Context, id, reason string) (bool, error) {
 		if err := e.deleteMemoryRows(ctx, c, []string{id}); err != nil {
 			return err
 		}
-		return e.upsertTombstone(ctx, c, id, now, false)
+		return e.upsertTombstone(ctx, c, id, max(now, version), false)
 	})
 	if err != nil {
 		return false, err

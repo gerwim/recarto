@@ -94,7 +94,7 @@ func withSynonyms(terms []string) []string {
 		add(t)
 	}
 	for _, t := range terms {
-		for _, syn := range graphSynonyms[t] {
+		for _, syn := range codeAliases(t) {
 			add(syn)
 		}
 	}

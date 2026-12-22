@@ -177,7 +177,7 @@ WITH knn AS (
     FROM node_vectors
    WHERE worktree = ? AND embedding MATCH ? AND k = ?
 )
-SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line, f.content_hash, knn.distance
+SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line, f.content_hash, n.is_test, knn.distance
   FROM knn
   JOIN nodes n ON n.id = knn.node_id
   JOIN files f ON f.id = n.file_id
@@ -202,7 +202,7 @@ SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line,
 		var r SearchResult
 		var dist float64
 		if err := rows.Scan(&r.NodeID, &r.Name, &r.QualifiedName, &r.Kind,
-			&r.Language, &r.Path, &r.Line, &r.fileHash, &dist); err != nil {
+			&r.Language, &r.Path, &r.Line, &r.fileHash, &r.isTest, &dist); err != nil {
 			return nil, err
 		}
 		r.Score = -dist // nearer = higher

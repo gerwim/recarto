@@ -21,6 +21,14 @@ func (f *extraction) csharpReference(m *match, e *Edge) {
 	case "extends", "calls", "annotates":
 		if m.typ != nil {
 			// Attributes, bases and constructors can all use namespace aliases.
+			// The namespace and the name may be on different lines.
+			// A type borrowed for implicit new is outside the call.
+			if e.StartByte == m.typ.StartByte() {
+				switch m.typ.Kind() {
+				case "qualified_name", "alias_qualified_name":
+					e.pointAt(m.typ.ChildByFieldName("name"))
+				}
+			}
 			typ := f.csharpType(m.typ)
 			if typ == "var" {
 				e.DstName = ""

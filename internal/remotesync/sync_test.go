@@ -298,7 +298,7 @@ func TestForgetThenStaleSnapshotDoesNotResurrect(t *testing.T) {
 	if got, _ := b.eng.GetByID(ctx, id); got != nil {
 		t.Fatalf("setup: B should have deleted the memory after pulling the tombstone: %+v", got)
 	}
-	ins, err := snapshot.SyncOnSessionStart(ctx, b.eng, b.st, repoDir)
+	ins, err := snapshot.SyncOnSessionStart(ctx, b.eng, repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}

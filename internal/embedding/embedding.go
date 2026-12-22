@@ -74,6 +74,20 @@ func (m *Model) load() {
 // Embed returns an L2-normalized embedding, or nil when no tokens are known or
 // an embedded asset is invalid. At most 2048 WordPiece tokens are pooled.
 func (m *Model) Embed(text string) []float32 {
+	var buf Buffer
+	return buf.Embed(m, text)
+}
+
+// Buffer reuses the storage for successive, short-lived embeddings.
+// Its zero value is ready to use. It belongs to one caller at a time.
+type Buffer struct {
+	ids    []int32
+	vector []float32
+}
+
+// Embed returns a vector valid until the next call on this buffer.
+// Use Model.Embed when the result needs to outlive the next call.
+func (b *Buffer) Embed(m *Model, text string) []float32 {
 	if m == nil {
 		return nil
 	}
@@ -81,12 +95,17 @@ func (m *Model) Embed(text string) []float32 {
 	if m.failed {
 		return nil
 	}
-	ids := m.tokenizer.Encode(text, 2048, -1)
-	if len(ids) == 0 {
+	b.ids = m.tokenizer.encode(b.ids[:0], text, 2048, -1)
+	if len(b.ids) == 0 {
 		return nil
 	}
-	vec := make([]float32, modelDim)
-	for _, id := range ids {
+	if b.vector == nil {
+		b.vector = make([]float32, modelDim)
+	} else {
+		clear(b.vector)
+	}
+	vec := b.vector
+	for _, id := range b.ids {
 		row := int(id) * modelDim
 		scale := m.scales[id]
 		for col := range vec {
