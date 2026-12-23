@@ -13,12 +13,21 @@ import (
 )
 
 type passagePolicy struct {
+	adaptive       bool
 	expand         expansion
 	selectPassages func(retrieval.Query, []retrieval.Candidate, int, func(retrieval.Passage) int) []retrieval.Passage
 }
 
 var passagePolicies = map[string]passagePolicy{
+	"auto_v1":     {adaptive: true, expand: callsOrMembers, selectPassages: retrieval.Select},
 	"passages_v1": {expand: callsOrMembers, selectPassages: retrieval.Select},
+}
+
+func (p passagePolicy) needsNarrowing(lead taskMatch, clues graph.TaskHints) bool {
+	if lead.ambiguous {
+		return true
+	}
+	return !p.adaptive && (lead.source == fileOutline || clues.Definition && clues.WantsTests)
 }
 
 // Exact relationships, ambiguous names, file outlines and structural
@@ -67,8 +76,15 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 	if matches[0].source == namedTask {
 		resolved = clues.Names
 	}
-	pool := passageSeeds(matches[:min(len(matches), taskSymbolLimit)])
 	query := retrieval.Interpret(plan.code, resolved)
+	// A numeric condition can distinguish near-identical declarations.
+	// Check the lookahead result already fetched for truncation before
+	// applying the display limit. Keep the normal scope for navigation.
+	limit := taskSymbolLimit
+	if matches[0].source == rankedTask && query.HasNumber() {
+		limit++
+	}
+	pool := passageSeeds(matches[:min(len(matches), limit)])
 	pool.expand(ctx, policy.expand, clues, query.Residual())
 	symbols, partial := taskLocations(ctx, a, pool.matches)
 	if err := pool.read(ctx); err != nil {
@@ -77,6 +93,8 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 	out.Truncated = out.Truncated || pool.partial || partial
 	view := passageView{pool: pool, symbols: symbols, query: query, policy: policy}
 	chosen := policy.selectPassages(query, pool.sources, out.passageCapacity(budget), view.cost)
+	location := query.Companion(pool.sources, chosen)
+	planned := len(chosen)
 	scope := pool.memorySubjects(matches, chosen)
 	notes, incomplete, err := taskMemories(ctx, a, plan.repos, scope, in, clues)
 	if err != nil {
@@ -97,11 +115,23 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 		notes = notes[1:]
 		chosen = view.refit(chosen, out.passageCapacity(budget))
 	}
+	// Resolve memory first. An optional continuation cannot grant
+	// additional scope or displace a selected record.
+	if policy.adaptive && len(notes) == 0 {
+		chosen = view.continueCall(ctx, a, &out, chosen, budget)
+	}
 	usage := view.addSource(&out, chosen, topIndex, budget)
 	for _, note := range notes {
 		addNote(note)
 	}
 	view.addConnection(&out, chosen, budget)
+	if policy.adaptive && matches[0].source == rankedTask {
+		view.addAlternatives(ctx, &out, chosen, clues, budget)
+	} else if location >= 0 && len(chosen) == planned && chosen[0].Index == topIndex {
+		// Memory can displace an optional location. A location cannot
+		// expand memory scope or earn credit for delivered source.
+		out.addTaskSymbol(symbols[location], budget)
+	}
 	return out.finish(ctx, budget, delivered, usage...)
 }
 
@@ -121,7 +151,11 @@ func (v passageView) row(p retrieval.Passage) TaskSymbol {
 }
 
 func (v passageView) cost(p retrieval.Passage) int {
-	data, _ := json.Marshal(v.row(p))
+	return passageCost(v.row(p))
+}
+
+func passageCost(s TaskSymbol) int {
+	data, _ := json.Marshal(s)
 	return len(data) + 1
 }
 
@@ -165,20 +199,34 @@ func (v passageView) addSource(out *TaskContextOutput, chosen []retrieval.Passag
 		if p.Excerpt {
 			out.Truncated = true
 		} else {
-			usage = append(usage, v.pool.sources[p.Index].Definition.Usage)
+			usage = append(usage, v.pool.sources[p.Index].Definition.Usage(p.Text))
 		}
 	}
 	return usage
 }
 
 func (v passageView) addConnection(out *TaskContextOutput, chosen []retrieval.Passage, budget int) {
-	if len(chosen) == 2 {
-		if site, ok := v.pool.sources[chosen[1].Index].CallIn(chosen[0]); ok {
-			from, to := out.Symbols[0], out.Symbols[1]
-			call := TaskCall{Repo: from.Repo, Caller: from.Symbol, Callee: to.Symbol, Path: from.Path, Line: site.Line, Confidence: site.Confidence}
-			if !appendWithin(&out.Calls, call, out, &out.BudgetUsed, budget) {
-				out.Truncated = true
-			}
-		}
+	if len(chosen) != 2 {
+		return
+	}
+	site, reverse, ok := v.pool.sources[chosen[1].Index].Connection(chosen[0], chosen[1])
+	if !ok {
+		return
+	}
+	from, to := out.Symbols[0], out.Symbols[1]
+	if reverse {
+		from, to = to, from
+	}
+	out.addPassageCall(from, to, site, budget)
+}
+
+func passageCall(from, to TaskSymbol, site retrieval.Call) TaskCall {
+	return TaskCall{Repo: from.Repo, Caller: from.Symbol, Callee: to.Symbol, Path: from.Path, Line: site.Line, Confidence: site.Confidence}
+}
+
+func (out *TaskContextOutput) addPassageCall(from, to TaskSymbol, site retrieval.Call, budget int) {
+	call := passageCall(from, to, site)
+	if !appendWithin(&out.Calls, call, out, &out.BudgetUsed, budget) {
+		out.Truncated = true
 	}
 }

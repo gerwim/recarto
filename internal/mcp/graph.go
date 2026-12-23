@@ -504,6 +504,7 @@ type ContentMatch struct {
 	Path   string `json:"path"`
 	Line   int    `json:"line"`
 	Text   string `json:"text"`
+	Scope  string `json:"scope,omitempty"`  // parent of a configuration key
 	Symbol string `json:"symbol,omitempty"` // enclosing definition's qualified name
 	Kind   string `json:"kind,omitempty"`   // enclosing definition's kind
 }

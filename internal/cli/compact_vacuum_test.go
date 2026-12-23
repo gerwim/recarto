@@ -19,9 +19,9 @@ import (
 	"github.com/gerwim/recarto/internal/store"
 )
 
-const reclaimLines = "fts optimized: 4 index(es)\nvacuumed: freed pages returned to the OS\n"
+const reclaimLines = "fts optimized: 5 index(es)\nvacuumed: freed pages returned to the OS\n"
 
-var compactFTSTables = []string{"memories_fts", "nodes_fts", "nodes_fts_stem", "nodes_fts_tri"}
+var compactFTSTables = []string{"memories_fts", "nodes_fts", "nodes_fts_stem", "nodes_fts_tri", "source_fts"}
 
 func fragmentFTS(t *testing.T, a *app.App) {
 	t.Helper()
@@ -39,6 +39,8 @@ func fragmentFTS(t *testing.T, a *app.App) {
 						_, err = c.ExecContext(ctx, `INSERT INTO memories_fts(memory_id, search_text) VALUES (?, ?)`, id, "alpha "+token)
 					case "nodes_fts", "nodes_fts_stem":
 						_, err = c.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(node_id, name, qualified_name) VALUES (?, ?, ?)`, table), id, token, "pkg."+token)
+					case "source_fts":
+						_, err = c.ExecContext(ctx, `INSERT INTO source_fts(rowid,tags) VALUES (?,?)`, k+1, "alpha "+token)
 					case "nodes_fts_tri":
 						_, err = c.ExecContext(ctx, `INSERT INTO nodes_fts_tri(node_id, content) VALUES (?, ?)`, id, "alpha "+token)
 					}
@@ -57,7 +59,9 @@ func fragmentFTS(t *testing.T, a *app.App) {
 				for k := start; k < start+10; k++ {
 					id := fmt.Sprintf("n%d", k)
 					var err error
-					if table == "memories_fts" {
+					if table == "source_fts" {
+						_, err = c.ExecContext(ctx, `DELETE FROM source_fts WHERE rowid=?`, k+1)
+					} else if table == "memories_fts" {
 						_, err = c.ExecContext(ctx, `DELETE FROM memories_fts WHERE memory_id = ?`, id)
 					} else {
 						_, err = c.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE node_id = ?`, table), id)
@@ -122,6 +126,8 @@ func ftsMatches(t *testing.T, a *app.App, table, query string) []string {
 	idColumn := "node_id"
 	if table == "memories_fts" {
 		idColumn = "memory_id"
+	} else if table == "source_fts" {
+		idColumn = "rowid"
 	}
 	rows, err := a.Store.DB.QueryContext(ctx,
 		fmt.Sprintf(`SELECT %s FROM %s WHERE %s MATCH ?`, idColumn, table, table), query)

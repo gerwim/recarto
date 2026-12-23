@@ -68,12 +68,13 @@ const (
 	testedBehavior
 	namedEntry
 	directLink
+	sharedMethod
 	signalCount
 )
 
 type overviewEvidence [signalCount]float64
 
-func (n *overviewNode) evidence(subject *overviewNode) overviewEvidence {
+func (n *overviewNode) evidence(subject *overviewNode, shared map[string]int) overviewEvidence {
 	if !n.operation() {
 		return overviewEvidence{}
 	}
@@ -82,6 +83,9 @@ func (n *overviewNode) evidence(subject *overviewNode) overviewEvidence {
 	// direct local evidence even if it is seldom called externally.
 	if subject != nil && n.result.Path == subject.result.Path {
 		v[localBehavior] = float64(1 + len(n.calls))
+		if n.result.Kind == "method" {
+			v[sharedMethod] = float64(shared[n.key])
+		}
 	}
 	if n.match >= topicInScope {
 		v[productionUse] = float64(n.users)
@@ -95,6 +99,35 @@ func (n *overviewNode) evidence(subject *overviewNode) overviewEvidence {
 	return v
 }
 
+// When a type has multiple definitions, methods common to these files
+// help explain the selected type. This is a ranking signal only. Never
+// attribute an ambiguous call to a particular implementation.
+func sharedMethods(nodes []*overviewNode, subject *overviewNode) map[string]int {
+	if subject == nil || !IsTypeKind(subject.result.Kind) {
+		return nil
+	}
+	type entry struct{ key, path string }
+	seen := make(map[entry]bool)
+	out := make(map[string]int)
+	s := subject.result
+	for _, n := range nodes {
+		r := n.result
+		if r.Kind != "method" || r.Language != s.Language || r.Path == s.Path {
+			continue
+		}
+		i := lastDot(r.QualifiedName)
+		if i < 1 || r.QualifiedName[:i] != s.QualifiedName {
+			continue
+		}
+		k := entry{n.key, r.Path}
+		if !seen[k] {
+			out[n.key]++
+			seen[k] = true
+		}
+	}
+	return out
+}
+
 // A fact is either a declaration or a direct call with both endpoints.
 // The latter can bring in an otherwise unnamed coordinator, but never
 // without the evidence connecting it to the topic.
@@ -104,12 +137,13 @@ type overviewFact struct {
 }
 
 func overviewFacts(nodes []*overviewNode, subject *overviewNode) []overviewFact {
+	shared := sharedMethods(nodes, subject)
 	index := make(map[string]*overviewNode, len(nodes))
 	facts := make([]overviewFact, 0, len(nodes))
 	for _, n := range nodes {
 		index[n.result.NodeID] = n
 		if n.match != topicByCall {
-			facts = append(facts, overviewFact{first: n, value: n.evidence(subject)})
+			facts = append(facts, overviewFact{first: n, value: n.evidence(subject, shared)})
 		}
 	}
 	for _, from := range nodes {
@@ -122,7 +156,7 @@ func overviewFacts(nodes []*overviewNode, subject *overviewNode) []overviewFact 
 			if to.match < topicInScope || !to.operation() || to.key == from.key {
 				continue
 			}
-			value := from.evidence(subject).union(to.evidence(subject))
+			value := from.evidence(subject, shared).union(to.evidence(subject, shared))
 			value[directLink] = site.confidence * float64(1+from.users) * float64(to.users)
 			facts = append(facts, overviewFact{first: to, second: from, value: value})
 		}
@@ -187,6 +221,7 @@ func selectOverview(nodes []*overviewNode, limit int) []SearchResult {
 	chosen := make(map[string]*overviewNode)
 	paths := make(map[string]bool)
 	out := make([]SearchResult, 0, min(len(nodes), limit))
+	group := &resultGroup{}
 	add := func(n *overviewNode) {
 		if n == nil || chosen[n.key] != nil || len(out) >= limit {
 			return
@@ -195,12 +230,13 @@ func selectOverview(nodes []*overviewNode, limit int) []SearchResult {
 		r := n.result
 		paths[r.Path] = true
 		r.Score = 1 / float64(1+len(out))
-		r.overview = &n.overviewLinks
+		n.group = group
+		r.links = &n.resultLinks
 		out = append(out, r)
 	}
 	if subject != nil {
 		add(subject)
-		covered = subject.evidence(subject)
+		covered = subject.evidence(subject, nil)
 	}
 	for len(out) < limit {
 		var best overviewFact

@@ -52,7 +52,7 @@ type queryWord struct {
 
 // Literal words and abbreviations outrank derived forms. The local
 // model can still supply stronger evidence for a particular spelling.
-func (q queryWord) match(word string, vector []float32) float64 {
+func (q queryWord) match(word string, vector []float32, explain bool) float64 {
 	switch {
 	case q.text == word:
 		return 1
@@ -68,6 +68,9 @@ func (q queryWord) match(word string, vector []float32) float64 {
 			return max(score, .75)
 		}
 	}
+	if explain && score < .75 && relatedWord(q.text, word) {
+		return .75
+	}
 	return score
 }
 
@@ -78,7 +81,7 @@ func (r *conceptRanker) word(word string) wordScores {
 	var out wordScores
 	v := r.buffer.Embed(r.model, word)
 	for i, term := range r.words {
-		out[i] = term.match(word, v)
+		out[i] = term.match(word, v, r.query.explain)
 	}
 	// A joined spelling covers both parts of the query.
 	for i := 1; i < len(r.words); i++ {
@@ -132,6 +135,9 @@ func (r *conceptRanker) score(h *conceptHit, best float64) conceptRank {
 	add(strings.Fields(h.declaration), .7)
 	add(strings.Fields(h.location), .75)
 	add(strings.Fields(h.documentation), .82)
+	if h.behavior != nil {
+		add(h.behavior.called, .75)
+	}
 	pooled := similarity(r.pooled, r.buffer.Embed(r.model, text.String()))
 	strong := 0
 	var coverage float64
@@ -151,6 +157,9 @@ func (r *conceptRanker) score(h *conceptHit, best float64) conceptRank {
 	lexical := h.result.Score / best
 	score := .4*lexical + coverage + .4*(balance+title+pooled)
 	score *= r.query.intent.kindWeight(h.result.Kind)
+	if h.behavior != nil {
+		score = h.behavior.boost(score)
+	}
 	return conceptRank{score, r.evidence(strong, coverage, pooled)}
 }
 

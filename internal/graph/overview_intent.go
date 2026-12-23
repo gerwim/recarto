@@ -5,12 +5,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Match the entire request. "How do refunds work after a timeout?" needs
 // the specific timeout evidence, even when ordinary refunds are more popular.
 const (
-	overviewLead  = `^(?:please )?(?:(?:can|could|would) you (?:please )?)?`
+	overviewLead  = terms.RequestLead
 	overviewTopic = `(?:(?:the|an?|our) )?(.+)`
 	overviewScope = `(?: (?:here|in (?:this|the) (?:repo|project|codebase|repository|app|application)))?$`
 )
@@ -18,6 +20,14 @@ const (
 var overviewPatterns = []*regexp.Regexp{
 	regexp.MustCompile(overviewLead + `(?:explain |show me |tell me )?how (?:(?:do|does) )?` + overviewTopic + ` works?` + overviewScope),
 	regexp.MustCompile(overviewLead + `(?:(?:(?:give|show) me )?(?:(?:an?|the) )?(?:high[- ]level )?overview of|walk me through|explain|tell me about) ` + overviewTopic + `$`),
+}
+
+func (q conceptQuery) behaviorTopic() (string, bool) {
+	if q.intent != implementationSearch || q.hints.Direction != "" || q.hints.Definition ||
+		q.hints.TypeQuestion() || q.hints.WantsTests || len(q.hints.Files) > 0 {
+		return q.text, false
+	}
+	return terms.Explanation(q.text)
 }
 
 // Use the focused question, so instructions about the response do not
@@ -72,5 +82,5 @@ func (q conceptQuery) overviewPlan(worktree string, explicit bool) (conceptQuery
 	if len(words) == 0 {
 		return conceptQuery{}, false
 	}
-	return conceptQuery{text: strings.Join(words, " "), words: words, question: true, intent: implementationSearch}, true
+	return conceptQuery{text: strings.Join(words, " "), words: words, question: true, explain: true, intent: implementationSearch}, true
 }

@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/gerwim/recarto/internal/ledger"
+	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/parse/grammar"
 	"github.com/gerwim/recarto/internal/secretfilter"
 	"github.com/gerwim/recarto/internal/store"
@@ -17,11 +17,20 @@ import (
 // SourceDefinition is a single version-checked definition. The source can
 // begin before the declaration line, e.g. at a Python decorator.
 type SourceDefinition struct {
-	Text       string
-	StartLine  int
-	StartByte  int
-	Statements []StatementSpan
-	Usage      SnippetUsage
+	Text          string
+	StartLine     int
+	StartByte     int
+	Statements    []StatementSpan
+	Documentation string // contiguous leading comment, including whitespace up to Text
+	usage         SnippetUsage
+}
+
+// Usage charges the full text that reached the agent, including optional
+// leading documentation. Partial statements earn no snippet credit.
+func (d SourceDefinition) Usage(text string) SnippetUsage {
+	u := d.usage
+	u.body = ledger.EstimateTokens(text)
+	return u
 }
 
 // StatementSpan is a complete top-level statement within Text. Byte
@@ -95,18 +104,28 @@ type evidenceReader struct {
 }
 
 func (r *evidenceReader) read(path, hash string) ([]byte, bool) {
+	src, ok := r.live(path, maxEvidenceFile)
+	if !ok || sha256hex(src) != hash {
+		return nil, false
+	}
+	return src, true
+}
+
+// live reads only regular files in this checkout. Consumers of indexed
+// metadata must use read above to verify the matching version.
+func (r *evidenceReader) live(path string, limit int) ([]byte, bool) {
 	f, size, err := openRegular(r.root, path)
 	if err != nil {
 		return nil, false
 	}
 	defer f.Close()
-	if size < 0 || size > maxEvidenceFile || size > int64(r.remaining) {
+	if size < 0 || size > int64(limit) || size > int64(r.remaining) {
 		return nil, false
 	}
 	r.spent += int(size)
 	r.remaining -= int(size)
 	src, err := readSourceBytes(f, size, &r.buf)
-	if err != nil || sha256hex(src) != hash {
+	if err != nil {
 		return nil, false
 	}
 	return src, true
@@ -139,6 +158,25 @@ SELECT n.id, n.kind, n.qualified_name, n.start_byte, n.end_byte, f.path, f.conte
 	return byID, err
 }
 
+// Include a whole adjacent comment or none of it. Keep the line endings
+// and indentation between the comment and the first declaration byte.
+func adjacentDocumentation(before []byte, language string) string {
+	doc := bytes.TrimLeft(precedingComment(before, language), "\r\n")
+	if len(doc) == 0 || len(doc) > maxDocBytes {
+		return ""
+	}
+	tail := before[max(0, len(before)-maxDocBytes):]
+	i := bytes.LastIndex(tail, doc)
+	if i < 0 || !utf8.Valid(tail[i:]) {
+		return ""
+	}
+	text := string(tail[i:])
+	if secretfilter.CheckText("documentation", text) != nil {
+		return ""
+	}
+	return text
+}
+
 func (e *Engine) collectDefinitions(ctx context.Context, src []byte, defs []SnippetCandidate, out map[string]SourceDefinition) {
 	var tree *sitter.Tree
 	triedFile := false
@@ -155,16 +193,18 @@ func (e *Engine) collectDefinitions(ctx context.Context, src []byte, defs []Snip
 		}
 		body := SourceDefinition{
 			Text: text, StartByte: d.startByte, StartLine: bytes.Count(src[:d.startByte], []byte("\n")) + 1,
-			Usage: SnippetUsage{ledger: e.led, path: d.Path, file: ledger.EstimateTokensBytes(len(src)), body: ledger.EstimateTokens(text)},
+			usage: SnippetUsage{ledger: e.led, path: d.Path, file: ledger.EstimateTokensBytes(len(src))},
 		}
-		// Parse just the verified declaration when possible. A method
-		// that needs an enclosing type can share one file-level fallback.
-		if !IsTypeKind(d.Kind) {
+		if IsTypeKind(d.Kind) {
+			body.Documentation = adjacentDocumentation(src[:d.startByte], d.language)
+		} else {
+			// Parse just the declaration when possible. A method that
+			// needs its enclosing type can share one file-level fallback.
 			if tree == nil {
 				body.Statements = fragmentSpans(src, d, body.StartLine)
 				if body.Statements == nil && !triedFile && ctx.Err() == nil {
 					triedFile = true
-					tree = grammar.ParseFragment(d.language, src)
+					tree = grammar.ParseSourceRange(d.language, src, src)
 				}
 			}
 			if tree != nil {
@@ -185,7 +225,7 @@ func fragmentSpans(src []byte, d SnippetCandidate, firstLine int) []StatementSpa
 	for start > 0 && (src[start-1] == ' ' || src[start-1] == '\t') {
 		start--
 	}
-	tree := grammar.ParseFragment(d.language, src[start:d.endByte])
+	tree := grammar.ParseSourceRange(d.language, src, src[start:d.endByte])
 	if tree == nil {
 		return nil
 	}
@@ -199,29 +239,9 @@ func fragmentSpans(src []byte, d SnippetCandidate, firstLine int) []StatementSpa
 // never descend through a control-flow node and lose the condition for a
 // return or throw. Unknown grammars fall back to the full definition.
 func statementSpans(root *sitter.Node, d SnippetCandidate, firstLine int) []StatementSpan {
-	n := root.NamedDescendantForByteRange(uint(d.startByte), uint(d.endByte))
-	if n == nil || n.HasError() {
-		return nil
-	}
-	if inner := n.ChildByFieldName("definition"); inner != nil {
-		n = inner
-	}
-	body := n.ChildByFieldName("body")
+	body := parse.StatementList(parse.CallableBodyAt(root, uint(d.startByte), uint(d.endByte)))
 	if body == nil || body.StartByte() < uint(d.startByte) || body.EndByte() > uint(d.endByte) {
 		return nil
-	}
-	switch body.Kind() {
-	case "block", "statement_block", "compound_statement", "function_body":
-	default:
-		return nil
-	}
-	// Go groups the statements in a list. Comments can be siblings
-	// of that list, so its position in the block isn't fixed.
-	for i := uint(0); i < min(body.NamedChildCount(), 256); i++ {
-		if list := body.NamedChild(i); list.Kind() == "statement_list" {
-			body = list
-			break
-		}
 	}
 	if body.NamedChildCount() > 256 {
 		return nil
@@ -229,26 +249,19 @@ func statementSpans(root *sitter.Node, d SnippetCandidate, firstLine int) []Stat
 	var spans []StatementSpan
 	for i := uint(0); i < body.NamedChildCount(); i++ {
 		child := body.NamedChild(i)
-		if child.IsExtra() || strings.Contains(child.Kind(), "comment") {
+		stmt := parse.StatementNode(child)
+		if stmt == nil {
 			continue
 		}
-		stmt := child
-		if child.Kind() == "expression_statement" && child.NamedChildCount() == 1 {
-			stmt = child.NamedChild(0)
-			if stmt.Kind() == "string" || stmt.Kind() == "concatenated_string" {
-				// A Python docstring alone cannot demonstrate behavior.
-				continue
-			}
-		}
-		control := stmt.ChildByFieldName("condition") != nil || stmt.ChildByFieldName("body") != nil
-		terminal := d.language == "rust" && i+1 == body.NamedChildCount() && !control
-		switch stmt.Kind() {
-		case "return_statement", "return_expression", "raise_statement", "throw_statement", "throw_expression":
-			terminal = true
-		}
+		control, terminal := parse.StatementFlow(stmt)
 		spans = append(spans, StatementSpan{Start: int(child.StartByte()) - d.startByte,
 			End: int(child.EndByte()) - d.startByte, Line: int(child.StartPosition().Row) + firstLine,
 			Control: control, FollowsGuard: terminal && len(spans) > 0 && spans[len(spans)-1].Control})
+	}
+	// The final expression can be an implicit result. Keep it with
+	// a preceding guard even if the body ends with a comment.
+	if last := len(spans) - 1; last > 0 && !spans[last].Control && spans[last-1].Control {
+		spans[last].FollowsGuard = true
 	}
 	return spans
 }

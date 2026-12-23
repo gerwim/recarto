@@ -804,6 +804,7 @@ func TestGraphTaskAndImpact(t *testing.T) {
 		{[]string{"context", "GetPrice", "--include-snippet"}, "func GetPrice()"},
 		{[]string{"context", "GetPrice", "--evidence", "passages_v1"}, "func GetPrice()"},
 		{[]string{"context", "GetPrice", "--evidence=passages_v1"}, "func GetPrice()"},
+		{[]string{"context", "What does GetPrice do?", "--evidence=auto_v1"}, "func GetPrice()"},
 		{[]string{"impact", "GetPrice", "--depth=1", "--token-budget", "180"}, "Calculate"},
 	} {
 		var out bytes.Buffer
@@ -822,6 +823,7 @@ func TestGraphTaskAndImpact(t *testing.T) {
 		{"impact", "X", "--evidence=passages_v1"}, {"context", "Price", "--evidence"},
 		{"context", "Price", "--evidence=unknown"},
 		{"context", "Price", "--evidence=passages_v1", "--include-snippet"},
+		{"context", "Price", "--evidence=auto_v1", "--include-snippet"},
 	} {
 		if err := Graph(context.Background(), a, &bytes.Buffer{}, args); err == nil {
 			t.Errorf("accepted %v", args)

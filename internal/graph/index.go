@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -129,6 +128,8 @@ type writeStmts struct {
 	id       int64
 	node     *sql.Stmt
 	nodeUpd  *sql.Stmt
+	formUpd  *sql.Stmt
+	source   *sql.Stmt
 	ftsRow   *sql.Stmt
 	fts      *sql.Stmt
 	ftsStem  *sql.Stmt
@@ -176,12 +177,14 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 	}
 	s.node = prep(`INSERT INTO nodes(id,file_id,kind,name,qualified_name,parent_name,signature,
 		   start_byte,end_byte,start_line,end_line,body_hash,dispatch,local_start_byte,local_end_byte,is_test,
-		   min_args,param_count,variadic,parameters,is_private,result_type,awaited_type)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		   min_args,param_count,variadic,parameters,is_private,result_type,awaited_type,body_form)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	s.nodeUpd = prep(`UPDATE nodes SET parent_name=?,signature=?,start_byte=?,end_byte=?,start_line=?,end_line=?,
 		   body_hash=?,dispatch=?,local_start_byte=?,local_end_byte=?,is_test=?,
-		   min_args=?,param_count=?,variadic=?,parameters=?,is_private=?,result_type=?,awaited_type=?
+		   min_args=?,param_count=?,variadic=?,parameters=?,is_private=?,result_type=?,awaited_type=?,body_form=?
 		 WHERE id=?`)
+	s.formUpd = prep(`UPDATE nodes SET body_form=? WHERE id=?`)
+	s.source = prep(`INSERT INTO source_fts(tags) VALUES (?)`)
 	s.ftsRow = prep(`INSERT INTO node_fts_rows(node_id) VALUES (?)`)
 	// OR REPLACE: a mapping rowid may land on an orphaned FTS row (its node deleted
 	// before node_fts_rows existed); overwrite it instead of failing.
@@ -208,7 +211,7 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 
 // Close releases the prepared statements (safe on a partially-prepared set).
 func (s *writeStmts) Close() {
-	for _, st := range []*sql.Stmt{s.node, s.nodeUpd, s.ftsRow, s.fts, s.ftsStem, s.ftsTri, s.edge, s.argument, s.result, s.member, s.binding, s.contains} {
+	for _, st := range []*sql.Stmt{s.node, s.nodeUpd, s.formUpd, s.source, s.ftsRow, s.fts, s.ftsStem, s.ftsTri, s.edge, s.argument, s.result, s.member, s.binding, s.contains} {
 		if st != nil {
 			_ = st.Close()
 		}
@@ -249,6 +252,7 @@ func signatureOf(src []byte, start uint, max int) string {
 // names, search terms and containment. The writer reserves local IDs and
 // splits the file path once. It never needs the source or syntax tree.
 type fileGraph struct {
+	source    string
 	results   []resultRow
 	arguments []argumentRow
 	nodes     []nodeRow
@@ -258,6 +262,7 @@ type fileGraph struct {
 }
 
 type nodeRow struct {
+	form                                      parse.BodyForm
 	resultType, awaitedType                   string
 	isTest, private                           bool
 	id, kind, name, qn, parentName, signature string
@@ -305,6 +310,7 @@ func buildFileGraph(path string, src []byte, res parse.Result) (fileGraph, error
 	spans := indexSpans(res.Symbols)
 	testFile := isTestPath(path)
 	g := fileGraph{
+		source:   sourceTags(path, src),
 		nodes:    make([]nodeRow, len(res.Symbols)),
 		edges:    make([]edgeRow, 0, len(res.Edges)+len(res.Arguments)),
 		bindings: make([]bindingRow, 0, len(res.Bindings)),
@@ -360,7 +366,8 @@ func buildFileGraph(path string, src []byte, res parse.Result) (fileGraph, error
 			documentation: docTerms(src, &s, res.Language),
 			startByte:     int64(s.StartByte), endByte: int64(s.EndByte),
 			startLine: int64(declLine), endLine: int64(s.EndLine),
-			bodyHash: s.BodyHash, dispatch: s.Dispatch, callParameters: callParameters{paramCount: -1}, localStart: int64(s.LocalStart), localEnd: int64(s.LocalEnd),
+			form: s.BodyForm, bodyHash: s.BodyHash, dispatch: s.Dispatch,
+			callParameters: callParameters{paramCount: -1}, localStart: int64(s.LocalStart), localEnd: int64(s.LocalEnd),
 			ftsName: ftsName, ftsQN: ftsQN, ftsTri: s.Name + " " + qn,
 		}
 		if s.Parameters != nil {
@@ -467,18 +474,23 @@ func (g *fileGraph) addCallDependencies(res parse.Result) {
 // insertDeltas).
 func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmts, worktree, path, lang string,
 	g fileGraph, hash, anchorHash string, mtime, size int64, ts stamp) error {
+	sourceID, err := st.writeSource(ctx, g.source)
+	if err != nil {
+		return err
+	}
 	var kept map[string]int64
 	// Upsert the files row and obtain its id.
 	var fileID string
-	err := c.QueryRowContext(ctx,
-		`SELECT id FROM files WHERE worktree=? AND path=?`, worktree, path).Scan(&fileID)
+	var refreshTerms, parserUpgrade bool
+	err = c.QueryRowContext(ctx,
+		`SELECT id, refresh_terms, reparse AND content_hash=? FROM files WHERE worktree=? AND path=?`, hash, worktree, path).Scan(&fileID, &refreshTerms, &parserUpgrade)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		fileID = st.nextID()
 		if _, err := c.ExecContext(ctx,
-			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,last_indexed_at)
-			 VALUES (?,?,?,?,?,?,?,?,?)`,
-			fileID, worktree, path, lang, hash, anchorHash, mtime, size, ts.now); err != nil {
+			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,last_indexed_at,source_rowid)
+			 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			fileID, worktree, path, lang, hash, anchorHash, mtime, size, ts.now, sourceID); err != nil {
 			return err
 		}
 		// A first index normally journals nothing (fresh-clone flood guard), but
@@ -494,8 +506,11 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		// Journal symbol-level deltas before the old rows are replaced — this is
 		// the only moment both node sets exist. Genuinely new files journal
 		// nothing (see the ErrNoRows recreate carve-out above).
-		if err := journalFileDeltas(ctx, c, worktree, path, fileID, g.nodes, ts); err != nil {
-			return err
+		// An unchanged source parsed with a newer grammar is not an edit.
+		if !parserUpgrade {
+			if err := journalFileDeltas(ctx, c, worktree, path, fileID, g.nodes, ts); err != nil {
+				return err
+			}
 		}
 		// Keep the ids of nodes whose identity survived the edit, so edges and
 		// candidates elsewhere that point at them stay valid (no ON DELETE SET
@@ -532,13 +547,13 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 			}
 		}
 		if _, err := c.ExecContext(ctx,
-			`UPDATE files SET language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,last_indexed_at=? WHERE id=?`,
-			lang, hash, anchorHash, mtime, size, ts.now, fileID); err != nil {
+			`UPDATE files SET refresh_terms=0,reparse=0,language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,last_indexed_at=?,source_rowid=? WHERE id=?`,
+			lang, hash, anchorHash, mtime, size, ts.now, sourceID, fileID); err != nil {
 			return err
 		}
 	}
 
-	location := strings.Join(searchWords(strings.TrimSuffix(path, filepath.Ext(path)), 24), " ")
+	location := locationTerms(path)
 	for i := range g.nodes {
 		n := &g.nodes[i]
 		rowID, exists := kept[n.id]
@@ -546,7 +561,7 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 			if _, err := st.nodeUpd.ExecContext(ctx, n.parentName, n.signature,
 				n.startByte, n.endByte, n.startLine, n.endLine,
 				n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest,
-				n.minArgs, n.paramCount, n.variadic, n.parameters, n.private, n.resultType, n.awaitedType, n.id); err != nil {
+				n.minArgs, n.paramCount, n.variadic, n.parameters, n.private, n.resultType, n.awaitedType, n.form, n.id); err != nil {
 				return err
 			}
 		} else {
@@ -557,8 +572,7 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		}
 		// Comments and parameter names can change even when a declaration
 		// retains its identity and its body hash.
-		if _, err := st.ftsStem.ExecContext(ctx, rowID, n.id, n.ftsName, n.ftsQN,
-			n.declaration, location, n.documentation); err != nil {
+		if err := st.writeDocument(ctx, rowID, n, location, exists && refreshTerms); err != nil {
 			return err
 		}
 	}
@@ -620,7 +634,7 @@ func (s *writeStmts) insertNode(ctx context.Context, fileID string, n *nodeRow) 
 		n.id, fileID, n.kind, n.name, n.qn, n.parentName, n.signature,
 		n.startByte, n.endByte, n.startLine, n.endLine,
 		n.bodyHash, n.dispatch, n.localStart, n.localEnd, n.isTest,
-		n.minArgs, n.paramCount, n.variadic, n.parameters, n.private, n.resultType, n.awaitedType); err != nil {
+		n.minArgs, n.paramCount, n.variadic, n.parameters, n.private, n.resultType, n.awaitedType, n.form); err != nil {
 		return 0, err
 	}
 	result, err := s.ftsRow.ExecContext(ctx, n.id)

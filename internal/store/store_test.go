@@ -978,3 +978,37 @@ func TestStorePathEscaping(t *testing.T) {
 		}
 	}
 }
+
+func TestPreflightAndServeShareTheFirstIntegrityCheck(t *testing.T) {
+	t.Setenv("RECARTO_QUICKCHECK_INTERVAL", "24h")
+	path := filepath.Join(t.TempDir(), "store.db")
+	ctx := t.Context()
+	prior := quickCheck
+	defer func() { quickCheck = prior }()
+	var calls int
+	quickCheck = func(ctx context.Context, db *sql.DB) error {
+		calls++
+		return prior(ctx, db)
+	}
+	check := func(option Option, want int) {
+		t.Helper()
+		st, err := Open(path, option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer storetest.Close(t, st)
+		if calls != want {
+			t.Errorf("%d checks, want %d", calls, want)
+		}
+		mustExec(t, st, `INSERT OR IGNORE INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at) VALUES('f','/wt','app.go','go','h',1,1,1)`)
+	}
+	check(BeforeFirstIndex(ctx), 1)
+	check(WithQuickCheck(ctx), 1)
+	// An incremental index must neither perform a full scan nor
+	// stamp the store when its scheduled server check is due.
+	if err := os.Remove(quickCheckStamp(path)); err != nil {
+		t.Fatal(err)
+	}
+	check(BeforeFirstIndex(ctx), 1)
+	check(WithQuickCheck(ctx), 2)
+}

@@ -17,6 +17,11 @@ func TestInterpretKeepsResidualFacts(t *testing.T) {
 	if len(Interpret(strings.Repeat("retry ", 256), nil).residual) != 1 {
 		t.Fatal("duplicate terms survive")
 	}
+	q = Interpret("Which user IDs?", nil)
+	m := matcher{q, make(map[string]coverage)}
+	if m.match("userID").count() != 2 || m.match("IDs").count() != 1 || m.match("ds") != 0 {
+		t.Errorf("acronym coverage for %q", q.Residual())
+	}
 }
 
 func body(text string) Candidate {
@@ -55,7 +60,7 @@ func TestSelectAnchorAndComplement(t *testing.T) {
 	cs := []Candidate{body("if throttle { return wait() }"), body("return throttle"), body("return retryDelay")}
 	cs[0].Origin = Subject
 	cs[2].Origin = Callee
-	cs[2].Calls = []Call{{Line: 7, StartByte: 21}}
+	cs[2].FromLead = []Call{{Line: 7, StartByte: 21}}
 	got := Select(q, cs, 100, raw)
 	if len(got) != 2 || got[0].Index != 0 || got[1].Index != 2 {
 		t.Fatalf("expected anchor and complementary body, got %+v", got)
@@ -87,16 +92,16 @@ func TestSelectUsesOnlyVisibleCalls(t *testing.T) {
 	cs[0].Definition.StartByte = 80
 	cs[1].Origin = Callee
 	cs[1].Name = "quotaError"
-	cs[1].Calls = []Call{{Line: 7, StartByte: 87, Confidence: "high"}}
+	cs[1].FromLead = []Call{{Line: 7, StartByte: 87, Confidence: "high"}}
 	got := Select(q, cs, 120, raw)
 	if len(got) != 2 || got[1].Index != 1 {
 		t.Fatalf("omitted helper behind supported call: %+v", got)
 	}
-	cs[1].Calls[0].StartByte = 79
+	cs[1].FromLead[0].StartByte = 79
 	if got = Select(q, cs, 120, raw); len(got) != 1 {
 		t.Errorf("included helper for a different expression on the same line: %+v", got)
 	}
-	cs[1].Calls[0].StartByte = 80 + len(cs[0].Definition.Text)
+	cs[1].FromLead[0].StartByte = 80 + len(cs[0].Definition.Text)
 	if got = Select(q, cs, 120, raw); len(got) != 1 {
 		t.Errorf("included helper following the visible range: %+v", got)
 	}
@@ -118,7 +123,7 @@ func TestSelectKeepsDistinctEvidenceAtEqualCoverage(t *testing.T) {
 	}
 	child := body("if status == 429 { retry() }")
 	child.Origin, child.Name = Callee, "quotaWindow"
-	child.Calls = []Call{{Line: 21, StartByte: strings.Index(text, call)}}
+	child.FromLead = []Call{{Line: 21, StartByte: strings.Index(text, call)}}
 	q := Interpret("When does Process retry on quota status 429?", []string{"Process"})
 	got := Select(q, []Candidate{parent, child}, 100, raw)
 	if len(got) != 2 || got[0].Text != call || got[1].Index != 1 {
@@ -144,7 +149,7 @@ func largeQuery() (Query, []Candidate) {
 	for i := range 8 {
 		candidates = append(candidates, Candidate{
 			Definition: base, Name: terms[i], Origin: Callee,
-			Calls: []Call{{StartByte: spans[i].Start, Line: i + 1}},
+			FromLead: []Call{{StartByte: spans[i].Start, Line: i + 1}},
 		})
 	}
 	return q, candidates
@@ -189,7 +194,7 @@ func TestSelectorPreservesCompleteNamedBehavior(t *testing.T) {
 	}
 	helper := body("if plan.trial { return 50 }; return plan.quota")
 	helper.Origin, helper.Name = Callee, "quotaFor"
-	helper.Calls = []Call{{Line: 7, StartByte: strings.Index(call, "quotaFor")}}
+	helper.FromLead = []Call{{Line: 7, StartByte: strings.Index(call, "quotaFor")}}
 	q := Interpret("When does the trial plan deny a quota of 50?", nil)
 	all := len(primary.Definition.Text) + len(helper.Definition.Text)
 	for capacity := len(primary.Definition.Text); capacity <= all; capacity++ {
@@ -215,5 +220,311 @@ func TestNumbersAreIndependentEvidence(t *testing.T) {
 		if q.numbers.count() != 1 || m.match(test.hit)&q.numbers == 0 || m.match(test.miss)&q.numbers != 0 {
 			t.Errorf("%s: numeric query terms %v should match %q only", test.query, q.residual, test.hit)
 		}
+	}
+}
+
+func TestProcessPairProtectsIndependentOperations(t *testing.T) {
+	q := Interpret("How do frames get decoded and verified?", nil)
+	if got := q.Residual(); got != "frames decoded verified" {
+		t.Fatalf("unexpected residual %q", got)
+	}
+	first := body("return decode(raw)")
+	first.Origin = Operation
+	helper := body("return decodeAgain(raw)")
+	helper.FromLead = []Call{{Line: 7, StartByte: 7, Confidence: "high"}}
+	second := body("return flags != 0")
+	second.Origin = Operation
+	cheap := body("ok")
+	cheap.Origin = Operation
+	page := Select(q, []Candidate{first, helper, second, cheap}, 100, raw)
+	if len(page) != 2 || page[0].Index != 0 || page[1].Index != 2 {
+		t.Errorf("repeated helper or cheaper alternative displaced independent operation: %+v", page)
+	}
+	page = Select(q, []Candidate{first, helper, second, cheap}, len(first.Definition.Text)+len(cheap.Definition.Text), raw)
+	if len(page) != 2 || page[1].Index != 3 {
+		t.Errorf("cheaper option should still compete when the stronger one cannot fit: %+v", page)
+	}
+	second.Origin = Ranked
+	if got := Select(q, []Candidate{first, second}, 100, raw); len(got) != 1 {
+		t.Errorf("unrelated ranked matches were paired: %+v", got)
+	}
+}
+
+func TestProcessPairPreservesCallInWindow(t *testing.T) {
+	const use = "verify_ticket(request)"
+	const other = "ticket.remove()"
+	text := other + "\n" + strings.Repeat(" ", 160) + use
+	first := body(text)
+	first.Origin = Operation
+	first.Definition.StartByte = 20
+	start := strings.Index(text, use)
+	first.Definition.Statements = []graph.StatementSpan{
+		{Start: 0, End: len(other), Line: 7},
+		{Start: start, End: len(text), Line: 8},
+	}
+	second := body("return check(request)")
+	second.FromLead = []Call{{Line: 8, StartByte: 20 + start, Confidence: "high"}}
+	q := Interpret("How does ticket processing work?", nil)
+	if q.Residual() != "ticket processing" {
+		t.Fatalf("residual %q", q.Residual())
+	}
+	for _, budget := range []int{len(use), 100} {
+		got := Select(q, []Candidate{first, second}, budget, raw)
+		if len(got) == 0 || got[0].Text != use || (len(got) == 2) != (budget == 100) {
+			t.Errorf("budget %d: expected the window showing the call, got %+v", budget, got)
+		}
+	}
+	second.FromLead[0].Line = 7
+	if got := Select(q, []Candidate{first, second}, 100, raw); len(got) != 1 || got[0].Text != other {
+		t.Errorf("accepted a site on the wrong line: %+v", got)
+	}
+}
+
+func TestProcessPairRequiresVisibleCaller(t *testing.T) {
+	const use = "verify_ticket(request)"
+	const other = "ticket.remove()"
+	text := other + "\n" + strings.Repeat(" ", 160) + use
+	first := body("return flags != 0")
+	first.Origin = Operation
+	another := body(text)
+	another.Definition.StartByte = 50
+	start := strings.Index(text, use)
+	another.Definition.Statements = []graph.StatementSpan{
+		{Start: 0, End: len(other), Line: 7},
+		{Start: start, End: len(text), Line: 8},
+	}
+	another.ToLead = []Call{{Line: 7, StartByte: 0}, {Line: 8, StartByte: 50 + start, Confidence: "high"}}
+	q := Interpret("How does ticket processing work?", nil)
+	selectPage := func() []Passage {
+		return Select(q, []Candidate{first, another}, 100, raw)
+	}
+	got := selectPage()
+	if len(got) != 2 || got[0].Index != 0 || got[1].Text != use {
+		t.Fatalf("missing source for the caller: %+v", got)
+	}
+	if site, reverse, ok := another.Connection(got[0], got[1]); !ok || !reverse || site.Line != 8 {
+		t.Errorf("incorrect caller or direction: %+v, reverse %t, ok %t", site, reverse, ok)
+	}
+	for _, site := range []Call{
+		{Line: 7, StartByte: 50 + start}, {Line: 8, StartByte: 50 + start - 1}, {Line: 8, StartByte: 50 + len(text)},
+	} {
+		another.ToLead = []Call{site}
+		if got := selectPage(); len(got) != 1 || got[0].Index != 0 {
+			t.Errorf("a hidden site recruited a caller: %+v", got)
+		}
+	}
+}
+
+func TestProcessPairOnlySpendsOnAdditionalDocumentation(t *testing.T) {
+	q := Interpret("How do lease rules limit concurrent readers?", nil)
+	const text = "type LeaseRule struct{}"
+	const doc = "// LeaseRule limits concurrent readers.\n"
+	c := body(text)
+	c.Name, c.Origin = "LeaseRule", Operation
+	c.Definition.StartByte = 120
+	pick := func(doc string, capacity int) Passage {
+		t.Helper()
+		c.Definition.Documentation = doc
+		got := Select(q, []Candidate{c}, capacity, raw)
+		if len(got) != 1 || got[0].Excerpt || !strings.HasSuffix(got[0].Text, text) {
+			t.Fatalf("missing complete definition: %+v", got)
+		}
+		return got[0]
+	}
+	got := pick(doc, len(doc+text))
+	if got.Text != doc+text || got.StartByte != 120-len(doc) || got.StartLine != 6 || got.EndLine != 7 {
+		t.Errorf("missing rule or wrong offsets: %+v", got)
+	}
+	if pick(doc, len(doc+text)-1).Text != text || pick("// LeaseRule: limited\n", 200).Text != text ||
+		pick("// A limit on concurrent readers.\n", 200).Text != text {
+		t.Error("included unaffordable or unrelated comment")
+	}
+	c.Origin = Subject
+	if pick(doc, 200).Text != text {
+		t.Error("changed an exact lookup")
+	}
+}
+
+func TestProcessPairCreditsActionsInCompleteDefinitions(t *testing.T) {
+	q := Interpret("How do frames decode and verify?", nil)
+	decode, verify := body("return raw >> 1"), body("return bits != 0")
+	decode.Name, decode.Origin = "decode", Operation
+	verify.Name, verify.Origin = "verify", Operation
+	incidental := body("log(frames, decode, verify)")
+	got := Select(q, []Candidate{decode, verify, incidental}, 200, raw)
+	if len(got) != 2 || got[0].Index != 0 || got[1].Index != 1 {
+		t.Errorf("a repeated mention displaced two implementations: %+v", got)
+	}
+}
+
+func TestProcessPairPrefersEvidenceOfAnotherAction(t *testing.T) {
+	q := Interpret("How do packets decode and verify?", nil)
+	lead := body("return verify(decode(packets))")
+	lead.Name, lead.Origin = "decode", Operation
+	repeated, action := body("return packets.decode()"), body("return packets.verify()")
+	for _, c := range []*Candidate{&repeated, &action} {
+		c.Definition.Statements = []graph.StatementSpan{{Start: 0, End: len(c.Definition.Text), Line: 7}}
+	}
+	repeated.Name, action.Name = "decode", "verify"
+	repeated.FromLead = []Call{{Line: 7, StartByte: 14}}
+	action.FromLead = []Call{{Line: 7, StartByte: 7}}
+	got := Select(q, []Candidate{lead, repeated, action}, 200, raw)
+	if len(got) != 2 || got[1].Index != 2 {
+		t.Errorf("a second decoder displaced verification: %+v", got)
+	}
+}
+
+func TestCompanionRequiresAnAdditionalStep(t *testing.T) {
+	q := Interpret("How does the frame queue read and write?", nil)
+	read, write, helper := body("read()"), body("write()"), body("write_now()")
+	read.Name, read.Origin = "read_frame", Operation
+	write.Name, write.Origin = "write_frame", Operation
+	helper.Name, helper.Origin = "write_frame_now", Operation
+	cs := []Candidate{read, write, helper}
+	one := []Passage{{Index: 0}}
+	two := []Passage{{Index: 0}, {Index: 2}}
+	if q.Companion(cs, one) != 1 || q.Companion(cs, two) != 1 {
+		t.Error("lost stronger location for the same action")
+	}
+	cs[2].Name = "read_frame_now"
+	if q.Companion(cs, two) != -1 {
+		t.Error("added a third, unrelated suggestion")
+	}
+	cs = cs[:2]
+	cs[1].Origin = Ranked
+	if q.Companion(cs, one) != -1 {
+		t.Error("added an unconnected alternative")
+	}
+	cs[1].FromLead = []Call{{Line: 20}}
+	if q.Companion(cs, one) != 1 {
+		t.Error("lost a directly connected operation")
+	}
+	cs[1].Name = "read"
+	if q.Companion(cs, one) != -1 {
+		t.Error("repeated the leader's action")
+	}
+	cs[1].Name = "write"
+	cs[1].Definition.Text = ""
+	if q.Companion(cs, one) != -1 {
+		t.Error("suggested an unverified source")
+	}
+}
+
+func TestProcessPreservesLeaderUnlessAnotherSourceShowsRequestedValue(t *testing.T) {
+	lead := body("return enqueue(x)")
+	lead.Name, lead.Origin = "submit", Operation
+	other := body("return client.submit(queue, retry, delay, 429)")
+	cs := []Candidate{lead, other}
+	for _, tc := range []struct {
+		task string
+		want int
+	}{
+		{"How does a client submit to a queue with a retry delay?", 0},
+		{"How does a client submit to a queue with a retry delay for 429?", 1},
+	} {
+		q := Interpret(tc.task, nil)
+		got := Select(q, cs, 120, raw)
+		if len(got) != 1 || got[0].Index != tc.want {
+			t.Errorf("%s: got %+v", tc.task, got)
+		}
+	}
+}
+
+func TestProcessWhenFirstStatementExceedsCapacity(t *testing.T) {
+	q := Interpret("How does the frame queue read, validate and dispatch?", nil)
+	lead := body(strings.Repeat("x", 130))
+	lead.Name, lead.Origin = "read_frame", Operation
+	sibling := body("return isValid(f)")
+	sibling.Name, sibling.Origin = "validate_frame", Operation
+	callee := body("return fire(f)")
+	callee.Name = "dispatch_frame"
+	callee.FromLead = []Call{{Line: 7, StartByte: 21}}
+	other := body("return frame.read(queue,validate,dispatch)")
+	other.Name = "unrelated"
+	cs := []Candidate{lead, other, sibling, callee}
+	check := func(want, location int) {
+		t.Helper()
+		got := Select(q, cs, 80, raw)
+		if len(got) != 1 || got[0].Index != want || q.Companion(cs, got) != location {
+			t.Fatalf("got %+v and location %d, want index %d and location %d", got, q.Companion(cs, got), want, location)
+		}
+	}
+	check(3, 0)
+	cs[3].FromLead = nil
+	check(2, 0)
+	cs[0].Definition = graph.SourceDefinition{}
+	check(2, -1)
+	cs[2].Origin = Ranked
+	check(1, -1)
+}
+
+func TestProcessPairKeepsRequestedStepAheadOfIncidentalCalls(t *testing.T) {
+	q := Interpret("How do events get decoded and queued?", nil)
+	lead := body("queue(decode(events)); log(events)")
+	lead.Name, lead.Origin = "decode", Operation
+	step, logging := body("return store.append(events)"), body("print(events)")
+	step.Name, step.FromLead = "queue", []Call{{Line: 7, StartByte: 0}}
+	logging.Name, logging.FromLead = "log", []Call{{Line: 7, StartByte: 23}}
+	cs := []Candidate{lead, step, logging}
+	got := Select(q, cs, len(lead.Definition.Text)+len(logging.Definition.Text), raw)
+	if len(got) != 1 || got[0].Index != 0 || q.Companion(cs, got) != 1 {
+		t.Errorf("secondary helper displaced the queued step: %+v", got)
+	}
+	got = Select(q, cs, 300, raw)
+	if len(got) != 2 || got[1].Index != 1 {
+		t.Errorf("missing queued step: %+v", got)
+	}
+	// The requested operation must have verified source.
+	cs[1].Definition = graph.SourceDefinition{}
+	got = Select(q, cs, 300, raw)
+	if len(got) != 2 || got[1].Index != 2 {
+		t.Errorf("unavailable source blocked the remaining evidence: %+v", got)
+	}
+}
+
+func TestProcessPairCreditsSpecificCallsConfirmedByTheirBody(t *testing.T) {
+	q := Interpret("How are frame checksums verified during stream reads?", nil)
+	lead := body("return verifyFrameChecksum(input)")
+	lead.Name, lead.Origin = "read", Operation
+	step := body("return checksum == input.sum")
+	step.Name, step.FromLead = "verifyFrameChecksum", []Call{{Line: 7, StartByte: 7}}
+	step.Definition.Statements = []graph.StatementSpan{{Start: 0, End: len(step.Definition.Text), Line: 7}}
+	other := body("return stream.read()")
+	other.Name, other.Origin = "openStream", Operation
+	got := Select(q, []Candidate{lead, other, step}, 200, raw)
+	if len(got) != 2 || got[1].Index != 2 {
+		t.Errorf("lost the implementation of the requested call: %+v", got)
+	}
+}
+
+func TestInterpretDerivedActionsOnlyForProcessQuestions(t *testing.T) {
+	for _, tc := range []struct {
+		task     string
+		resolved []string
+		want     int
+	}{
+		{"How does verification work?", nil, 1},
+		{"Where is verification defined?", nil, 0},
+		{"How does verification in Frame work?", []string{"Frame"}, 0},
+	} {
+		m := matcher{Interpret(tc.task, tc.resolved), make(map[string]coverage)}
+		if got := m.match("verify").count(); got != tc.want {
+			t.Errorf("%q matched %d terms, want %d", tc.task, got, tc.want)
+		}
+	}
+}
+
+func TestProcessDerivedNameInLocalVariableIsNotSourceEvidence(t *testing.T) {
+	q := Interpret("How are frames combined?", nil)
+	const assignment = "combination = settings()"
+	start := len(assignment) + 1
+	lead := body(assignment + "\n" + strings.Repeat("x", 120))
+	lead.Name, lead.Origin = "combineFrames", Operation
+	lead.Definition.Statements = []graph.StatementSpan{
+		{Start: 0, End: len(assignment), Line: 7},
+		{Start: start, End: len(lead.Definition.Text), Line: 8},
+	}
+	if got := Select(q, []Candidate{lead}, 60, raw); len(got) > 0 {
+		t.Errorf("a local variable alone justified an excerpt: %+v", got)
 	}
 }

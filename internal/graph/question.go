@@ -24,6 +24,9 @@ func compareConcepts(a, b *conceptHit) int {
 func questionDocument(h *conceptHit) string {
 	name := strings.Join(searchWords(h.result.QualifiedName, 36), " ")
 	doc := strings.Fields(h.documentation)
+	if b := h.behavior; b != nil && b.coherence > 0 {
+		doc = append(slices.Clone(b.near), doc...)
+	}
 	return strings.TrimSpace(name + " " + h.location + ". " + strings.Join(doc[:min(12, len(doc))], " "))
 }
 

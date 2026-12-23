@@ -16,7 +16,7 @@ import (
 )
 
 type TaskContextInput struct {
-	Evidence       string `json:"evidence,omitempty" jsonschema:"passages_v1 for behavior. Omit include_snippet."`
+	Evidence       string `json:"evidence,omitempty" jsonschema:"auto_v1 or passages_v1 (source). Omit include_snippet."`
 	Overview       bool   `json:"overview,omitempty" jsonschema:"map a feature and its calls"`
 	IncludeSnippet bool   `json:"include_snippet,omitempty" jsonschema:"whole top definition if unique and it fits"`
 	Task           string `json:"task" jsonschema:"question, symbol or file"`
@@ -101,7 +101,11 @@ func taskTests(ctx context.Context, matches []taskMatch) ([]TaskTest, bool) {
 			continue
 		}
 		more = more || impact.Truncated
-		for _, site := range impact.Tests {
+		// In an explanation let both operations contribute a test before
+		// filling the remaining slot with further examples of the first.
+		balance := m.hit.BehaviorMatch()
+		first := true
+		for _, site := range m.hit.TestsForTask(impact.Tests) {
 			if site.Confidence == "low" {
 				continue
 			}
@@ -110,11 +114,22 @@ func taskTests(ctx context.Context, matches []taskMatch) ([]TaskTest, bool) {
 			}) {
 				continue
 			}
-			if len(tests) == taskTestLimit {
-				return tests, true
+			test := TaskTest{Repo: m.repo.label, Path: site.Path, Line: site.Line,
+				Symbol: site.Symbol, For: m.hit.QualifiedName, Confidence: site.Confidence}
+			if balance && first && len(tests) > 1 {
+				tests = slices.Insert(tests, 1, test)
+			} else {
+				tests = append(tests, test)
 			}
-			tests = append(tests, TaskTest{Repo: m.repo.label, Path: site.Path, Line: site.Line,
-				Symbol: site.Symbol, For: m.hit.QualifiedName, Confidence: site.Confidence})
+			first = false
+			if len(tests) > taskTestLimit {
+				tests = tests[:taskTestLimit]
+				more = true
+				if !balance || checked == 2 {
+					return tests, more
+				}
+				break
+			}
 		}
 	}
 	return tests, more
@@ -223,6 +238,33 @@ func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []task
 	return graph.SnippetUsage{}
 }
 
+// Keep the two main results and any directly linked steps named
+// in the question. A full definition can displace later alternatives.
+func processPrefix(matches []taskMatch) int {
+	for i := len(matches) - 1; i >= 2; i-- {
+		if matches[i].hit.NamedStep(matches[0].hit) {
+			return i + 1
+		}
+	}
+	return min(2, len(matches))
+}
+
+// Keep a ranked prefix so every connecting call and test refers to
+// a visible definition. Zero defers snippet selection to the caller.
+func (out *TaskContextOutput) addRankedLocations(ctx context.Context, matches []taskMatch, symbols []TaskSymbol, bodyAfter, budget int) graph.SnippetUsage {
+	var usage graph.SnippetUsage
+	for i, symbol := range symbols {
+		if !appendWithin(&out.Symbols, symbol, out, &out.BudgetUsed, budget) {
+			out.Truncated = true
+			break
+		}
+		if i+1 == bodyAfter {
+			usage = out.addTaskSnippet(ctx, matches, budget)
+		}
+	}
+	return usage
+}
+
 // GetTaskContext joins the minimum useful evidence for a task in one call.
 // Share one budget across complete rows, giving direct answers first priority.
 func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskContextOutput, error) {
@@ -240,14 +282,20 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 	}
 	policy, enabled := passagePolicies[in.Evidence]
 	if in.Evidence != "" && (!enabled || in.IncludeSnippet) {
-		return out, fmt.Errorf("use evidence passages_v1 without include_snippet")
+		return out, fmt.Errorf("use evidence auto_v1 or passages_v1 without include_snippet")
 	}
-	rs, err := contextRepos(ctx, a, in.Repo)
+	request := planTask(in, enabled)
+	rs, err := request.contextRepos(ctx, a)
 	if err != nil {
 		return out, err
 	}
 	out.Notes = contextNotes(rs)
-	request := planTask(in, enabled)
+	if request.settings != nil {
+		settings, found, err := request.settingContext(ctx, a, rs, out, budget)
+		if err != nil || found {
+			return settings, err
+		}
+	}
 	if request.literal != "" {
 		return request.literalContext(ctx, a, rs, out, budget)
 	}
@@ -258,11 +306,8 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 	if err != nil {
 		return out, err
 	}
-	if (enabled || clues.ExcludeTests) && len(clues.Files) > 0 {
-		matches = slices.DeleteFunc(matches, func(m taskMatch) bool { return !slices.Contains(clues.Files, m.hit.Path) })
-	}
 	more := len(matches) > taskSymbolLimit
-	if enabled && passageRequest(matches, clues) {
+	if enabled && passageRequest(matches, clues) && (!policy.adaptive || request.needsSource(matches[0])) {
 		out.Truncated = more
 		plan := passagePlan{taskRequest: request, repos: rs, policy: policy, budget: budget}
 		return plan.assemble(ctx, a, out, matches)
@@ -272,43 +317,53 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 	if !enabled || len(scope) == 0 || scope[0].source != namedTask {
 		scope = matches
 	}
+	scope = locationSubjects(scope)
 	notes, incomplete, err := taskMemories(ctx, a, rs, scope, in, clues)
 	if err != nil {
 		return out, err
 	}
-	if enabled && len(matches) > 0 && (matches[0].ambiguous || matches[0].source == fileOutline || clues.Definition && clues.WantsTests) {
+	if enabled && len(matches) > 0 && policy.needsNarrowing(matches[0], clues) {
 		// Preserve the narrowing instructions and requested test evidence.
 		in.IncludeSnippet = true
 	}
 	symbols, partial := taskLocations(ctx, a, matches)
+	var usage graph.SnippetUsage
 	var evidence taskEvidence
-	if hasOverview(matches) {
-		// Reserve space for the definitions first. Keep a prefix so the
-		// snippet and any connecting calls refer to visible definitions.
-		for _, symbol := range symbols {
-			if !appendWithin(&out.Symbols, symbol, &out, &out.BudgetUsed, budget) {
-				more = true
-				break
-			}
+	overview := hasOverview(matches)
+	process := !overview && len(matches) > 0 && matches[0].hit.BehaviorMatch()
+	if overview || process {
+		// A requested body can precede alternatives when no memory
+		// competes for space. Keep the usual interleaving otherwise.
+		bodyAfter := 0
+		if process && in.IncludeSnippet && len(notes) == 0 {
+			bodyAfter = processPrefix(matches)
+		}
+		usage = out.addRankedLocations(ctx, matches, symbols, bodyAfter, budget)
+		if bodyAfter > 0 && len(out.Symbols) >= bodyAfter {
+			in.IncludeSnippet = false
 		}
 		matches = matches[:len(out.Symbols)]
 		symbols = nil
-		evidence = overviewEvidence(matches, clues)
+		evidence = linkedEvidence(matches, clues, overview)
+		if process && !clues.ExcludeTests {
+			tests, incomplete := taskTests(ctx, matches)
+			evidence.tests = tests
+			evidence.more = evidence.more || incomplete
+		}
 	} else {
 		evidence, err = relatedCode(ctx, matches, clues)
 		if err != nil {
 			return out, err
 		}
 	}
-	if enabled && len(matches) == 0 && (clues.Definition || len(notes) == 0) && evidence.note == "" {
+	if (enabled || len(clues.Files) != 0) && len(matches) == 0 && (clues.Definition || len(notes) == 0) && evidence.note == "" {
 		evidence.note = "No supported match in the index."
 		if len(clues.Files) > 0 {
 			evidence.note = "No matching definition in the named files."
 		}
 	}
-	out.Truncated = more || incomplete || partial || evidence.more || len(notes) > taskMemoryLimit
+	out.Truncated = out.Truncated || more || incomplete || partial || evidence.more || len(notes) > taskMemoryLimit
 	delivered := memoryPage{}
-	var usage graph.SnippetUsage
 	for i := 0; i < taskSymbolLimit; i++ {
 		if i < len(symbols) {
 			out.addTaskSymbol(symbols[i], budget)

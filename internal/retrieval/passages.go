@@ -10,10 +10,11 @@ import (
 type Origin uint8
 
 const (
-	Ranked  Origin = iota
-	Subject        // unambiguous, explicitly named definition
-	Callee         // unique target of a visible call in the subject
-	Member         // another declaration under the same indexed parent
+	Ranked    Origin = iota
+	Subject          // unambiguous, explicitly named definition
+	Callee           // unique target of a visible call in the subject
+	Member           // another declaration under the same indexed parent
+	Operation        // process leader or an independent part of the same question
 )
 
 // Candidate retains the verified version and its connection to the subject.
@@ -21,14 +22,12 @@ type Candidate struct {
 	Origin     Origin
 	Name       string
 	Definition graph.SourceDefinition
-	Calls      []Call
+	FromLead   []Call // sites in the leading definition calling this candidate
+	ToLead     []Call // sites in this candidate calling the leading definition
 }
 
-// Call is a unique, resolved outgoing edge from the first candidate.
-type Call struct {
-	Line, StartByte int
-	Confidence      string
-}
+// Call is a unique, resolved edge between a candidate and the leader.
+type Call = graph.MatchedCall
 
 // Passage indexes its candidate so callers can retain the original
 // repository, identity and version. Both lines are absolute and inclusive.
@@ -56,6 +55,7 @@ type alternatives struct {
 }
 
 type selection struct {
+	preferRank  bool
 	passages    []Passage
 	score, cost int
 }
@@ -64,6 +64,12 @@ type selection struct {
 // Exact ties keep the first in stable candidate and source order.
 func (s *selection) consider(score, cost int, a option, b *option) {
 	if score < s.score || score == s.score && cost >= s.cost {
+		return
+	}
+	// Price breaks ties between representations of a process step.
+	// An unrelated, shorter implementation must not win on price alone.
+	if s.preferRank && score == s.score && len(s.passages) > 0 &&
+		(a.Index != s.passages[0].Index || b != nil && len(s.passages) > 1 && b.Index != s.passages[1].Index) {
 		return
 	}
 	s.score, s.cost = score, cost
@@ -81,25 +87,42 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 	if capacity <= 0 {
 		return nil
 	}
-	m := matcher{q, make(map[string]coverage)}
+	// Match action names with the same vocabulary as graph search.
+	// Within source require stronger evidence. A derived word in a
+	// comment or a local variable alone cannot establish the operation.
+	names := matcher{q, make(map[string]coverage)}
+	m := names
+	if q.explain {
+		m.explain = false
+		m.cache = make(map[string]coverage)
+	}
 	groups := make([]alternatives, len(candidates))
-	links := statementLinks(candidates)
+	process := len(candidates) > 0 && candidates[0].Origin == Operation
 	subjects := 0
 	for i, c := range candidates {
 		if c.Origin == Subject {
 			subjects++
 		}
-		all := m.options(i, c.Definition, capacity, links)
+		name := names.match(c.Name)
+		all := m.options(i, c, name, capacity, statementLinks(i, candidates))
 		for j := range all {
+			// A full declaration with no statement boundaries contains
+			// its own name. Search already credited that spelling.
+			if process && len(c.Definition.Statements) == 0 {
+				all[j].coverage &^= name
+			}
 			all[j].cost = cost(all[j].Passage)
 		}
 		groups[i] = alternatives{
-			source: c, name: m.match(c.Name),
+			source: c, name: name,
 			options: slices.DeleteFunc(all, func(o option) bool { return o.cost > capacity }),
 		}
-		links = nil // all one-hop links originate in the first definition
 	}
-	var best selection
+	anchor := -1
+	if process {
+		anchor = processAnchor(groups)
+	}
+	best := selection{preferRank: process}
 	delegation := len(candidates) == 2 && delegates(candidates[0].Definition)
 	for i, group := range groups {
 		if subjects > 0 && group.source.Origin != Subject {
@@ -110,23 +133,99 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 		// requested subjects can still share space through excerpts.
 		protect := subjects == 1 && slices.ContainsFunc(group.options, func(o option) bool { return o.complete })
 		for _, primary := range group.options {
+			// A requested number can still establish that a lower match
+			// contains the decisive source.
+			if anchor >= 0 && i != anchor && primary.coverage&q.numbers == 0 {
+				continue
+			}
 			if protect && !primary.complete {
 				continue
 			}
-			score := q.primaryScore(primary)
-			best.consider(score, primary.cost, primary, nil)
-			if subjects > 0 {
-				q.comparePairs(&best, primary, score, groups[i+1:], capacity, delegation)
-			}
+			q.comparePrimary(&best, primary, &group, groups[i+1:], capacity, delegation)
 		}
 	}
 	return best.passages
 }
 
+// Keep the evidence tied to the ranked operation. When no complete
+// statement from it fits, prefer a requested operation connected by a
+// direct call, then another independently supported step.
+func processAnchor(groups []alternatives) int {
+	if len(groups[0].options) > 0 {
+		return 0
+	}
+	best := -1
+	for i := 1; i < len(groups); i++ {
+		g := &groups[i]
+		if len(g.options) == 0 || g.name&^groups[0].name == 0 {
+			continue
+		}
+		if g.source.connected() {
+			return i
+		}
+		if best < 0 && g.source.Origin == Operation {
+			best = i
+		}
+	}
+	return best
+}
+
+func (c Candidate) connected() bool { return len(c.FromLead) > 0 || len(c.ToLead) > 0 }
+
+// Companion supplies one navigation target. A location never asserts a
+// call or adds another source to the scope of memory recall.
+func (q Query) Companion(candidates []Candidate, chosen []Passage) int {
+	if len(chosen) == 0 || len(candidates) < 2 || candidates[0].Origin != Operation {
+		return -1
+	}
+	if i := chosen[0].Index; i != 0 {
+		c := candidates[i]
+		if candidates[0].Definition.Text != "" && (c.Origin == Operation || c.connected()) {
+			return 0
+		}
+		return -1
+	}
+	m := matcher{q, make(map[string]coverage)}
+	lead := m.match(candidates[0].Name)
+	if len(chosen) == 2 {
+		// A smaller implementation may have fit in place of a more
+		// relevant step. Keep the higher-ranked location only when
+		// both independently support the same requested action.
+		j := chosen[1].Index
+		if candidates[j].Origin != Operation {
+			return -1
+		}
+		action := m.match(candidates[j].Name) &^ lead
+		for i := 1; i < j; i++ {
+			c := candidates[i]
+			if c.Origin == Operation && c.Definition.Text != "" && m.match(c.Name)&action != 0 {
+				return i
+			}
+		}
+		return -1
+	}
+	for i, c := range candidates {
+		if i == 0 || c.Definition.Text == "" {
+			continue
+		}
+		linked := c.Origin == Ranked && c.connected()
+		if c.Origin == Operation || linked && m.match(c.Name)&^lead != 0 {
+			return i
+		}
+	}
+	return -1
+}
+
 // Preserve the retrieval leader against a lone incidental word.
 // Two additional words or a distinct literal can displace it.
-func (q Query) primaryScore(a option) int {
-	score := 1 + 4*q.support(a.coverage)
+func (q Query) primaryScore(a option, name coverage, explain bool) int {
+	words := a.coverage
+	if explain && a.complete {
+		// A complete step can implement an action named only by the
+		// declaration. Count each term once.
+		words |= name
+	}
+	score := 1 + 4*q.support(words)
 	if a.Index == 0 {
 		score += 5
 	}
@@ -136,41 +235,84 @@ func (q Query) primaryScore(a option) int {
 	return score
 }
 
-// Ranked guesses are alternatives. A pair needs an explicit subject and
-// another subject or a resolved relation. Check each link once per group.
-func (q Query) comparePairs(best *selection, a option, score int, rest []alternatives, capacity int, delegation bool) {
-	for _, group := range rest {
-		switch group.source.Origin {
-		case Ranked:
-			continue
-		case Callee:
-			if _, ok := group.source.CallIn(a.Passage); !ok {
-				continue
+// Compare a passage on its own and, for the process leader or a named
+// subject, with each affordable source of complementary evidence.
+func (q Query) comparePrimary(best *selection, a option, group *alternatives, rest []alternatives, capacity int, delegation bool) {
+	explain := a.Index == 0 && group.source.Origin == Operation
+	score := q.primaryScore(a, group.name, explain)
+	var actions coverage
+	if explain {
+		// Prefer a window that shows how two matches interact. Record
+		// which requested steps have an actual call inside that window.
+		var visible bool
+		for i := range rest {
+			g := &rest[i]
+			if _, ok := g.source.CallFrom(a.Passage); ok && g.source.Definition.Text != "" {
+				visible = true
+				actions |= g.name &^ group.name
 			}
 		}
-		operation := group.name & a.coverage
-		for _, b := range group.options {
+		if visible {
+			score++
+		}
+	}
+	best.consider(score, a.cost, a, nil)
+	if !explain && group.source.Origin != Subject {
+		return
+	}
+	for i := range rest {
+		other := &rest[i]
+		for _, b := range other.options {
 			if a.cost+b.cost > capacity {
 				continue
 			}
-			if gain := q.complement(a.coverage, b, group.source.Origin, operation, delegation); gain > 0 {
+			// A secondary helper must not displace a requested step
+			// just because its body is smaller. Companion can retain
+			// the step's location when the implementation won't fit.
+			if actions != 0 && other.source.Origin == Ranked && other.name&actions == 0 && b.coverage&q.numbers == 0 {
+				continue
+			}
+			gain := q.complement(a, b, group.name, other, delegation)
+			if gain > 0 {
 				best.consider(score+gain, a.cost+b.cost, a, &b)
 			}
 		}
 	}
 }
 
-// CallIn returns a site only when the caller's delivered bytes contain
-// the call. Line equality alone isn't enough for adjacent expressions.
-func (c Candidate) CallIn(p Passage) (Call, bool) {
-	if p.Index == 0 {
-		for _, site := range c.Calls {
-			if p.StartByte <= site.StartByte && site.StartByte < p.StartByte+len(p.Text) {
+// A line alone cannot distinguish adjacent expressions.
+func (p Passage) contains(site Call) bool {
+	return p.StartLine <= site.Line && site.Line <= p.EndLine &&
+		p.StartByte <= site.StartByte && site.StartByte < p.StartByte+len(p.Text)
+}
+
+// CallFrom requires the observed call inside the delivered lead passage.
+func (c Candidate) CallFrom(lead Passage) (Call, bool) {
+	if lead.Index == 0 {
+		for _, site := range c.FromLead {
+			if lead.contains(site) {
 				return site, true
 			}
 		}
 	}
 	return Call{}, false
+}
+
+// Connection returns a site only when the caller's delivered bytes contain
+// the call. Reverse means the supporting passage calls the leader.
+func (c Candidate) Connection(lead, other Passage) (site Call, reverse, ok bool) {
+	if lead.Index != 0 || other.Index == 0 {
+		return Call{}, false, false
+	}
+	if site, ok := c.CallFrom(lead); ok {
+		return site, false, true
+	}
+	for _, site := range c.ToLead {
+		if other.contains(site) {
+			return site, true, true
+		}
+	}
+	return Call{}, false, false
 }
 
 // A short wrapper may be entirely explained by the operation it
@@ -183,19 +325,42 @@ func delegates(d graph.SourceDefinition) bool {
 // A callee can explain an operation already named at its call site even
 // when the implementation uses different terminology. For a sibling we
 // require both a named operation and additional evidence in its body.
-func (q Query) complement(primary coverage, b option, origin Origin, operation coverage, delegation bool) int {
-	extra := b.coverage &^ primary
+func (q Query) complement(a, b option, leadName coverage, other *alternatives, delegation bool) int {
+	_, _, linked := other.source.Connection(a.Passage, b.Passage)
+	operation := other.name & a.coverage
+	extra := b.coverage &^ a.coverage
 	var support int
-	switch origin {
+	switch other.source.Origin {
+	case Ranked:
+		// Credit an action named at the call site and confirmed in
+		// the supporting code. A fragment that only repeats context
+		// cannot justify a pair.
+		confirmed := operation & b.coverage &^ leadName
+		if !linked || !b.complete && confirmed == 0 && extra == 0 {
+			return 0
+		}
+		if confirmed != 0 {
+			// A visible call and its implementation establish the
+			// requested operation even if only part of its name recurs.
+			return max(1+q.support(b.coverage), 4*q.support(operation&^leadName))
+		}
+		return 1 + q.support(b.coverage)
 	case Subject:
 		support = q.support(extra)
+	case Operation:
+		// A complete body can establish the second operation even
+		// when its action is only named by the declaration.
+		if !b.complete && extra == 0 {
+			return 0
+		}
+		support = 1 + q.support(extra)
 	case Callee:
-		if operation == 0 && extra == 0 && !delegation {
+		if !linked || operation == 0 && extra == 0 && !delegation {
 			return 0
 		}
 		support = 1 + q.support(b.coverage|operation)
 	case Member:
-		if operation == 0 || extra == 0 || primary&b.coverage == 0 {
+		if operation == 0 || extra == 0 || a.coverage&b.coverage == 0 {
 			return 0
 		}
 		support = q.support(b.coverage)
@@ -207,6 +372,9 @@ func (q Query) complement(primary coverage, b option, origin Origin, operation c
 	gain := 4*max(2, support) - 5
 	if b.complete {
 		gain++
+	}
+	if linked && other.source.Origin == Operation {
+		gain++ // break ties between independently supported steps
 	}
 	return gain
 }

@@ -6,6 +6,12 @@
 (class name: (_) @name) @definition.class
 
 (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression) (generator_function)]) @definition.function
+; A factory can bind a wrapped callback without proving the type of the
+; return value. webCallback restricts these to generator and curried forms.
+(variable_declarator name: (identifier) @name
+  value: (call_expression arguments: (arguments .
+    [(arrow_function) (function_expression) (generator_function)] .))) @definition.binding
+
 (assignment_expression left: (identifier) @name right: [(arrow_function) (function_expression) (generator_function)]) @definition.function
 (assignment_expression left: (member_expression property: (property_identifier) @name) right: [(arrow_function) (function_expression) (generator_function)]) @definition.function
 (pair key: (property_identifier) @name value: [(arrow_function) (function_expression) (generator_function)]) @definition.method

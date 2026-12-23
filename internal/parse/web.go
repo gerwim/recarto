@@ -5,6 +5,9 @@ import sitter "github.com/tree-sitter/go-tree-sitter"
 // Keep export/default, decorators, and the declaration keyword in snippets.
 // Each declarator of a shared declaration must keep its own distinct span.
 func webDeclaration(n *sitter.Node, s *Symbol) []*sitter.Node {
+	if s.Kind == "binding" && webCallback(n.ChildByFieldName("value")) == nil {
+		return nil
+	}
 	if s.Kind == "method" {
 		if hasChild(n, "static") {
 			s.Dispatch = "static"
@@ -21,6 +24,32 @@ func webDeclaration(n *sitter.Node, s *Symbol) []*sitter.Node {
 		n = p
 	}
 	return []*sitter.Node{n}
+}
+
+// A sole generator function or a callback passed to a curried factory
+// has its own navigable implementation. Keep the variable as a binding.
+// We cannot conclude that the factory returns a callable. Avoid ordinary
+// data transformations such as items.map(x => convert(x)).
+func webCallback(call *sitter.Node) *sitter.Node {
+	if call == nil || call.Kind() != "call_expression" {
+		return nil
+	}
+	args := call.ChildByFieldName("arguments")
+	if args == nil || args.NamedChildCount() != 1 {
+		return nil
+	}
+	fn := args.NamedChild(0)
+	switch fn.Kind() {
+	case "generator_function":
+		return fn
+	case "function_expression", "arrow_function":
+		callee := call.ChildByFieldName("function")
+		body := fn.ChildByFieldName("body")
+		if callee != nil && callee.Kind() == "call_expression" && body != nil && body.Kind() == "statement_block" {
+			return fn
+		}
+	}
+	return nil
 }
 
 // The query already emits a literal require as an import. Dynamic require

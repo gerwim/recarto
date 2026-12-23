@@ -45,6 +45,27 @@ func Words(s string) iter.Seq2[int, string] {
 	return parts(s, true)
 }
 
+// SingularAcronym drops a written plural only when capitalization supplies
+// the evidence. Lowercase words such as "status" and the name "CSS" keep
+// their spelling. Apply this after splitting, before case folding.
+func SingularAcronym(word string) string {
+	if len(word) < 3 || word[len(word)-1] != 's' {
+		return word
+	}
+	stem := word[:len(word)-1]
+	count := 0
+	for _, r := range stem {
+		if !unicode.IsUpper(r) {
+			return word
+		}
+		count++
+	}
+	if count < 2 {
+		return word
+	}
+	return stem
+}
+
 func parts(s string, text bool) iter.Seq2[int, string] {
 	return func(yield func(int, string) bool) {
 		start := -1
@@ -81,7 +102,14 @@ func boundary(prev, cur rune, suffix string) bool {
 		if unicode.IsUpper(prev) {
 			// A capital followed by a lowercase letter starts the next
 			// component at the end of an acronym run.
-			next, _ := utf8.DecodeRuneInString(suffix[utf8.RuneLen(cur):])
+			tail := suffix[utf8.RuneLen(cur):]
+			next, _ := utf8.DecodeRuneInString(tail)
+			// A terminal lowercase s belongs to the acronym (IDs,
+			// URLs). Keep splitting HTTPServer and XMLIsReady.
+			if next == 's' {
+				after, _ := utf8.DecodeRuneInString(tail[1:])
+				return unicode.IsLetter(after)
+			}
 			return unicode.IsLower(next)
 		}
 	}

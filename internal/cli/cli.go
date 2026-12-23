@@ -127,7 +127,7 @@ func Run(args []string, out io.Writer) (rerr error) {
 	}
 
 	contextQuery := cmd == "graph" && len(rest) > 0 && (rest[0] == "context" || rest[0] == "impact")
-	a, err := app.Open(app.Config{DecideCodeless: contextQuery})
+	a, err := app.Open(app.Config{DecideCodeless: contextQuery, BeforeFirstIndex: cmd == "index"})
 	if err != nil {
 		return err
 	}

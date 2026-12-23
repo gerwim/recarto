@@ -38,12 +38,12 @@ var instructionParts = []struct {
 	{nil, nil, "# Recarto\n\nThis repo uses **Recarto** for memory that persists across sessions"},
 	{needsGraph, nil, " and a code graph"},
 	{nil, nil, "."},
-	{nil, needsAnyTool, "\n\nUse the `recarto` MCP server. Load its tools on demand. Skip lookups when the context already answers the question.\n"},
-	{needsGraph, nil, "\n- Start with `get_task_context` for symbols, calls, changes and tests"},
-	{[]*features.Feature{features.GraphTools, features.MemoryTools}, nil, ", plus related memories and bugs"},
-	{needsGraph, nil, ". Set `include_snippet=true` for one body.\n- For a feature, pass its name as `task` with `overview=true`. Check gaps with `get_code_snippet`. Find symbols via `search_graph` (optional `candidate_symbols`), structure via `get_file_outline` and text via `search_content`.\n- Check callers and tests with `analyze_impact`. Verify uncertain links with `find_references` or `trace_call_path`.\n- Use `find_implementations` for subtypes, `find_annotated` for attributes, `query_graph` for filters, `get_architecture` for modules and `get_graph_delta` for changes."},
-	{needsMemory, nil, "\n- Use `recall_memory`, `search_bugs` or `list_memory` for deeper history. Use `get_memory` only for missing details. Verify stale notes with `rate_memory`. Remove errors with `forget_memory`.\n- Save durable lessons with `record_memory` and fixes with `record_bug`. Anchor each bug, decision or do-not-repeat to files or symbols so it returns when code is read or edited.\n- Record a `preference` only when a clear correction or explicit style or workflow choice applies to future tasks."},
-	{needsTodos, nil, "\n- Track ongoing work as a `todo`. Close it with `complete_todo`."},
+	{nil, needsAnyTool, "\n\nLoad tools from the `recarto` MCP server on demand. Skip lookups when context suffices.\n"},
+	{needsGraph, nil, "\n- Start with `get_task_context` for code and settings"},
+	{[]*features.Feature{features.GraphTools, features.MemoryTools}, nil, ", plus memories and bugs"},
+	{needsGraph, nil, ". Pass the original question as `task` with `evidence=\"auto_v1\"`. You can also use `include_snippet=true` for one body or `evidence=\"passages_v1\"` for related steps.\n- Map features with `overview=true`. Fill gaps with `get_code_snippet`. Use `search_graph` for symbols (optional `candidate_symbols`), `get_file_outline` for structure and `search_content` for text.\n- Check callers and tests via `analyze_impact`. Verify links via `find_references` or `trace_call_path`.\n- Use `find_implementations` for subtypes, `find_annotated` for attributes, `query_graph` for filters, `get_architecture` for modules and `get_graph_delta` for changes."},
+	{needsMemory, nil, "\n- Use `recall_memory`, `search_bugs` or `list_memory` for history. Read missing details via `get_memory`. Verify stale notes with `rate_memory`. Remove errors with `forget_memory`.\n- Save lessons with `record_memory` and fixes with `record_bug`. Anchor each bug, decision or do-not-repeat to files or symbols so it returns when code is read or edited.\n- Record a `preference` only when a clear correction or explicit style or workflow choice applies to future tasks."},
+	{needsTodos, nil, "\n- Track work as a `todo`. Close it with `complete_todo`."},
 	{needsIssues, nil, "\n- Use `report_recarto_issue` for Recarto problems. Omit private code."},
 }
 

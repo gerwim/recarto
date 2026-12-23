@@ -439,12 +439,12 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs45(t *testing.T) {
-	if schemaVersion != 45 {
-		t.Fatalf("schemaVersion = %d, want 45", schemaVersion)
+func TestSchemaVersionIs49(t *testing.T) {
+	if schemaVersion != 49 {
+		t.Fatalf("schemaVersion = %d, want 49", schemaVersion)
 	}
-	if len(migrations) != 45 {
-		t.Fatalf("len(migrations) = %d, want 45", len(migrations))
+	if len(migrations) != 49 {
+		t.Fatalf("len(migrations) = %d, want 49", len(migrations))
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -455,8 +455,8 @@ func TestSchemaVersionIs45(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 45 {
-		t.Fatalf("user_version = %d, want 45", v)
+	if v != 49 {
+		t.Fatalf("user_version = %d, want 49", v)
 	}
 }
 
@@ -980,6 +980,73 @@ func TestMigrationV38IndexesExistingDiagnosesAndPreservesHistory(t *testing.T) {
 		}
 		if got := scalar(t, db, `SELECT count(*) FROM memory_vectors WHERE memory_id='note'`); got != 1 {
 			t.Error("unrelated vector was dropped")
+		}
+	}
+}
+
+func TestMigrationV48TargetsOnlyAffectedWorktrees(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:47]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at) VALUES
+        ('a','/web','a.js','javascript','h',1,1,1),
+        ('b','/web','b.ts','typescript','h',1,1,1),
+        ('c','/web','c.go','go','h',1,1,1),
+        ('d','/api','d.graphql','graphql','h',1,1,1),
+        ('e','/cli','e.rs','rust','h',1,1,1);
+        INSERT INTO meta(key,value) VALUES ('graph_token:/web','web'), ('graph_token:/api','api'), ('graph_token:/cli','cli');
+        INSERT INTO memories(id,kind,title,body,created_at,updated_at) VALUES ('m1','learning','keep','text',123,123);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:48]); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM files WHERE reparse=1 AND id NOT IN ('a','b','d')`,
+		`SELECT count(*) FROM files WHERE reparse=0 AND id NOT IN ('c','e')`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/cli' AND value<>'cli'`,
+		`SELECT count(*) FROM meta WHERE key IN ('graph_token:/web','graph_token:/api') AND value NOT LIKE 'v47:%'`,
+	} {
+		if got := scalar(t, db, q); got != 0 {
+			t.Errorf("%s matched %d", q, got)
+		}
+	}
+	if scalar(t, db, "SELECT count(*) FROM files") != 5 || scalar(t, db, "SELECT count(*) FROM memories WHERE id='m1'") != 1 {
+		t.Error("lost data during parser upgrade")
+	}
+}
+
+func TestMigrationV49KeepsGraphAndSchedulesSourceIndex(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:48]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at) VALUES
+        ('a','/src','a.rs','rust','h',1,1,1);
+        INSERT INTO meta(key,value) VALUES ('graph_token:/src','src'), ('graph_token:/other','other');
+        INSERT INTO memories(id,kind,title,body,created_at,updated_at) VALUES ('m1','learning','keep','text',123,123);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:49]); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM files WHERE id='a' AND source_rowid IS NULL AND reparse=0 AND refresh_terms=0`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/src' AND value='v48:src'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='other'`,
+		`SELECT count(*) FROM memories WHERE id='m1'`,
+	} {
+		if got := scalar(t, db, q); got != 1 {
+			t.Errorf("%s matched %d", q, got)
 		}
 	}
 }

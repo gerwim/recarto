@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -18,19 +19,19 @@ const (
 )
 
 // LiteralEvidence is the bounded, indexed counterpart of SearchContent.
-// It never walks the worktree or guesses a glob from a path. A large
-// scope goes straight to the specialist instead of favouring early paths.
+// Narrow exact phrases before opening any files. A broad candidate set
+// goes straight to the specialist instead of favouring early paths.
 // The boolean reports any omissions within the indexed scope.
 func (e *Engine) LiteralEvidence(ctx context.Context, worktree, literal string, files []string) ([]ContentMatch, bool, error) {
 	if literal == "" || len(literal) > maxLineLen || strings.ContainsAny(literal, "\r\n") || len(files) > maxTaskClues {
 		return nil, true, ctx.Err()
 	}
-	paths, hashes, err := e.literalFiles(ctx, worktree, files)
+	paths, hashes, partial, err := e.literalFiles(ctx, worktree, literal, files)
 	if err != nil || len(paths) > maxLiteralFiles {
 		return nil, true, err
 	}
 	if len(paths) == 0 {
-		return nil, false, ctx.Err()
+		return nil, partial, ctx.Err()
 	}
 	listed, err := liveGitPaths(ctx, worktree, paths...)
 	if err != nil {
@@ -47,7 +48,6 @@ func (e *Engine) LiteralEvidence(ctx context.Context, worktree, literal string, 
 		return nil, true, err
 	}
 	matcher := newLineMatcher(re)
-	partial := false
 	var hits []contentHit
 	for _, path := range orderedTextFiles(paths) {
 		if err := ctx.Err(); err != nil {
@@ -95,7 +95,21 @@ func verifiedLine(content []byte, hit contentHit, literal string) bool {
 		secretfilter.CheckText("source", string(line)) == nil && strings.Contains(hit.Text, literal)
 }
 
-func (e *Engine) literalFiles(ctx context.Context, worktree string, files []string) ([]string, map[string]string, error) {
+func literalFilter(literal string) string {
+	var tags []string
+	phraseFingerprints([]byte(literal), func(h uint32) {
+		if len(tags) < 12 {
+			tags = append(tags, strconv.FormatUint(uint64(h), 36))
+		}
+	})
+	if len(tags) == 0 {
+		return ""
+	}
+	return strings.Join(tags, " AND ")
+}
+
+func (e *Engine) literalFiles(ctx context.Context, worktree, literal string, files []string) ([]string, map[string]string, bool, error) {
+	var partial bool
 	query := "SELECT path, content_hash FROM files WHERE worktree=?"
 	args := []any{worktree}
 	if len(files) > 0 {
@@ -103,6 +117,23 @@ func (e *Engine) literalFiles(ctx context.Context, worktree string, files []stri
 		for _, file := range files {
 			args = append(args, file)
 		}
+	} else if match := literalFilter(literal); match != "" {
+		// Oversize and binary files cannot supply a verified line. Report
+		// omissions without enumerating their paths or opening them.
+		err := e.st.DB.QueryRowContext(ctx, `SELECT EXISTS(
+            SELECT 1 FROM source_fts t CROSS JOIN files f ON f.source_rowid=t.rowid
+             WHERE f.worktree=? AND source_fts MATCH ?)`, worktree, unfilteredSource).Scan(&partial)
+		if err != nil {
+			return nil, nil, true, err
+		}
+		// Keep unmapped files eligible during an interrupted backfill. Drive
+		// the search from the postings even when the worktree is very large.
+		query = `SELECT f.path, f.content_hash
+            FROM source_fts t CROSS JOIN files f ON f.source_rowid=t.rowid
+            WHERE f.worktree=? AND source_fts MATCH ?
+            UNION ALL
+            SELECT path, content_hash FROM files WHERE worktree=? AND source_rowid IS NULL`
+		args = append(args, match, worktree)
 	}
 	query += " ORDER BY path LIMIT ?"
 	args = append(args, maxLiteralFiles+1)
@@ -119,5 +150,5 @@ func (e *Engine) literalFiles(ctx context.Context, worktree string, files []stri
 		}
 		return nil
 	}, args...)
-	return paths, hashes, err
+	return paths, hashes, partial, err
 }

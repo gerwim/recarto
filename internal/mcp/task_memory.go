@@ -11,6 +11,22 @@ import (
 	"github.com/gerwim/recarto/internal/memory"
 )
 
+// Only the leading ranked match in each repository can recruit history.
+// A structural overview, named subjects and verified passages have their
+// own evidence of relevance and can support more than one association.
+func locationSubjects(matches []taskMatch) []taskMatch {
+	if len(matches) < 2 || matches[0].source != rankedTask || hasOverview(matches) {
+		return matches
+	}
+	var scope []taskMatch
+	for _, m := range matches {
+		if !slices.ContainsFunc(scope, func(s taskMatch) bool { return s.repo.rc == m.repo.rc }) {
+			scope = append(scope, m)
+		}
+	}
+	return scope
+}
+
 func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []taskMatch, in TaskContextInput, clues graph.TaskHints) ([]scopedResult, bool, error) {
 	if !a.Features.On(features.MemoryTools) {
 		return nil, false, nil
@@ -26,10 +42,10 @@ func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []tas
 			TaskHint: in.Task, Files: slices.Clone(clues.Files), Symbols: slices.Clone(clues.Names),
 			Limit: taskMemoryLimit + 1, NoRefExpansion: true,
 		}
-		if in.Evidence != "" || clues.ExcludeTests || len(matches) > 0 && matches[0].source == namedTask {
-			q.AcceptRefs = taskRefFilter(rc, matches, clues, in.Evidence != "")
+		if in.Evidence != "" || len(clues.Files) > 0 || len(matches) > 0 || clues.ExcludeTests {
+			q.Accept = taskRefFilter(rc, matches, clues)
 		}
-		if in.Evidence != "" && len(matches) > 0 {
+		if len(matches) > 0 {
 			// A resolved name in another store must not authorize a local
 			// note. Rebuild the structural query from scoped matches only.
 			q.Files, q.Symbols = nil, nil
@@ -61,10 +77,11 @@ func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []tas
 }
 
 // A joint anchor must agree with one definition, never a file from
-// one hit and a symbol from another. In passage mode a single anchor
-// must also agree with the selected scope, even after a strong text hit.
-func taskRefFilter(rc *app.RepoContext, matches []taskMatch, clues graph.TaskHints, strict bool) func([]memory.Ref) bool {
-	return func(refs []memory.Ref) bool {
+// one hit and a symbol from another. A single anchor must also agree
+// with the selected scope, even after a strong text hit.
+func taskRefFilter(rc *app.RepoContext, matches []taskMatch, clues graph.TaskHints) func(*memory.Record) bool {
+	return func(record *memory.Record) bool {
+		refs := record.Refs
 		file := slices.ContainsFunc(refs, func(r memory.Ref) bool { return r.Type == memory.RefFile })
 		symbol := slices.ContainsFunc(refs, func(r memory.Ref) bool { return r.Type == memory.RefSymbol })
 		if clues.ExcludeTests && file && !slices.ContainsFunc(refs, func(r memory.Ref) bool {
@@ -72,10 +89,10 @@ func taskRefFilter(rc *app.RepoContext, matches []taskMatch, clues graph.TaskHin
 		}) {
 			return false
 		}
-		if !file && !symbol || !strict && (!file || !symbol) {
+		if !file && !symbol {
 			return true
 		}
-		if strict && file && len(clues.Files) != 0 && !slices.ContainsFunc(refs, func(r memory.Ref) bool {
+		if file && len(clues.Files) != 0 && !slices.ContainsFunc(refs, func(r memory.Ref) bool {
 			return r.Type == memory.RefFile && slices.Contains(clues.Files, r.Value)
 		}) {
 			return false
@@ -192,9 +209,11 @@ func taskMemory(r scopedResult, request taskRequest) TaskMemory {
 
 func (out *TaskContextOutput) addTaskMemory(r scopedResult, request taskRequest, scope []taskMatch, budget int, page memoryPage) {
 	item := taskMemory(r, request)
-	if request.in.Evidence != "" {
-		item.For = memorySubject(r, scope)
-	}
+	item.For = memorySubject(r, scope)
+	out.displayMemory(r.engine, item, budget, page)
+}
+
+func (out *TaskContextOutput) displayMemory(engine *memory.Engine, item TaskMemory, budget int, page memoryPage) {
 	if !appendWithin(&out.Memories, item, out, &out.BudgetUsed, budget) {
 		out.Truncated = true
 		item.Excerpt, item.Fix, item.RootCause = "", "", ""
@@ -202,7 +221,7 @@ func (out *TaskContextOutput) addTaskMemory(r scopedResult, request taskRequest,
 			return
 		}
 	}
-	page[r.engine] = append(page[r.engine], item.display())
+	page[engine] = append(page[engine], item.display())
 }
 
 func (item TaskMemory) display() memory.Display {

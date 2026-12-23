@@ -12,6 +12,7 @@ func TestWordBoundariesAndByteOffsets(t *testing.T) {
 	}{
 		{"", nil},
 		{"APIResponseV2.HTTPServer5ID", []string{"API", "Response", "V", "2", "HTTP", "Server", "5", "ID"}},
+		{"lookupIDs, URLs/SDKs. XMLIsReady", []string{"lookup", "IDs", "URLs", "SDKs", "XML", "Is", "Ready"}},
 		{"déjàVu2\u2003Straße_Überprüfen", []string{"déjà", "Vu", "2", "Straße", "Überprüfen"}},
 		{" .foo() → foo() + fooBar /bar.xml", []string{"foo", "foo", "foo", "Bar", "bar", "xml"}},
 		{"🦀 Rust::parse_u32.中文12編號", []string{"Rust", "parse", "u", "32", "中文", "12", "編號"}},
@@ -28,6 +29,17 @@ func TestWordBoundariesAndByteOffsets(t *testing.T) {
 		}
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("Words(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestSingularAcronym(t *testing.T) {
+	for word, want := range map[string]string{
+		"IDs": "ID", "CPUs": "CPU", "APIs": "API", "URLs": "URL",
+		"status": "status", "CSS": "CSS", "Args": "Args", "Os": "Os", "És": "És", "ÉUs": "ÉU",
+	} {
+		if got := SingularAcronym(word); got != want {
+			t.Errorf("SingularAcronym(%q) = %q, want %q", word, got, want)
 		}
 	}
 }

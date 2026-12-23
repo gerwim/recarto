@@ -94,7 +94,7 @@ func (e *Engine) taskDeclarations(ctx context.Context, worktree string, h TaskHi
 	hits, err := e.declarationMatches(ctx, worktree, nameLookup{
 		names: h.Names, files: h.Files, suffixes: true, kind: kind, lang: lang,
 	})
-	hits = h.Filter(hits)
+	hits = h.anchors(h.Filter(hits))
 	if err != nil || len(hits) == 0 || !slices.ContainsFunc(h.Names, hits[0].MatchesName) {
 		return hits, false, err
 	}

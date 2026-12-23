@@ -29,6 +29,7 @@ type textQuery struct {
 type conceptHit struct {
 	priority                             int
 	topic                                topicMatch
+	behavior                             *behaviorEvidence
 	result                               SearchResult
 	start, end                           uint
 	declaration, location, documentation string
@@ -79,7 +80,7 @@ SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line,
             highlight(nodes_fts_stem,2,char(1),char(2))`
 	}
 	if q.describe {
-		query += `, coalesce(t.declaration,''), coalesce(t.location,''), coalesce(t.documentation,'')`
+		query += `, coalesce(t.declaration,''), coalesce(t.location,''), coalesce(t.documentation,''), n.body_form`
 	}
 	query += `
   FROM ` + q.table + ` t
@@ -149,7 +150,7 @@ func (q textQuery) scan(ctx context.Context, c store.Conn, worktree, kind, lang 
 			dest = append(dest, &parent, &nameHits, &qualifiedHits)
 		}
 		if q.describe {
-			dest = append(dest, &h.declaration, &h.location, &h.documentation)
+			dest = append(dest, &h.declaration, &h.location, &h.documentation, &r.form)
 		}
 		for rows.Next() {
 			if err := rows.Scan(dest...); err != nil {

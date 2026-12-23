@@ -299,3 +299,54 @@ func TestSearchRanksMoreCompleteMatchHigher(t *testing.T) {
 		t.Fatalf("fuller match should rank first, got %v", resultNames(got))
 	}
 }
+
+func TestSearchPreservesReceiverNamesAcrossModules(t *testing.T) {
+	for path, src := range map[string]string{
+		"lib.rs":  "pub struct Frame;\nimpl Frame { pub fn render(&self) {} }",
+		"draw.py": "class Frame:\n    def render(self): pass\n",
+	} {
+		t.Run(path, func(t *testing.T) {
+			e, wt := indexedWorktree(t, map[string][]byte{"first/src/" + path: []byte(src), "second/src/" + path: []byte(src)})
+			results, err := e.Search(t.Context(), wt, "render", "", "", 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]bool{}
+			for _, r := range results {
+				if r.Name == "render" {
+					files[r.Path] = true
+				}
+			}
+			if !files["first/src/"+path] || !files["second/src/"+path] {
+				t.Errorf("hid a separate implementation: %+v", results)
+			}
+		})
+	}
+}
+
+func TestQuestionIncludesAnAlternativeWithoutCrowdingOutOtherOperations(t *testing.T) {
+	var rows []SearchResult
+	for _, path := range []string{"a.go", "a.go", "b.go", "c.go", "d.go"} {
+		rows = append(rows, SearchResult{Path: path, Name: "Listen", QualifiedName: "Socket.Listen"})
+	}
+	rows = append(rows, SearchResult{Path: "bind.go", Name: "Bind", QualifiedName: "Socket.Bind"}, SearchResult{Path: "bind_test.go", Name: "Check"})
+	for _, tc := range []struct {
+		question bool
+		want     []string
+	}{
+		{true, []string{"a.go", "b.go", "bind.go", "c.go", "d.go", "bind_test.go"}},
+		{false, []string{"a.go", "b.go", "c.go", "d.go", "bind.go", "bind_test.go"}},
+	} {
+		for limit := range len(rows) {
+			got := navigationPage(rows, limit, conceptQuery{question: tc.question})
+			if len(got) != limit {
+				t.Fatalf("expected %d, got %d", limit, len(got))
+			}
+			for i, r := range got {
+				if r.Path != tc.want[i] {
+					t.Fatalf("question %v: got %s at %d, want %s", tc.question, r.Path, i, tc.want[i])
+				}
+			}
+		}
+	}
+}

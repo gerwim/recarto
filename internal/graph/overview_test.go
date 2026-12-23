@@ -186,11 +186,11 @@ public class InvoiceLedger {
 	if len(named) != 7 {
 		t.Fatalf("expected type and six methods: %v", qualNames(hits))
 	}
-	if line, confidence, ok := named["Process"].OverviewCallTo(named["Ping"]); !ok || line != 4 || confidence != "high" {
-		t.Errorf("wrong call site: %d %q %v", line, confidence, ok)
+	if site, ok := named["Process"].CallTo(named["Ping"]); !ok || site.Line != 4 || site.Confidence != "high" {
+		t.Errorf("wrong call site: %+v %v", site, ok)
 	}
 	for _, pair := range [][2]string{{"Process", "Process"}, {"Maybe", "Save"}, {"Ping", "Process"}} {
-		if _, _, ok := named[pair[0]].OverviewCallTo(named[pair[1]]); ok {
+		if _, ok := named[pair[0]].CallTo(named[pair[1]]); ok {
 			t.Errorf("unexpected overview call %v", pair)
 		}
 	}
@@ -280,8 +280,8 @@ public class Pipeline {
 		}
 		var links []int
 		for _, h := range hits[:5] {
-			if line, confidence, ok := hits[index].OverviewCallTo(h); ok && confidence == "high" {
-				links = append(links, line)
+			if site, ok := hits[index].CallTo(h); ok && site.Confidence == "high" {
+				links = append(links, site.Line)
 			}
 		}
 		slices.Sort(links)
@@ -483,5 +483,31 @@ func TestOverviewDocumentFallbackUsesTopic(t *testing.T) {
 		if err != nil || !slices.Equal(qualNames(implicit), qualNames(explicit)) || implicit[0].Score != explicit[0].Score {
 			t.Errorf("fallback queries differed: %v vs %v, %v", implicit, explicit, err)
 		}
+	}
+}
+
+func TestOverviewSharedMethodIsLocalEvidenceOnly(t *testing.T) {
+	subject := newOverviewNode(SearchResult{NodeID: "t", Kind: "struct", Name: "Queue", QualifiedName: "Queue", Language: "rust", Path: "lib.rs"}, topicExact)
+	makeMethod := func(id, name, path, lang string) *overviewNode {
+		return newOverviewNode(SearchResult{NodeID: id, Kind: "method", Name: name, QualifiedName: "Queue." + name, Language: lang, Path: path}, topicInScope)
+	}
+	nodes := []*overviewNode{
+		subject,
+		makeMethod("a", "describe", "lib.rs", "rust"),
+		makeMethod("b", "next", "lib.rs", "rust"),
+		makeMethod("c", "next", "alternate.rs", "rust"),
+		makeMethod("d", "next", "alternate.rs", "rust"),
+		makeMethod("e", "describe", "queue.go", "go"),
+	}
+	shared := sharedMethods(nodes, subject)
+	if len(shared) != 1 || shared[nodes[2].key] != 1 {
+		t.Errorf("counted overload or unrelated language: %v", shared)
+	}
+	page := selectOverview(nodes, 2)
+	if len(page) != 2 || page[1].NodeID != "b" {
+		t.Fatalf("want primary implementation of next, got %v", qualNames(page))
+	}
+	if _, ok := page[0].CallTo(page[1]); ok {
+		t.Error("name agreement became a call")
 	}
 }

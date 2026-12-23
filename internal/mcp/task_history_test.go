@@ -109,15 +109,20 @@ func TestTaskPassageOverloadsCannotHideAnotherSubject(t *testing.T) {
 	}
 }
 
-func TestTaskPassageNeverWidensMissingFileScope(t *testing.T) {
+func TestTaskNeverWidensMissingFileScope(t *testing.T) {
 	a := taskApp(t)
 	_, err := recordMemory(t.Context(), a, RecordMemoryInput{Kind: "decision", Body: "The cash desk is closed.", Files: []string{"checkout.go"}, Symbols: []string{"CheckoutOrder"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: "How does CheckoutOrder work in missing.go?", Evidence: "passages_v1"})
-	if err != nil || len(got.Symbols) > 0 || len(got.Memories) > 0 || len(got.Notes) == 0 {
-		t.Errorf("widened a missing path: %+v %v", got, err)
+	for _, in := range []TaskContextInput{{}, {IncludeSnippet: true}, {Evidence: "passages_v1"}} {
+		for _, task := range []string{"How does CheckoutOrder work in missing.go?", "Where does missing.go handle checkout orders?"} {
+			in.Task = task
+			got, err := GetTaskContext(t.Context(), a, in)
+			if err != nil || len(got.Symbols) > 0 || len(got.Memories) > 0 || len(got.Notes) == 0 {
+				t.Errorf("widened a missing path for %+v: %+v %v", in, got, err)
+			}
+		}
 	}
 }
 
@@ -148,5 +153,30 @@ func TestTaskPassageAnchorRequiresSameRepository(t *testing.T) {
 	got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: "AlphaLookup", Evidence: "passages_v1"})
 	if err != nil || len(got.Symbols) != 1 || got.Symbols[0].Repo != "repo1" || len(got.Memories) != 1 || got.Memories[0].Repo != "repo1" {
 		t.Errorf("a name in one repo activated a different repo's history: %+v, %v", got, err)
+	}
+}
+
+func TestTaskHistoryIgnoresIncidentalAlternatives(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	a := passageApp(t, map[string]string{
+		"queue.go": "package jobs\nfunc RetryAssignments() { resubmit() }\nfunc RetryReports() { archive() }\n",
+	})
+	for _, r := range []RecordMemoryInput{
+		{Kind: "decision", Title: "Load limits", Body: "Use a quota of four workers.", Files: []string{"queue.go"}, Symbols: []string{"RetryAssignments"}},
+		{Kind: "decision", Title: "Packing slips", Body: "Choose violet paper for the depot.", Files: []string{"queue.go"}, Symbols: []string{"RetryReports"}},
+		{Kind: "decision", Title: "Labels", Body: "Use plain paper.", Symbols: []string{"RetryReports"}},
+	} {
+		if _, err := recordMemory(t.Context(), a, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, snippet := range []bool{false, true} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: "retry assignments", IncludeSnippet: snippet})
+		if err != nil || len(got.Symbols) < 2 || got.Symbols[0].Symbol != "RetryAssignments" || got.Symbols[1].Symbol != "RetryReports" {
+			t.Fatalf("expected ranked alternatives: %+v %v", got, err)
+		}
+		if len(got.Memories) != 1 || got.Memories[0].Title != "Load limits" {
+			t.Errorf("incidental history: %+v", got.Memories)
+		}
 	}
 }

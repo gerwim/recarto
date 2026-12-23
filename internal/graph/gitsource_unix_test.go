@@ -237,3 +237,39 @@ esac`)+string(os.PathListSeparator)+os.Getenv("PATH"))
 		t.Fatalf("git status failed, got a potentially stale token %q", token)
 	}
 }
+
+func TestOnlyForegroundIndexAllowsGitStatRefresh(t *testing.T) {
+	wt := committedRepo(t, map[string]string{"app.go": "package app\n"})
+	path := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("RECARTO_LOCK_LOG", path)
+	t.Setenv("PATH", gitwrap.Script(t, `case " $* " in
+*" status "*) echo "$GIT_OPTIONAL_LOCKS" >> "$RECARTO_LOCK_LOG" ;;
+esac`)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GIT_OPTIONAL_LOCKS", "1")
+	ctx := t.Context()
+	want := WorktreeToken(ctx, wt, "")
+	background := WorktreeToken(ctx, wt, "warm")
+	foreground := IndexToken(ctx, wt)
+	t.Setenv("GIT_OPTIONAL_LOCKS", "0")
+	restricted := IndexToken(ctx, wt)
+	if want == "" || background != want || foreground != want || restricted != want {
+		t.Errorf("inconsistent status snapshots: %s %s %s %s", want, background, foreground, restricted)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "0\n0\n1\n0\n" {
+		t.Fatalf("GIT_OPTIONAL_LOCKS by call: %q, %v", data, err)
+	}
+}
+
+func TestWorktreeTokenFallsBackOnUntrackedListingFailure(t *testing.T) {
+	root := committedRepo(t, map[string]string{"a.go": "package a"})
+	writeFile(t, root, "new/sub/b.go", "package b")
+	t.Setenv("PATH", gitwrap.Script(t, `case " $* " in
+*" ls-files "*) exit 1 ;;
+esac`)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	first := WorktreeToken(t.Context(), root, "")
+	writeFile(t, root, "new/sub/b.go", "package changed")
+	second := WorktreeToken(t.Context(), root, "")
+	if first == "" || second == "" || first == second {
+		t.Fatal("git status must enumerate the nested file when ls-files fails")
+	}
+}

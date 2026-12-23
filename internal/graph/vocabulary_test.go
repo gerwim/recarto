@@ -60,6 +60,28 @@ func TestSuppressUnrelatedQuestionTerms(t *testing.T) {
 	}
 }
 
+func TestPluralAcronyms(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	e := newTestEngine(t)
+	indexGo(t, e, "cache.go", `package cache
+func LookupUserID() {}
+func LookupUserDs() {}
+func RewriteURLs() {}
+`)
+	for question, want := range map[string]string{
+		"Where do we lookup user IDs?":   "LookupUserID",
+		"Which function rewrites a URL?": "RewriteURLs",
+	} {
+		hits, err := e.Search(t.Context(), "/wt", question, "", "", 5)
+		if err != nil || len(hits) == 0 || hits[0].Name != want {
+			t.Errorf("%q got %v, %v, want %s first", question, qualNames(hits), err, want)
+		}
+	}
+	if got := matchTopic("URLs", "", "\x01URLs\x02", ""); got != topicExact {
+		t.Errorf("lost literal FTS spelling for plural acronym: %v", got)
+	}
+}
+
 func TestGraphContentWords(t *testing.T) {
 	q := parseConcept("Which function reads all files?")
 	if !slices.Equal(q.words, []string{"reads", "all", "files"}) {

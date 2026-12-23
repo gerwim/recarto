@@ -57,15 +57,82 @@ func TestReadEvidenceDoesNotExposeSecrets(t *testing.T) {
 	}
 }
 
+func TestAdjacentDocumentation(t *testing.T) {
+	secret := "// ghp_" + strings.Repeat("x", 36) + "\n"
+	for _, tt := range []struct{ lang, before, want string }{
+		{"rust", "fn earlier() {}\n/// First\n/// Second\n", "/// First\n/// Second\n"},
+		{"python", "# unrelated\n\n    # Types\r\n    ", "    # Types\r\n    "},
+		{"java", "    /** First\n     * Second */ \r\n  ", "/** First\n     * Second */ \r\n  "},
+		{"js", "a(); // Not the subject\n", ""},
+		{"go", "// Earlier rule\n\n", ""},
+		{"go", secret, ""},
+		{"go", secret + "// " + strings.Repeat("x", maxDocBytes) + "\n", ""},
+		{"go", "// invalid\xff\n", ""},
+	} {
+		got := adjacentDocumentation([]byte(tt.before), tt.lang)
+		if got != tt.want || !strings.HasSuffix(tt.before, got) {
+			t.Errorf("%s: wrong comment or byte boundary (%d bytes, want %d)", tt.lang, len(got), len(tt.want))
+		}
+	}
+}
+
+func TestReadEvidenceKeepsDocumentationWithItsDefinition(t *testing.T) {
+	const code = "package files\n\n// CacheRule limits concurrent readers.\ntype CacheRule struct{}\n"
+	e, wt := indexedWorktree(t, map[string][]byte{"cache.go": []byte(code)})
+	hits, err := e.SymbolsNamed(t.Context(), wt, []string{"CacheRule"}, 1)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("lookup: %v, %v", hits, err)
+	}
+	read := func() SourceDefinition {
+		defs, _, err := e.ReadEvidence(t.Context(), wt, hits, MaxEvidenceBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return defs[hits[0].Ref()]
+	}
+	body := read()
+	if body.Documentation != "// CacheRule limits concurrent readers.\n" || body.StartLine != 4 ||
+		!strings.Contains(code, body.Documentation+body.Text) {
+		t.Fatalf("unexpected definition: %+v", body)
+	}
+	if body.Usage(body.Text).body >= body.Usage(body.Documentation+body.Text).body {
+		t.Error("did not account for the comment")
+	}
+	writeFile(t, wt, "cache.go", strings.Replace(code, "limits", "permits", 1))
+	if d := read(); d.Text != "" || d.Documentation != "" {
+		t.Fatalf("delivered a changed version: %+v", d)
+	}
+}
+
 func TestEvidenceStatementBoundaries(t *testing.T) {
 	pad := strings.Repeat("documented ", 24)
 	for _, tc := range []struct {
 		file, code string
 		baseLine   int
 	}{
+		{"cart.c", "int Total(int x) { if (x < 0) { return 0; } return x; }", 1},
+		{"cart.cpp", "int Total(int x) { if (x < 0) { return 0; } return x; }", 1},
+		{"cart.dart", "int Total(int x) { if (x < 0) { return 0; } return x; }", 1},
+		{"cart.java", "class Cart { int Total(int x) { if (x < 0) { return 0; } return x; } }", 1},
+		{"cart.jl", "function Total(x)\n if x < 0\n return 0\n end\n return x\nend", 1},
+		{"cart.lua", "local function Total(x)\n if x < 0 then return 0 end\n return x\nend", 1},
+		{"cart.m", "@implementation Cart\n- (int)Total:(int)x { if (x < 0) { return 0; } return x; }\n@end", 2},
+		{"cart.php", "<?php function Total($x) { if ($x < 0) { return 0; } return $x; }", 1},
+		{"cart.ps1", "function Total($x) { if ($x -lt 0) {return 0}; return $x }", 1},
+		{"cart.R", "Total <- function(x) { if (x < 0) return(0); return(x) }", 1},
+		{"cart.rb", "def Total(x)\n if x < 0\n   return 0\n end\n x\nend", 1},
+		{"cart.scala", "object Cart { def Total(x: Int): Int = { if (x < 0) { return 0 }; x } }", 1},
+		{"cart.swift", "func Total(_ x: Int) -> Int {\n if x < 0 { return 0 }\n return x\n}", 1},
+		{"cart.zig", "fn Total(x: i32) i32 { if (x < 0) { return 0; } return x; }", 1},
+		{"decorated.rs", "#[inline]\npub fn Total(x:i32) -> i32 {\n if x < 0 { return 0; }\n x // result\n}", 1},
 		{"cart.go", "package cart\nfunc Total(x int) int {\n // " + pad + "\n if x < 0 { return 0 }\n return x\n}", 2},
 		{"cart.cs", "class Cart {\n static int Total(int x) {\n // " + pad + "\n if (x < 0) { return 0; }\n return x;\n }\n}", 2},
 		{"cart.ts", "function Total(x:number) {\n // " + pad + "\n if (x < 0) { return 0; }\n return x;\n}", 1},
+		{"export.ts", "export default function Total(x:number) {\n // " + pad + "\n if (x < 0) { return 0; }\n return x;\n}", 1},
+		{"cart.js", "export const Total = x => {\n // " + pad + "\n if (x < 0) { return 0; }\n return x;\n}", 1},
+		{"field.ts", "class Cart {\n Total = (x: number) => {\n // " + pad + "\n if (x < 0) { return 0; }\n return x;\n }\n}", 2},
+		{"object.ts", "const cart = {\n Total: (x: number) => {\n // " + pad + "\n if (x < 0) { return 0; }\n return x;\n }\n}", 2},
+		{"cart.kt", "fun Total(x: Int): Int {\n // " + pad + "\n if (x < 0) { return 0 }\n return x\n}", 1},
 		{"cart.rs", "pub fn Total(x:i32) -> i32 {\n // " + pad + "\n if x < 0 { return 0; }\n x\n}", 1},
 		{"cart.py", "@logged\ndef Total(x):\n    # " + pad + "\n    if x < 0:\n        return 0\n    return x\n", 1},
 	} {
@@ -85,7 +152,10 @@ func TestEvidenceStatementBoundaries(t *testing.T) {
 			}
 			s := d.Statements[0]
 			block := d.Text[s.Start:s.End]
-			if !strings.HasPrefix(block, "if") || !strings.Contains(block, "return 0") || s.Line != 1+strings.Count(tc.code[:strings.Index(tc.code, "if ")], "\n") {
+			if !s.Control || !d.Statements[1].FollowsGuard {
+				t.Errorf("unguarded fallback in %+v", d.Statements)
+			}
+			if !strings.HasPrefix(block, "if") || !strings.Contains(block, "return 0") && !strings.Contains(block, "return(0)") || s.Line != 1+strings.Count(tc.code[:strings.Index(tc.code, "if ")], "\n") {
 				t.Errorf("missing condition or wrong line %d: %q", s.Line, block)
 			}
 		})
@@ -173,6 +243,28 @@ func TestReadEvidenceReindexDoesNotInvalidateUnchangedFiles(t *testing.T) {
 	for _, h := range hits {
 		if _, ok := defs[h.Ref()]; ok != (h.Name == "Close") {
 			t.Errorf("unexpected source for %s: %v", h.Name, ok)
+		}
+	}
+}
+
+func TestTypedAndWrappedDeclarationsIncludeTheActualStatements(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"dashboard.js": []byte("// @flow\nexport function view<T>(n: T, log: T => void) {\n  log(n);\n  return <main>{n}</main>;\n}"),
+		"driver.ts":    []byte("export const load = trace('network')(function* (id: string) {\n  const item = yield fetchOne(id)\n  return item\n})"),
+	})
+	ctx := t.Context()
+	hits, err := e.SymbolsNamed(ctx, wt, []string{"view", "load"}, 5)
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("targets: %+v, %v", hits, err)
+	}
+	defs, _, err := e.ReadEvidence(ctx, wt, hits, MaxEvidenceBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hit := range hits {
+		body := defs[hit.Ref()]
+		if len(body.Statements) != 2 || body.Statements[0].Line != body.StartLine+1 {
+			t.Fatalf("%s statements: %+v", hit.Name, body)
 		}
 	}
 }

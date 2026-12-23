@@ -195,16 +195,39 @@ func liveGitPaths(ctx context.Context, worktree string, paths ...string) (map[st
 	if !hasGitDir(worktree) {
 		return nil, nil
 	}
-	names, err := lsFiles(ctx, worktree, "", paths...)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	listed := make(map[string]bool, len(paths))
+	list := func(includeUntracked bool, names []string) error {
+		found, err := gitFileList(ctx, worktree, "", includeUntracked, names)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return &ListError{Err: err}
 		}
-		return nil, &ListError{Err: err}
+		for _, p := range found {
+			listed[p] = true
+		}
+		return nil
 	}
-	listed := make(map[string]bool, len(names))
-	for _, p := range names {
-		listed[p] = true
+	// With paths in unrelated directories, --others can walk the entire
+	// checkout. The index alone suffices when every candidate is tracked.
+	if len(paths) > 1 {
+		if err := list(false, paths); err != nil {
+			return nil, err
+		}
+		var unknown []string
+		for _, p := range paths {
+			if !listed[p] {
+				unknown = append(unknown, p)
+			}
+		}
+		if len(unknown) == 0 {
+			return listed, nil
+		}
+		paths = unknown
+	}
+	if err := list(true, paths); err != nil {
+		return nil, err
 	}
 	return listed, nil
 }

@@ -210,12 +210,3 @@ func (f *extraction) optionalParameter(param *sitter.Node) bool {
 	}
 	return false
 }
-
-func namedChildOfKind(n *sitter.Node, kind string) *sitter.Node {
-	for i, k := uint(0), n.NamedChildCount(); i < k; i++ {
-		if child := n.NamedChild(i); child.Kind() == kind {
-			return child
-		}
-	}
-	return nil
-}

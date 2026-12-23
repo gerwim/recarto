@@ -153,8 +153,8 @@ func TestRecallFiltersIncompatibleAnchorsBeforeLimit(t *testing.T) {
 	e := newAnchoredStore(t, 80)
 	got, err := e.Ranked(t.Context(), RecallQuery{
 		Files: []string{"store.go"}, Limit: 1, NoRefExpansion: true,
-		AcceptRefs: func(refs []Ref) bool {
-			for _, r := range refs {
+		Accept: func(record *Record) bool {
+			for _, r := range record.Refs {
 				if r.Type == RefSymbol && r.Value == "rule0079" {
 					return true
 				}

@@ -21,12 +21,16 @@ WITH targets AS MATERIALIZED (
   SELECT id, (`+nonCallTarget+`) AS target
     FROM edges
    WHERE dst_name <> '' AND kind <> 'calls'
+     AND (kind NOT IN ('references','implements') OR file_id NOT IN (SELECT id FROM files WHERE language='graphql'))
      AND (kind <> 'imports' OR file_id NOT IN (SELECT id FROM files WHERE language='csharp'))
      AND (dst_recv = '' OR file_id NOT IN (SELECT id FROM files WHERE language = 'python'))
      AND `+scope+`
 )
 UPDATE edges SET dst_node_id = t.target FROM targets t
  WHERE edges.id = t.id AND edges.dst_node_id IS NOT t.target`, append([]any{worktree}, args...)...); err != nil {
+		return err
+	}
+	if err := resolveGraphQL(ctx, c, worktree, scope, args...); err != nil {
 		return err
 	}
 	if err := resolveCSharpImports(ctx, c, worktree, scope, args...); err != nil {

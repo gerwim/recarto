@@ -58,6 +58,44 @@ func sameInflection(a, b string) bool {
 	return x == y || x != a && x == strings.TrimSuffix(y, "e") || y != b && y == strings.TrimSuffix(x, "e")
 }
 
+// Allow a change of part of speech when the stems agree. Short names
+// and mere prefixes of unrelated identifiers need stronger evidence.
+func relatedWord(term, word string) bool {
+	if len(term) < 4 || len(word) < 4 || term[:4] != word[:4] {
+		return false
+	}
+	a, b := inflectionRoot(term), inflectionRoot(word)
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if len(a) < 4 {
+		return false
+	}
+	if suffix, ok := strings.CutPrefix(b, a); ok {
+		switch suffix {
+		case "er", "or", "ion", "tion", "ation", "ment", "th":
+			return true
+		}
+	}
+	// Some suffixes replace the last letter (verify/verification,
+	// retrieve/retrieval, reserve/reservation). Check the complete suffix
+	// to avoid crediting unrelated common prefixes.
+	if len(a) < 5 {
+		return false
+	}
+	suffix, ok := strings.CutPrefix(b, a[:len(a)-1])
+	if !ok {
+		return false
+	}
+	switch a[len(a)-1] {
+	case 'y':
+		return suffix == "ication" || suffix == "ier"
+	case 'e':
+		return suffix == "al" || suffix == "er" || suffix == "ion" || suffix == "ation"
+	}
+	return false
+}
+
 func codeAliases(word string) []string {
 	if synonyms := graphSynonyms[word]; len(synonyms) > 0 {
 		return synonyms
@@ -88,8 +126,9 @@ func conceptMatch(words []string) string {
 }
 
 // MatchesTerm applies the lexical rules used for ranking code to a pair
-// of lowercase words. This intentionally excludes embedding similarity.
-func MatchesTerm(term, word string) bool {
+// of lowercase words. Process questions can also match derived action
+// names. Neither mode uses embedding similarity.
+func MatchesTerm(term, word string, explain bool) bool {
 	q := queryWord{text: term, aliases: codeAliases(term)}
-	return q.match(word, nil) > 0
+	return q.match(word, nil, explain) > 0
 }

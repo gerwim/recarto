@@ -1,0 +1,95 @@
+package mcp
+
+import (
+	"context"
+	"regexp"
+	"strings"
+
+	"github.com/gerwim/recarto/internal/graph"
+	"github.com/gerwim/recarto/internal/retrieval"
+	"github.com/gerwim/recarto/internal/terms"
+)
+
+// Locations suffice for navigation and terse search prompts. Questions
+// about outcomes need the statements that establish the answer, even
+// when the caller supplied the name of the operation.
+var sourceQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:how|what|when|why|which|can|will|would|do|does|did|is|are|should|explain|walk me through)\b`)
+
+func (r taskRequest) needsSource(lead taskMatch) bool {
+	if r.in.Overview || lead.source == fileOutline {
+		return false
+	}
+	if r.clues.Definition {
+		return sourceCommand.MatchString(r.code)
+	}
+	if lead.hit.BehaviorMatch() || r.history || sourceQuestion.MatchString(r.code) || sourceCommand.MatchString(r.code) {
+		return true
+	}
+	// Questions can start with a qualifier ("In Check(), what ...?").
+	return strings.Contains(r.code, "?") && !locationQuestion.MatchString(r.code)
+}
+
+var sourceCommand = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:show|print|give|read)(?: me)? (?:the )?(?:source|code|implementation|body|definition)\b`)
+var locationQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:where|who|locate|find|list)\b`)
+
+// Ranked alternatives are navigation aids. Only a call in the
+// delivered source can turn one of them into a connected step.
+func (v passageView) addAlternatives(ctx context.Context, out *TaskContextOutput, chosen []retrieval.Passage, clues graph.TaskHints, budget int) {
+	shown := make([]taskMatch, 0, len(v.pool.matches))
+	visible := make([]bool, len(v.pool.matches))
+	for _, p := range chosen {
+		shown = append(shown, v.pool.matches[p.Index])
+		visible[p.Index] = true
+	}
+	if len(shown) == 0 {
+		if len(out.Symbols) == 0 {
+			return
+		}
+		shown = append(shown, v.pool.matches[0])
+		visible[0] = true
+	}
+	add := func(i int) bool {
+		if visible[i] {
+			return true
+		}
+		if len(out.Symbols) >= taskSymbolLimit || !appendWithin(&out.Symbols, v.symbols[i], out, &out.BudgetUsed, budget) {
+			out.Truncated = true
+			return false
+		}
+		shown = append(shown, v.pool.matches[i])
+		visible[i] = true
+		return true
+	}
+	if len(chosen) > 0 && chosen[0].Index == 0 {
+		for i, c := range v.pool.sources {
+			if visible[i] || len(out.Calls) >= 2 || c.Definition.Text == "" {
+				continue
+			}
+			site, ok := c.CallFrom(chosen[0])
+			if !ok || !add(i) {
+				continue
+			}
+			out.addPassageCall(v.symbols[0], v.symbols[i], site, budget)
+		}
+	}
+	// A complementary pair with a verified link already establishes a
+	// process. In other cases the remaining ranked locations can guide
+	// the next read. Never introduce a test for a hidden definition.
+	n := len(v.pool.matches)
+	if len(chosen) > 1 && len(out.Calls) > 0 {
+		n = processPrefix(v.pool.matches)
+	}
+	for i := range n {
+		if !add(i) {
+			break
+		}
+	}
+	if clues.ExcludeTests || len(shown) < 2 || !shown[0].hit.BehaviorMatch() || len(chosen) > 1 || out.BudgetUsed >= budget {
+		return
+	}
+	tests, more := taskTests(ctx, shown)
+	out.Truncated = out.Truncated || more || len(tests) > 1
+	if len(tests) > 0 && !appendWithin(&out.Tests, tests[0], out, &out.BudgetUsed, budget) {
+		out.Truncated = true
+	}
+}

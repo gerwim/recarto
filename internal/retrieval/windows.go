@@ -1,38 +1,44 @@
 package retrieval
 
-import (
-	"strings"
-
-	"github.com/gerwim/recarto/internal/graph"
-)
+import "strings"
 
 // A window can support a different pair even if it matches the same
 // number of words. Keep distinct sets of terms and visible links until
 // the pair comparison. The bit positions correspond to candidate IDs.
-func statementLinks(candidates []Candidate) []uint64 {
+func statementLinks(index int, candidates []Candidate) []uint64 {
 	var links []uint64
-	if len(candidates) < 2 || candidates[0].Origin != Subject {
+	if len(candidates) < 2 || candidates[0].Origin != Subject && candidates[0].Origin != Operation {
 		return nil
 	}
-	d := candidates[0].Definition
-	for i, candidate := range candidates {
-		for _, site := range candidate.Calls {
-			if links == nil {
-				links = make([]uint64, len(d.Statements))
-			}
-			offset := site.StartByte - d.StartByte
-			for j, stmt := range d.Statements {
-				if stmt.Start <= offset && offset < stmt.End {
-					links[j] |= 1 << i
-					break
+	d := candidates[index].Definition
+	add := func(target int, site Call) {
+		offset := site.StartByte - d.StartByte
+		for j, stmt := range d.Statements {
+			if stmt.Start <= offset && offset < stmt.End {
+				if links == nil {
+					links = make([]uint64, len(d.Statements))
 				}
+				links[j] |= 1 << target
+				break
 			}
+		}
+	}
+	if index == 0 {
+		for i, candidate := range candidates {
+			for _, site := range candidate.FromLead {
+				add(i, site)
+			}
+		}
+	} else {
+		for _, site := range candidates[index].ToLead {
+			add(0, site)
 		}
 	}
 	return links
 }
 
-func (m matcher) options(index int, def graph.SourceDefinition, limit int, links []uint64) []option {
+func (m matcher) options(index int, c Candidate, name coverage, limit int, links []uint64) []option {
+	def := c.Definition
 	if def.Text == "" {
 		return nil
 	}
@@ -46,8 +52,20 @@ func (m matcher) options(index int, def graph.SourceDefinition, limit int, links
 	}
 	spans := def.Statements
 	if len(spans) == 0 || len(m.residual) == 0 {
-		if len(def.Text) <= limit {
-			offer(def.Text, 0, def.StartLine, false, true, m.match(def.Text))
+		if len(def.Text) > limit {
+			return nil
+		}
+		body := m.match(def.Text)
+		offer(def.Text, 0, def.StartLine, false, true, body)
+		// A type can state a constraint directly above its declaration.
+		// Keep the full code. Offer its comment too only if it names the
+		// subject and adds useful context beyond the declaration.
+		doc := def.Documentation
+		if c.Origin == Operation && doc != "" && len(doc)+len(def.Text) <= limit {
+			words := m.match(doc)
+			if name&words != 0 && (words&^name).count() >= 2 && words&^(name|body) != 0 {
+				offer(doc+def.Text, -len(doc), def.StartLine-strings.Count(doc, "\n"), false, true, words|body)
+			}
 		}
 		return out
 	}

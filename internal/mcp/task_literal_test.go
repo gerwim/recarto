@@ -37,10 +37,21 @@ func TestTaskPassageLiteralMCP(t *testing.T) {
 	}
 }
 
-func TestTaskLiteralRequiresOptInAndSingleRepo(t *testing.T) {
+func TestTaskLiteralOnAllPresentationModes(t *testing.T) {
+	const source = "package p\nfunc Open() { panic(\"missing required file\") }\n"
+	a := passageApp(t, map[string]string{"open.go": source})
+	for _, in := range []TaskContextInput{{}, {IncludeSnippet: true}, {Evidence: "passages_v1"}, {Evidence: "auto_v1"}} {
+		in.Task = `Where is "missing required file" emitted?`
+		out, err := GetTaskContext(t.Context(), a, in)
+		if err != nil || len(out.Matches) != 1 || out.Matches[0].Symbol != "Open" || out.Matches[0].Line != 2 || out.Truncated {
+			t.Errorf("%+v: %+v %v", in, out, err)
+		}
+	}
+}
+
+func TestTaskLiteralRequiresClearIntentAndSingleRepo(t *testing.T) {
 	const q = "Where is 'hello world' emitted?"
 	for _, req := range []TaskContextInput{
-		{Task: q},
 		{Task: q, Overview: true, Evidence: "passages_v1"},
 		{Task: "Where does WriteOrder fail with 'hello world'?", Evidence: "passages_v1"},
 	} {

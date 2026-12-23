@@ -23,6 +23,7 @@ const (
 type passagePool struct {
 	matches []taskMatch
 	sources []retrieval.Candidate
+	spent   int
 	partial bool
 }
 
@@ -34,12 +35,37 @@ func (p *passagePool) add(m taskMatch, origin retrieval.Origin) int {
 
 func passageSeeds(matches []taskMatch) passagePool {
 	var pool passagePool
+	if len(matches) == 0 {
+		return pool
+	}
+	lead := matches[0]
+	process := lead.source == rankedTask && lead.hit.BehaviorMatch()
 	for _, m := range matches {
+		if process && graph.ValueTier(m.hit) != 0 {
+			// A container can repeat every term in the underlying
+			// declarations. Preserve the search priority in the selector.
+			pool.partial = true
+			continue
+		}
 		origin := retrieval.Ranked
 		if m.source == namedTask {
 			origin = retrieval.Subject
 		}
-		pool.add(m, origin)
+		i := pool.add(m, origin)
+		if !process || lead.repo.rc != m.repo.rc || m.source != rankedTask {
+			continue
+		}
+		// The leader and complementary operations remain independent
+		// ranked matches. Only an observed call can connect their bodies.
+		c := &pool.sources[i]
+		if i == 0 || m.hit.Complements(lead.hit) {
+			c.Origin = retrieval.Operation
+		}
+		if i == 0 || graph.IsTypeKind(m.hit.Kind) || graph.IsTypeKind(lead.hit.Kind) {
+			continue
+		}
+		c.ToLead = m.hit.CallSitesTo(lead.hit)
+		c.FromLead = lead.hit.CallSitesTo(m.hit)
 	}
 	return pool
 }
@@ -86,7 +112,7 @@ func (p *passagePool) expand(ctx context.Context, mode expansion, clues graph.Ta
 		}
 		if i != 0 {
 			c := &p.sources[i]
-			c.Calls = append(c.Calls, retrieval.Call{Line: s.Line, StartByte: s.StartByte, Confidence: target.Confidence})
+			c.FromLead = append(c.FromLead, retrieval.Call{Line: s.Line, StartByte: s.StartByte, Confidence: target.Confidence})
 		}
 	}
 	if mode != callsOrMembers || len(sites) != 0 || p.partial || hit.Name == hit.QualifiedName {
@@ -105,7 +131,7 @@ func (p *passagePool) read(ctx context.Context) error {
 	// must still stop the entire request.
 	scan, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	remaining := graph.MaxEvidenceBytes
+
 	var repos []*app.RepoContext
 	for _, m := range p.matches {
 		// A matching hash alone cannot tell us whether the path is
@@ -126,7 +152,7 @@ func (p *passagePool) read(ctx context.Context) error {
 				hits = append(hits, m.hit)
 			}
 		}
-		defs, spent, err := rc.Graph.ReadEvidence(scan, rc.Git.Worktree, hits, remaining)
+		defs, spent, err := rc.Graph.ReadEvidence(scan, rc.Git.Worktree, hits, graph.MaxEvidenceBytes-p.spent)
 		if scan.Err() != nil {
 			p.partial = true
 			return ctx.Err()
@@ -134,7 +160,7 @@ func (p *passagePool) read(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		remaining -= spent
+		p.spent += spent
 		for i, m := range p.matches {
 			if m.repo.rc == rc {
 				p.sources[i].Definition = defs[m.hit.Ref()]

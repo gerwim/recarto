@@ -76,6 +76,7 @@ type Symbol struct {
 	NameByte uint
 	NameLine uint // 1-based
 	BodyHash string
+	BodyForm BodyForm
 	// Optional half-open span of a documentation literal inside the
 	// declaration. Source bytes are owned by the indexing caller.
 	DocStart, DocEnd uint
@@ -118,7 +119,7 @@ type TypeBinding struct {
 
 // Result is the extracted graph for one file.
 type Result struct {
-	Language  string // actual grammar, including C++ headers with a .h suffix
+	Language  string // source language, including C++ headers with a .h suffix
 	Symbols   []Symbol
 	Edges     []Edge
 	Bindings  []TypeBinding
@@ -177,18 +178,23 @@ func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
 // The outer ParseFile holds the read lock for the entire file. Embedded
 // scripts reuse that lock so a concurrent Close cannot deadlock a nested read.
 func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) (Result, error) {
-	tree, lang, err := grammar.Parse(lang, path, src, ranges...)
+	tree, dialect, err := grammar.Parse(lang, path, src, ranges...)
 	if err != nil {
 		return Result{}, err
 	}
 	defer tree.Close()
-	q, err := r.query(lang)
+	q, err := r.query(dialect)
 	if err != nil {
 		return Result{}, err
 	}
 
 	cur := sitter.NewQueryCursor()
 	defer cur.Close()
+	// The grammar can disambiguate a header's language. Flow annotations
+	// use TSX for syntax recovery but still belong to JavaScript.
+	if lang != "javascript" {
+		lang = dialect
+	}
 	f := extraction{Result: Result{Language: lang}, path: path, src: src}
 	switch lang {
 	case "rust":
@@ -428,6 +434,10 @@ func (f *extraction) emitSymbol(s Symbol, nodes []*sitter.Node) {
 	s.StartByte, s.EndByte = first.StartByte(), last.EndByte()
 	s.StartLine, s.EndLine = first.StartPosition().Row+1, last.EndPosition().Row+1
 	s.BodyHash = f.hasher.hashSymbolNodes(f.Language, nodes, f.src)
+	switch s.Kind {
+	case "function", "method", "constructor":
+		s.BodyForm = callableForm(last)
+	}
 	f.Symbols = append(f.Symbols, s)
 }
 
@@ -489,8 +499,10 @@ func (f *extraction) normalizeReference(m *match, e *Edge) bool {
 	case "erlang":
 		erlangReference(m, e)
 	case "graphql":
+		e.Syntax = m.reference
 		if p := m.node.Parent(); p != nil && p.Kind() == "implements_interfaces" {
 			e.Kind = "implements"
+			e.Syntax = "interface"
 		}
 	case "hcl":
 		if m.reference == "address" {

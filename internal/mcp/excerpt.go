@@ -95,7 +95,7 @@ func bestTerms(text, hint string, width int) (lo, hi int) {
 	const maxTerms = 24
 	query := make(map[string]int)
 	for _, raw := range terms.Words(terms.Focus(hint)) {
-		word := terms.Fold(raw)
+		word := terms.Fold(terms.SingularAcronym(raw))
 		if len(word) < 2 || terms.IsPromptWord(word) {
 			continue
 		}
@@ -112,7 +112,7 @@ func bestTerms(text, hint string, width int) (lo, hi int) {
 	var last [maxTerms]int
 	best := 0
 	for i, raw := range terms.Words(text) {
-		slot, ok := query[terms.Fold(raw)]
+		slot, ok := query[terms.Fold(terms.SingularAcronym(raw))]
 		if !ok || len(raw) > width {
 			continue
 		}

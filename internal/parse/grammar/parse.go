@@ -14,7 +14,20 @@ import (
 // the tree. Plain .h is ambiguous. Prefer C, retry ambiguous headers as
 // C++ or Objective-C, and keep the original tree if neither parses cleanly.
 func Parse(id, path string, src []byte, ranges ...sitter.Range) (*sitter.Tree, string, error) {
+	flow := len(ranges) == 0 && flowFile(id, src)
+	if flow {
+		id = "tsx"
+	}
 	tree, lang, err := parseSource(id, path, parserBytes(src), ranges)
+	if flow && err == nil && tree.RootNode().HasError() {
+		if prepared := flowTypes(src); prepared != nil {
+			retry, _, e := parseSource(id, path, parserBytes(prepared), ranges)
+			if e == nil {
+				tree.Close()
+				tree = retry
+			}
+		}
+	}
 	if err != nil {
 		return nil, lang, fmt.Errorf("parse %q (%s): %w", path, lang, err)
 	}
@@ -135,6 +148,18 @@ func parse(id string, src []byte, ranges []sitter.Range) (*sitter.Tree, error) {
 	// callback. Use its native timeout until the binding releases that handle.
 	budget := min(uint64(30_000_000), 1_000_000+8*uint64(len(src)))
 	return parseLimited(id, src, ranges, budget)
+}
+
+// ParseSourceRange picks a fragment's grammar from the whole file.
+// A fragment alone can lack the language pragma before an annotation.
+func ParseSourceRange(id string, file, fragment []byte) *sitter.Tree {
+	if flowFile(id, file) {
+		id = "tsx"
+		if typed := flowTypes(fragment); typed != nil {
+			fragment = typed
+		}
+	}
+	return ParseFragment(id, fragment)
 }
 
 // ParseFragment makes one best-effort attempt to parse a source range on

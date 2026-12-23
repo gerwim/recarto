@@ -81,6 +81,11 @@ buf=buffer
 dict=dictionary
 iter=iterator
 vec=vector
+recv=receive
+ver=version
+cmp=compare
+inc=increment
+dec=decrement
 bool=boolean
 
 # Common terms for the same operation in code and prose.
@@ -98,6 +103,7 @@ group=cluster
 shorten=truncate
 choose=select
 calculate=compute
+compare=comparison
 refresh=reload
 execute=run
 save=persist
@@ -110,3 +116,18 @@ append=push
 item=element
 position=index
 optional=option
+
+# Irregular participles in passive questions.
+build=built
+catch=caught
+choose=chosen
+find=found
+give=given
+hold=held
+keep=kept
+make=made
+send=sent
+show=shown
+take=taken
+throw=thrown
+write=written

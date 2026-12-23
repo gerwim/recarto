@@ -25,6 +25,7 @@ type TaskHints struct {
 	Definition   bool
 	Kind         string
 	Relation     string
+	topicName    bool
 }
 
 // ParseTask recognizes ordinary names in precise questions like "Who calls
@@ -42,10 +43,56 @@ func ParseTaskRequest(req terms.Request) TaskHints {
 	if len(names) <= 1 && !h.callQuestion(text) && !h.hierarchyQuestion(text) {
 		h.definitionQuestion(text)
 	}
+	h.topicName = h.topicMention(text)
 	if h.ExcludeTests {
 		h.WantsTests = false
 	}
 	return h
+}
+
+var processQuestion = regexp.MustCompile(`(?i)` + terms.RequestLead + `(?:how|where|what|when|which|why)\s+`)
+
+func (h TaskHints) process(text string, intent searchIntent) bool {
+	return intent == implementationSearch && len(h.Files) == 0 && !h.Definition && !h.TypeQuestion() &&
+		h.Direction == "" && !h.WantsTests && processQuestion.MatchString(text)
+}
+
+// A product or protocol name can look like an identifier. In an
+// implementation question with other search terms, an incidental
+// namesake shouldn't force the whole answer to be about a constant.
+func (h TaskHints) topicMention(text string) bool {
+	if len(h.Names) != 1 || !h.process(text, intentOf(text)) {
+		return false
+	}
+	name := h.Names[0]
+	if !mixedCase(name) || strings.ContainsAny(name, "_.") || strings.Contains(text, name+"(") {
+		return false
+	}
+	for _, quote := range []string{"`", "'", "\""} {
+		if strings.Contains(text, quote+name+quote) {
+			return false
+		}
+	}
+	n := 0
+	for _, word := range searchWords(strings.ReplaceAll(text, name, " "), 24) {
+		if !graphFiller(word) {
+			n++
+		}
+	}
+	return n >= 2
+}
+
+func (h TaskHints) anchors(hits []SearchResult) []SearchResult {
+	if h.topicName {
+		return slices.DeleteFunc(hits, func(r SearchResult) bool {
+			switch r.Kind {
+			case "function", "method", "constructor", "binding":
+				return false
+			}
+			return true
+		})
+	}
+	return hits
 }
 
 const taskSubject = "[\x60'\"]?(?P<subject>[\\pL_][\\pL\\pN_]*(?:(?:::|\\.)[\\pL_][\\pL\\pN_]*)*)(?:\\(\\))?[\x60'\"]?"

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/terms"
 )
 
@@ -49,7 +50,8 @@ type SearchResult struct {
 	fileHash      string
 	origin        matchOrigin
 	isTest        bool
-	overview      *overviewLinks
+	form          parse.BodyForm
+	links         *resultLinks
 	Name          string
 	QualifiedName string
 	Kind          string
@@ -185,7 +187,7 @@ func (e *Engine) searchGuided(ctx context.Context, worktree, query string, candi
 	if len(literal) > 0 {
 		lex = demoteNamespaces(append(literal, lex...))
 	}
-	base := dedupBySymbol(lex, limit)
+	base := navigationPage(lex, limit, concept)
 	if len(candidateSymbols) == 0 {
 		return base, nil
 	}
@@ -225,6 +227,7 @@ func (e *Engine) searchDescription(ctx context.Context, worktree string, q conce
 	if err != nil {
 		return nil, err
 	}
+	anchors = hints.anchors(anchors)
 	for i, h := range anchors {
 		if q.intent.priority(h) != 0 {
 			anchors[i].origin = rankedMatch
@@ -259,7 +262,7 @@ func mergeHybrid(lex, vec []SearchResult, limit int) []SearchResult {
 			if len(out) >= cap {
 				return
 			}
-			k := symbolKey(r)
+			k := navigationKey(r)
 			if seen[k] {
 				continue
 			}
@@ -273,16 +276,9 @@ func mergeHybrid(lex, vec []SearchResult, limit int) []SearchResult {
 	return out
 }
 
-// symbolKey identifies a result by the symbol it points at, not by its bare name.
-// The qualified name (Namespace.Type.Method) distinguishes the genuinely different
-// symbols that share a short name — App.Alpha.Process vs App.Beta.Process, or the
-// 298 distinct ExecuteAsync methods across a large codebase — so a "find all
-// definitions of X" lookup surfaces every one instead of collapsing to a single
-// entry. The path component keeps distinct top-level symbols apart when the
-// language gives no qualifier (qualified name == bare name); overloads within one
-// type (same qualified name, same file) still fold to one navigable target. Keys
-// are case-sensitive, like the names: Python's Grid.cell method and Grid.Cell
-// class are two symbols.
+// symbolKey groups logical declarations for overviews and body selection.
+// Group qualified signatures and bodies even when they live in separate
+// files. Keep bare names local to their file. All spellings preserve case.
 func symbolKey(r SearchResult) string {
 	// A container (namespace) is one logical scope re-declared once per file. Its
 	// QualifiedName == Name, so it would otherwise fall to the path-keyed branch
@@ -297,26 +293,65 @@ func symbolKey(r SearchResult) string {
 	return "n\x00" + r.Name + "\x00" + r.Path
 }
 
-// dedupBySymbol collapses results that point at the same symbol (see symbolKey),
+// A parser's qualified name can omit the crate or package. Navigation
+// keeps separate files distinct, even for the same receiver and method.
+func navigationKey(r SearchResult) string {
+	if !containerKinds[r.Kind] && r.QualifiedName != "" && r.QualifiedName != r.Name {
+		return "q\x00" + r.QualifiedName + "\x00" + r.Path
+	}
+	return symbolKey(r)
+}
+
+// dedupBySymbol collapses results that point at the same navigable definition,
 // keeping the first (best-ranked) occurrence, and truncates to limit. This folds
 // the same node reappearing across FTS passes and true overloads within a type,
 // while preserving the distinct same-named symbols that a bare-name dedup would
 // have hidden.
 func dedupBySymbol(in []SearchResult, limit int) []SearchResult {
+	return navigationPage(in, limit, conceptQuery{})
+}
+
+// In a question there may be many platform versions of a method. Show
+// one alternative before spending the rest of the page on them. Explicit
+// navigation and short pages with no other matches still see every file.
+func navigationPage(in []SearchResult, limit int, q conceptQuery) []SearchResult {
 	limit = min(max(0, limit), len(in))
 	seen := make(map[string]bool, limit)
 	out := make([]SearchResult, 0, limit)
+	families := make(map[string]int)
+	var overflow []SearchResult
+	flush := func() {
+		out = append(out, overflow[:min(len(overflow), limit-len(out))]...)
+		overflow = overflow[:0]
+	}
 	for _, r := range in {
 		if len(out) >= limit {
 			break
 		}
-		k := symbolKey(r)
+		k := navigationKey(r)
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
+		// Preserve the existing priority of tests, generated code and
+		// namespaces relative to a deferred implementation.
+		if q.question && q.intent.priority(r) > 0 {
+			flush()
+			if len(out) == limit {
+				break
+			}
+		} else if q.question && !r.DirectMatch() && r.QualifiedName != "" && r.QualifiedName != r.Name {
+			families[r.QualifiedName]++
+			if families[r.QualifiedName] > 2 {
+				if len(overflow) < limit {
+					overflow = append(overflow, r)
+				}
+				continue
+			}
+		}
 		out = append(out, r)
 	}
+	flush()
 	return out
 }
 

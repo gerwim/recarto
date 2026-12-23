@@ -191,3 +191,73 @@ def hidden():
 		}
 	}
 }
+
+func TestChangedTokenization(t *testing.T) {
+	for _, tc := range []struct {
+		path, content string
+		want          bool
+	}{
+		{"store.go", "func LoadIDs() {}", true},
+		{"client.rs", "/// Open URLs.\nfn show() {}", true},
+		{"a.py", "def print_urls():\n    \"\"\"Show ÉUs.\"\"\"", true},
+		{"src/CPUs/list.js", "class Page {}", true},
+		{"api.ts", "class HTTPServer { isReady: boolean }", false},
+	} {
+		if got := changedTokenization([]byte(tc.content), tc.path); got != tc.want {
+			t.Errorf("%s reparse = %t, want %t", tc.path, got, tc.want)
+		}
+	}
+}
+
+// A post-edit hook can rewrite a file before the first full reconcile
+// with the new tokenizer. A surviving name still needs new FTS terms.
+func TestPendingSearchTermsRefreshOnEdit(t *testing.T) {
+	e := newTestEngine(t)
+	put := func(text string, mtime int64) {
+		t.Helper()
+		if err := e.IndexFile(t.Context(), "/a", "codec.go", []byte(text), mtime, int64(len(text))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("package p\nfunc GetURLs() {}", 1)
+	if _, err := e.st.DB.Exec(`UPDATE files SET refresh_terms=1; UPDATE nodes_fts SET name='geturls get ur ls';`); err != nil {
+		t.Fatal(err)
+	}
+	put("package p\n// Read URLs.\nfunc GetURLs() {}", 2)
+	var matches int
+	err := e.st.DB.QueryRow(`SELECT COUNT(*) FROM nodes_fts t JOIN nodes n ON n.id=t.node_id
+		JOIN files f ON f.id=n.file_id WHERE f.refresh_terms=0 AND nodes_fts MATCH 'name:urls'`).Scan(&matches)
+	if err != nil || matches != 1 {
+		t.Fatalf("updated name matches = %d, want 1: %v", matches, err)
+	}
+}
+
+func TestParserRefreshSkipsUnaffectedDeclarations(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"display.ts": []byte("export function show() { return format() }"),
+		"flow.js":    []byte("// @flow\nexport function set<T>(x:T){ return x }"),
+		"wrapped.ts": []byte("const apply = wrap(function* () { yield next() })"),
+	})
+	// A real rewrite updates body hashes and edge rows. Abort if it
+	// touches a plain function with no new grammar constructs.
+	_, err := e.st.DB.Exec(`UPDATE files SET reparse=1;
+        UPDATE nodes SET body_hash='old' WHERE name IN ('set','apply');
+        CREATE TRIGGER unchanged BEFORE UPDATE ON nodes WHEN old.name='show'
+            BEGIN SELECT RAISE(ABORT,'rewriting an unchanged method'); END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reconcile(t.Context(), wt, FSSource{Root: wt}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"SELECT count(*) FROM files WHERE reparse<>0",
+		"SELECT count(*) FROM nodes WHERE body_hash='old'",
+		"SELECT count(*) FROM graph_deltas",
+	} {
+		var n int
+		if err := e.st.DB.QueryRow(q).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s: %d (%v)", q, n, err)
+		}
+	}
+}

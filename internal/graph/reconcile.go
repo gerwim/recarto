@@ -26,20 +26,30 @@ const indexBatchSize = 128
 // it periodically keeps peak on-disk size in check.
 const checkpointEvery = 2000
 
+type indexWrite uint8
+
+const (
+	replaceGraph  indexWrite = iota
+	refreshSearch            // unchanged source, refresh derived search data
+	refreshSource            // backfill just the file index, no syntax tree needed
+)
+
 // parsedFile is a file whose graph has been fully built (in a parse worker) and
 // is awaiting its batched write. The built rows (graph) carry everything the
 // writer needs, alongside the files-row metadata; the source bytes are not
 // retained past construction, keeping the in-flight queue light.
 type parsedFile struct {
-	path        string
-	lang        string
-	graph       fileGraph
-	hash        string
-	anchorHash  string
-	mtime, size int64
-	readFrom    int64 // when Read of the version began, Unix ns
-	readTo      int64 // when it returned, Unix ns
-	listed      listedVersion
+	path         string
+	lang         string
+	graph        fileGraph
+	write        indexWrite
+	refreshWords bool // the tokenizer changed for this path or source
+	hash         string
+	anchorHash   string
+	mtime, size  int64
+	readFrom     int64 // when Read of the version began, Unix ns
+	readTo       int64 // when it returned, Unix ns
+	listed       listedVersion
 }
 
 // graphTokenKey prefixes the meta key holding a worktree's freshness token.
@@ -103,22 +113,25 @@ func (e *Engine) clearResolvePending(ctx context.Context, worktree string) error
 
 // indexedFile is a file's stored content hash and stat.
 type indexedFile struct {
-	hash        string
-	mtime, size int64
+	refreshTerms  bool
+	missingSource bool
+	reparse       parserRefresh
+	hash          string
+	mtime, size   int64
 }
 
 // indexedFiles returns worktree's indexed files by path.
 func (e *Engine) indexedFiles(ctx context.Context, worktree string) (map[string]indexedFile, error) {
 	have := map[string]indexedFile{}
 	rows, err := e.st.DB.QueryContext(ctx,
-		`SELECT path, content_hash, mtime, size FROM files WHERE worktree=?`, worktree)
+		`SELECT path, content_hash, mtime, size, refresh_terms, reparse,source_rowid IS NULL FROM files WHERE worktree=?`, worktree)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var p string
 		var r indexedFile
-		if err := rows.Scan(&p, &r.hash, &r.mtime, &r.size); err != nil {
+		if err := rows.Scan(&p, &r.hash, &r.mtime, &r.size, &r.refreshTerms, &r.reparse, &r.missingSource); err != nil {
 			return nil, errors.Join(err, rows.Close())
 		}
 		have[p] = r
@@ -140,7 +153,7 @@ func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[stri
 	for _, fe := range entries {
 		seen[fe.Path] = true
 		prev, known := have[fe.Path]
-		if known && prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0 {
+		if known && !prev.missingSource && !prev.refreshTerms && prev.reparse == 0 && prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0 {
 			continue
 		}
 		worklist = append(worklist, fe)
@@ -292,11 +305,7 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	o.progress.Start(len(worklist))
 	mutated := false
 	if len(worklist) > 0 {
-		wrote, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt,
-			func(path string) (prevHash string, known bool) {
-				r, ok := have[path]
-				return r.hash, ok
-			}, o.progress)
+		wrote, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt, have, o.progress)
 		if err != nil {
 			return err
 		}
@@ -353,13 +362,11 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 }
 
 // indexWorklist reads, parses, and writes every file in worklist, parsing in a
-// worker pool and writing from a single goroutine in batched transactions. It
-// reports one progress tick per file and returns whether any file was actually
-// (re)written (a worklist entry whose content turned out identical writes
-// nothing). prevHash looks up a path's last-indexed content hash for the cheap
-// "mtime moved but bytes unchanged" skip.
+// worker pool and writing from a single goroutine in batched transactions.
+// Report changes to the graph separately from stat and search-only updates.
+// Only graph changes need reference resolution.
 func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
-	worklist []FileEntry, listedAt int64, prevHash func(path string) (string, bool), prog Progress) (bool, error) {
+	worklist []FileEntry, listedAt int64, have map[string]indexedFile, prog Progress) (bool, error) {
 
 	// outcome is a worker's result for one file: a parsed graph to write, a skip
 	// (content unchanged / unparseable), or an error.
@@ -378,15 +385,26 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		}
 		listed := listedOf(fe, listedAt, len(content))
 		hash := sha256hex(content)
-		if prev, known := prevHash(fe.Path); known && prev == hash {
+		prev := have[fe.Path]
+		unchanged := prev.hash == hash
+		touch := func() outcome {
 			// Content identical (the mtime moved, or a pending record forced the
 			// read): refresh the stored stat so the next reconcile's cheap
 			// pre-check skips it instead of re-hashing it (and counting it as
 			// dirty), and take in the records of the edits this version includes.
-			return outcome{skip: true, touch: true, pf: parsedFile{
+			pf := parsedFile{
 				path: fe.Path, hash: hash, mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
 				listed: listed,
-			}}
+			}
+			if prev.missingSource {
+				pf.write = refreshSource
+				pf.graph.source = sourceTags(fe.Path, content)
+				return outcome{pf: pf}
+			}
+			return outcome{skip: true, touch: true, pf: pf}
+		}
+		if unchanged && !prev.refreshTerms && prev.reparse == 0 {
+			return touch()
 		}
 		lang, ok := parse.LangForExt(fe.Path)
 		if !ok {
@@ -396,17 +414,28 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		if err != nil {
 			return outcome{err: err}
 		}
+		if unchanged && prev.reparse != 0 {
+			if !prev.refreshTerms && !prev.reparse.affects(res, content) {
+				return touch()
+			}
+			unchanged = false
+		}
 		// Build the full graph here, in the parse worker, so the serial writer only
 		// binds and inserts (graph construction is otherwise the writer's CPU floor).
 		g, err := buildFileGraph(fe.Path, content, res)
 		if err != nil {
 			return outcome{err: err}
 		}
-		return outcome{pf: parsedFile{
+		pf := parsedFile{
 			path: fe.Path, lang: res.Language, graph: g,
 			hash: hash, anchorHash: anchorHashFor(content, hash), mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
 			listed: listed,
-		}}
+		}
+		if unchanged {
+			pf.write = refreshSearch
+			pf.refreshWords = changedTokenization(content, fe.Path)
+		}
+		return outcome{pf: pf}
 	}
 
 	// Tree-sitter runs in C, outside the Go scheduler. Bound the worker
@@ -453,11 +482,24 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	// statements reused across the batch) and truncate the WAL periodically.
 	batch := make([]parsedFile, 0, indexBatchSize)
 	sinceCheckpoint := 0
+	wrote := false
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		if err := e.writeIndexBatch(ctx, worktree, batch); err != nil {
+		err := e.writeIndexBatch(ctx, worktree, batch)
+		if errors.Is(err, errChangedDeclarations) {
+			// A mismatched parser or incomplete old graph needs a regular
+			// reindex. The refresh transaction has already rolled back.
+			for i := range batch {
+				if batch[i].write == refreshSearch {
+					batch[i].write = replaceGraph
+				}
+			}
+			wrote = true
+			err = e.writeIndexBatch(ctx, worktree, batch)
+		}
+		if err != nil {
 			return err
 		}
 		sinceCheckpoint += len(batch)
@@ -469,7 +511,6 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		return nil
 	}
 
-	wrote := false
 	var indexErr error
 	var touched []parsedFile
 	for out := range results {
@@ -488,7 +529,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			continue
 		}
 		batch = append(batch, out.pf)
-		wrote = true
+		wrote = wrote || out.pf.write == replaceGraph
 		if len(batch) >= indexBatchSize {
 			if err := flush(); err != nil {
 				indexErr = err
@@ -518,7 +559,9 @@ func (e *Engine) writeIndexBatch(ctx context.Context, worktree string, batch []p
 	}
 	var count int64
 	for i := range batch {
-		count += batch[i].graph.internalIDs()
+		if batch[i].write == replaceGraph {
+			count += batch[i].graph.internalIDs()
+		}
 	}
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		st, err := prepareWriteStmts(ctx, c, count)
@@ -527,6 +570,12 @@ func (e *Engine) writeIndexBatch(ctx context.Context, worktree string, batch []p
 		}
 		defer st.Close()
 		for i, pf := range batch {
+			if pf.write != replaceGraph {
+				if err := st.refreshFile(ctx, c, worktree, pf); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := e.writeFileGraph(ctx, c, st, worktree, pf.path, pf.lang,
 				pf.graph, pf.hash, pf.anchorHash, pf.mtime, pf.size, stamp{at: ats[i], seen: msOf(pf.readFrom), now: now}); err != nil {
 				return err
@@ -547,7 +596,7 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		for _, pf := range touched {
 			if _, err := c.ExecContext(ctx,
-				`UPDATE files SET mtime=?, size=? WHERE worktree=? AND path=?`,
+				`UPDATE files SET mtime=?, size=?, refresh_terms=0, reparse=0 WHERE worktree=? AND path=?`,
 				pf.mtime, pf.size, worktree, pf.path); err != nil {
 				return err
 			}

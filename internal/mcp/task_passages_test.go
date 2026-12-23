@@ -16,6 +16,9 @@ func passageApp(t *testing.T, files map[string]string) *app.App {
 	wt := t.TempDir()
 	a.Git.Worktree = wt
 	for path, src := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(wt, path)), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(wt, path), []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}

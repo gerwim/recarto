@@ -19,13 +19,18 @@ import (
 type Query struct {
 	residual []string
 	numbers  coverage
+	explain  bool
 }
 
 // Interpret builds a bounded lexical view for source selection. A number
 // such as a status code can be the most discriminating part of a question.
 func Interpret(task string, resolved []string) Query {
-	task = graph.WithoutSubjects(terms.Focus(task), resolved)
 	var q Query
+	task = terms.Focus(task)
+	if len(resolved) == 0 {
+		task, q.explain = terms.Explanation(task)
+	}
+	task = graph.WithoutSubjects(task, resolved)
 	for raw, numeric := range evidenceWords(task) {
 		word := strings.ToLower(raw)
 		if len(word) > 64 || terms.IsPromptWord(word) || slices.Contains(q.residual, word) {
@@ -63,7 +68,7 @@ func evidenceWords(text string) iter.Seq2[string, bool] {
 				}
 				word = text[i:through]
 			}
-			if !yield(word, numeric) {
+			if !yield(terms.SingularAcronym(word), numeric) {
 				return
 			}
 		}
@@ -118,7 +123,7 @@ func (m matcher) match(text string) coverage {
 		mask, found := m.cache[word]
 		if !found {
 			for i, term := range m.residual {
-				if term == word || !numeric && graph.MatchesTerm(term, word) {
+				if term == word || !numeric && graph.MatchesTerm(term, word, m.explain) {
 					mask |= 1 << i
 				}
 			}
@@ -128,6 +133,9 @@ func (m matcher) match(text string) coverage {
 	}
 	return result
 }
+
+// HasNumber reports a standalone numeric literal in the residual question.
+func (q Query) HasNumber() bool { return q.numbers != 0 }
 
 // Residual returns a bounded query after removing the resolved subject
 // and common prompt words. Keep the original question for ordinary search.

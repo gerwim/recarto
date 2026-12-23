@@ -70,7 +70,7 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 			})
 	}
 	if f.On(features.GraphTools) {
-		taskDesc := "Get definitions, changes, tests, calls, type links or feature maps"
+		taskDesc := "Find code, settings, literals, tests, changes and links"
 		if f.On(features.MemoryTools) {
 			taskDesc += ", plus memories and fixes"
 		}

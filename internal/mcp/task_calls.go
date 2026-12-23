@@ -85,28 +85,31 @@ func hasOverview(matches []taskMatch) bool {
 	return slices.ContainsFunc(matches, func(m taskMatch) bool { return m.hit.OverviewMatch() })
 }
 
-// Show the direct links that explain the selection, and at most one
-// test of an operation. Expanding indirect impacts of a central type can
-// produce hundreds of unrelated test suggestions.
-func overviewEvidence(matches []taskMatch, hints graph.TaskHints) taskEvidence {
+// Both kinds of explanations can show direct links within the page.
+// A structural overview also collects one direct test in its snapshot.
+func linkedEvidence(matches []taskMatch, hints graph.TaskHints, overview bool) taskEvidence {
 	var out taskEvidence
 	for _, m := range matches {
+		if m.repo.fresh.State != graph.Fresh {
+			out.more = true
+			continue
+		}
 		rc := m.repo.rc
 		for _, target := range matches {
 			if rc != target.repo.rc {
 				continue
 			}
-			line, confidence, ok := m.hit.OverviewCallTo(target.hit)
+			site, ok := m.hit.CallTo(target.hit)
 			if !ok {
 				continue
 			}
-			if len(out.calls) == taskCallLimit {
+			if overview && len(out.calls) == taskCallLimit {
 				out.more = true
 				break
 			}
 			out.calls = append(out.calls, TaskCall{
 				Repo: m.repo.label, Caller: m.hit.QualifiedName, Callee: target.hit.QualifiedName,
-				Path: m.hit.Path, Line: line, Confidence: confidence,
+				Path: m.hit.Path, Line: site.Line, Confidence: site.Confidence,
 			})
 		}
 		if hints.ExcludeTests {
@@ -124,7 +127,31 @@ func overviewEvidence(matches []taskMatch, hints graph.TaskHints) taskEvidence {
 		out.tests = append(out.tests, TaskTest{Repo: m.repo.label, Path: t.Path, Line: t.CallLine,
 			Symbol: t.QualifiedName, For: m.hit.QualifiedName, Confidence: t.Confidence})
 	}
+	if !overview {
+		out.compactCalls()
+	}
 	return out
+}
+
+// Keep two links in a general explanation. Prefer a second pair of
+// operations to another example of the first caller. An explicit graph
+// lookup or a structural overview keeps the full taskCallLimit.
+func (out *taskEvidence) compactCalls() {
+	if len(out.calls) <= 2 {
+		return
+	}
+	first := out.calls[0]
+	seen := func(repo, symbol string) bool {
+		return first.Repo == repo && (symbol == first.Caller || symbol == first.Callee)
+	}
+	for _, c := range out.calls[1:] {
+		if !seen(c.Repo, c.Caller) && !seen(c.Repo, c.Callee) {
+			out.calls[1] = c
+			break
+		}
+	}
+	out.calls = out.calls[:2]
+	out.more = true
 }
 
 func (out *TaskContextOutput) addTaskCalls(links taskEvidence, i, budget int) {

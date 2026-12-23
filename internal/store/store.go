@@ -40,7 +40,8 @@ type Store struct {
 // openConfig holds Open's optional behaviour.
 type openConfig struct {
 	// quickCheck enables the proactive check when non-nil and bounds it.
-	quickCheck context.Context
+	quickCheck       context.Context
+	beforeFirstIndex context.Context
 }
 
 // Option customises Open.
@@ -69,6 +70,13 @@ type Option func(*openConfig)
 // must be readable and writable when the database is not.
 func WithQuickCheck(ctx context.Context) Option {
 	return func(c *openConfig) { c.quickCheck = ctx }
+}
+
+// BeforeFirstIndex checks an empty graph's store before its first bulk
+// load, just as a server would before auto-indexing. Existing indexes
+// keep the server's usual check schedule and cheap incremental CLI path.
+func BeforeFirstIndex(ctx context.Context) Option {
+	return func(c *openConfig) { c.beforeFirstIndex = ctx }
 }
 
 // Open creates (if needed) and opens the store at path, applies PRAGMAs on
@@ -206,6 +214,15 @@ func prepare(db *sql.DB, path string, cfg openConfig) error {
 	}
 	if cfg.quickCheck != nil {
 		return runQuickCheck(cfg.quickCheck, db, path)
+	}
+	if ctx := cfg.beforeFirstIndex; ctx != nil {
+		var indexed bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM files)").Scan(&indexed); err != nil {
+			return err
+		}
+		if !indexed {
+			return runQuickCheck(ctx, db, path)
+		}
 	}
 	return nil
 }

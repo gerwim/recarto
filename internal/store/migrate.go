@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 45
+const schemaVersion = 49
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -928,6 +928,77 @@ CREATE INDEX IF NOT EXISTS idx_results_type ON call_results(type_name) WHERE typ
 			return err
 		}
 		return wipeCodeGraph(ctx, c)
+	}},
+	// v46: plural acronyms changed the tokenizer. Keep the existing
+	// graph usable while each worktree refreshes its search documents.
+	// Retain a nonempty token for a previously completed Git index.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "refresh_terms", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+UPDATE files SET refresh_terms=1;
+UPDATE meta SET value='v45:' || value WHERE key GLOB 'graph_token:*' AND value<>'';`)
+		return err
+	}},
+	// v47: reuse the document refresh to annotate existing operations.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "body_form", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+UPDATE files SET refresh_terms=1 WHERE id IN (SELECT file_id FROM nodes WHERE kind IN ('function','method','constructor'));
+UPDATE meta SET value='v46:' || value WHERE key GLOB 'graph_token:*' AND value<>'';`)
+		return err
+	}},
+	// v48: syntax changes need a real parse, including references in
+	// files whose declarations are unchanged. Keep existing graphs
+	// usable until their individual worktrees are refreshed.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "reparse", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+UPDATE files SET reparse=1 WHERE language IN ('javascript','typescript','tsx','vue','svelte','graphql');
+UPDATE meta SET value='v47:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=1
+);`)
+		return err
+	}},
+	// v49: a contentless file index supplies candidates for source searches.
+	// Backfill on reconcile. Unchanged files need no parse or graph rewrite.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "source_rowid", "INTEGER"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
+    tags, content='', contentless_delete=1, detail='none', tokenize='ascii'
+);
+-- Each batch of source fingerprints adds many distinct terms. Merge
+-- less often during bulk loads to avoid rewriting the same postings.
+INSERT INTO source_fts(source_fts,rank) VALUES('automerge',12);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_source ON files(source_rowid);
+CREATE TRIGGER IF NOT EXISTS files_source_delete AFTER DELETE ON files
+WHEN old.source_rowid IS NOT NULL BEGIN
+    DELETE FROM source_fts WHERE rowid=old.source_rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS files_source_replace AFTER UPDATE OF source_rowid ON files
+WHEN old.source_rowid IS NOT NULL AND old.source_rowid IS NOT new.source_rowid BEGIN
+    DELETE FROM source_fts WHERE rowid=old.source_rowid;
+END;
+UPDATE meta SET value='v48:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE source_rowid IS NULL
+);`)
+		return err
 	}},
 }
 

@@ -14,6 +14,7 @@ func TestTaskExcerpt(t *testing.T) {
 		{answer, "port", answer},
 		{body, "How does the http server switch ports?", excerptMarker + answer},
 		{intro + "uses only the HTTP handler.\r\n" + answer, "HTTPServer", excerptMarker + answer},
+		{intro + "Resolve the URL.", "Which URLs?", excerptMarker + "Resolve the URL."},
 		{body, "an unrelated assembly", taskPreview(body)},
 		{body, "Where is the object?", taskPreview(body)},
 		{body, "", taskPreview(body)},

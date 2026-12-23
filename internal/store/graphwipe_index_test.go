@@ -327,8 +327,8 @@ func assertOrdinaryOpenDoesNotReindex(t *testing.T, st *store.Store) {
 	if err := reopened.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 45 {
-		t.Fatalf("reopened user_version = %d, want 45", version)
+	if version != 49 {
+		t.Fatalf("reopened user_version = %d, want 49", version)
 	}
 	if after := graphStateSnapshot(t, reopened.DB); !slices.Equal(after, before) {
 		t.Fatalf("ordinary open changed indexed graph state:\n got: %v\nwant: %v", after, before)
@@ -480,6 +480,14 @@ func TestGraphWipeMigrationEmptiesTheCodeGraph(t *testing.T) {
 // Undo newer additions in reverse migration order. Reopening a simulated
 // older store must produce the same schema as a fresh store.
 const revertToV39 = `
+    DROP TRIGGER files_source_delete;
+    DROP TRIGGER files_source_replace;
+    DROP INDEX idx_files_source;
+    ALTER TABLE files DROP COLUMN source_rowid;
+    DROP TABLE source_fts;
+	ALTER TABLE nodes DROP COLUMN body_form;
+	ALTER TABLE files DROP COLUMN reparse;
+	ALTER TABLE files DROP COLUMN refresh_terms;
 	DROP TABLE call_results;
 	ALTER TABLE nodes DROP COLUMN result_type;
 	ALTER TABLE nodes DROP COLUMN awaited_type;

@@ -48,7 +48,7 @@ var ctorCallSite = `ed.syntax NOT IN ('member','type_hint') AND (ed.syntax = 'ne
 // method is an internal SQL column name shared by both resolution paths.
 func implementationMethods(method string) string {
 	return `CROSS JOIN nodes impl ON impl.id = ext.src_node_id
-  CROSS JOIN nodes m ON m.name = ` + method + `
+  CROSS JOIN nodes m INDEXED BY idx_nodes_name_parent ON m.name = ` + method + `
        AND m.parent_name = ` + leafSQL("impl.name") + `
        AND m.kind = 'method' AND m.dispatch <> 'static'
   CROSS JOIN edges cm ON cm.kind = 'contains' AND cm.dst_node_id = m.id
@@ -94,23 +94,30 @@ SELECT rt.edge_id, m.id, 0.9, 'typed'
 // contained methods, in the call's language family (a C# T is never a Python
 // call's). Confidence 0.5 — a set of possible dispatch targets. Go interfaces are structural (no
 // extends edge), so this yields nothing for Go (intended: Go stays S5).
+//
+// A popular contract can have thousands of callers. Expand each receiver type
+// and method just once, then apply locality, language and arity per call.
 func interfaceReceivers(candidates string) string {
 	return `
 INSERT OR IGNORE INTO ` + candidates + `(edge_id, dst_node_id, confidence, method)
-SELECT rt.edge_id, m.id, 0.5, 'iface'
-  FROM recv_types rt
-  CROSS JOIN nodes iface ON iface.name = ` + leafSQL("rt.type_name") + `
+WITH implementations AS MATERIALIZED (
+  SELECT rt.type_name, rt.rooted, rt.dst_name, iface.file_id AS contract,
+         m.id, m.dispatch, m.min_args, m.param_count, m.variadic, mf.language
+    FROM (SELECT DISTINCT type_name, rooted, dst_name FROM recv_types) rt
+    CROSS JOIN nodes iface ON iface.name = ` + leafSQL("rt.type_name") + `
        AND iface.kind IN ('interface','class','trait')
        AND ` + qualifiedNameSQL("iface.qualified_name", "rt.type_name", "rt.rooted") + `
-  CROSS JOIN edges ext ON ext.kind IN ` + typeEdgeKinds + ` AND ext.dst_node_id = iface.id
-  ` + implementationMethods("rt.dst_name") + `
-       AND ` + implementationArgs(candidates, "rt.edge_id", "rt.arg_count") + `
-       AND (rt.syntax <> 'member' OR m.dispatch <> 'associated')
-  JOIN files mf  ON mf.id = m.file_id
- WHERE mf.worktree = ?1
-   AND ` + familySQL("rt.ef_language", "mf.language") + `
-   -- Python: a class the call's own file declares shadows same-named ones elsewhere
-   AND NOT ( rt.local_class AND iface.file_id <> rt.file_id )`
+    CROSS JOIN edges ext ON ext.kind IN ` + typeEdgeKinds + ` AND ext.dst_node_id = iface.id
+    ` + implementationMethods("rt.dst_name") + `
+    JOIN files mf ON mf.id = m.file_id AND mf.worktree = ?1
+)
+SELECT rt.edge_id, m.id, 0.5, 'iface'
+  FROM recv_types rt
+  JOIN implementations m USING (type_name, rooted, dst_name)
+ WHERE ` + implementationArgs(candidates, "rt.edge_id", "rt.arg_count") + `
+   AND (rt.syntax <> 'member' OR m.dispatch <> 'associated')
+   AND ` + familySQL("rt.ef_language", "m.language") + `
+   AND NOT (rt.local_class AND m.contract <> rt.file_id)`
 }
 
 // A C# call on this, including an implicit this, can use a base method
@@ -151,12 +158,18 @@ WITH RECURSIVE calls AS MATERIALIZED (
 // once per distinct class or name, not per call: a test class's thousand
 // self.assert*() calls climb its hierarchy once.
 var stratInheritedTail = `
+), owners AS MATERIALIZED (
+  -- A generated file can have tens of thousands of declarations and
+  -- calls. Collect just its enclosing types once, then join by file.
+  SELECT n.file_id, n.id, n.start_byte, n.end_byte
+    FROM (SELECT DISTINCT file_id FROM calls) cf
+    CROSS JOIN nodes n ON n.file_id = cf.file_id AND n.kind IN ('class','record')
 ), supers AS MATERIALIZED (
   SELECT edge_id, dst_name, arg_count, root_id FROM (
     SELECT c.edge_id, c.dst_name, c.arg_count, k.id AS root_id,
            ROW_NUMBER() OVER (PARTITION BY c.edge_id ORDER BY k.end_byte - k.start_byte) AS innermost
       FROM calls c
-      CROSS JOIN nodes k ON k.file_id = c.file_id AND k.kind IN ('class','record')
+      CROSS JOIN owners k ON k.file_id = c.file_id
            AND k.start_byte <= c.start_byte AND c.start_byte < k.end_byte
      WHERE (c.language = 'python' AND c.dst_recv = 'super()')
         OR (c.language = 'csharp' AND c.dst_recv IN ('base','','this')))
@@ -168,7 +181,10 @@ var stratInheritedTail = `
 ), local AS MATERIALIZED (
   SELECT p.type_name, p.file_id, p.rooted, t.id AS root_id
     FROM pairs p
-    CROSS JOIN nodes t ON t.file_id = p.file_id AND t.name = p.type_name AND (p.rooted=0 OR t.qualified_name=p.type_name) AND t.kind IN ('class','record','interface')
+    -- Likewise avoid enumerating every declaration for each type name.
+    CROSS JOIN nodes t INDEXED BY idx_nodes_name ON t.name = p.type_name
+         AND t.kind IN ('class','record','interface') AND t.file_id = p.file_id
+         AND (p.rooted=0 OR t.qualified_name=p.type_name)
 ), roots AS MATERIALIZED (
   SELECT type_name, file_id, rooted, root_id FROM local
   UNION ALL

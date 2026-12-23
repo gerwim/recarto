@@ -61,3 +61,24 @@ func TestNonCallTargetPlanUsesNamesBeforeAnalyze(t *testing.T) {
 		t.Errorf("want indexed probes for simple and qualified names: %v", plan)
 	}
 }
+
+func TestInterfaceDispatchProbesSharedImplementations(t *testing.T) {
+	db := newTestEngine(t).st.DB
+	db.SetMaxOpenConns(1) // recv_types is connection-local.
+	if _, err := db.ExecContext(t.Context(), receiverTypes); err != nil {
+		t.Fatal(err)
+	}
+	// A scan per call site can dominate the cost of indexing a worktree
+	// with broad interfaces. Check both the expansion and the lookup.
+	steps := storetest.Plan(t, db, stratInterface, "/wt")
+	var expand, reuse bool
+	for _, step := range steps {
+		if strings.HasPrefix(step, "SEARCH m ") {
+			expand = expand || strings.Contains(step, "(name=? AND parent_name=?)")
+			reuse = reuse || strings.Contains(step, "type_name=?") && strings.Contains(step, "dst_name=?") && strings.Contains(step, "rooted=?")
+		}
+	}
+	if !expand || !reuse {
+		t.Fatalf("want indexed method expansion and a lookup by receiver and method: %v", steps)
+	}
+}

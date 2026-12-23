@@ -31,10 +31,9 @@ per host; see [Shell searches and file views](#shell-searches-and-file-views).
   floor; near-duplicates are reinforced, not duplicated.
 - **Bugs** — `record_bug` / `search_bugs`: searchable bug history (error, root cause,
   fix), surfaced just-in-time when you read or edit the related file.
-- **Task context** — `get_task_context` combines matching locations, recent
-  changes, related test code and memories. Set `include_snippet=true` to include
-  the first unambiguous definition if it fits. For a behavior question, try
-  [source passages](#trying-source-passages) with `evidence="passages_v1"`.
+- **Task context** — `get_task_context` looks up code, [settings](#looking-up-settings),
+  quoted messages and related history. Use `evidence="auto_v1"` to let Recarto
+  choose locations or [source passages](#trying-source-passages) for the question.
 - **Impact** — `analyze_impact` follows incoming references up to four hops,
   separates test code from other uses and reports confidence for each path.
 - **Code graph** — `search_graph` / `get_code_snippet` / `trace_call_path` /
@@ -180,6 +179,12 @@ memories and graph change history survive the upgrade. For a large checkout,
 run `recarto index` once before starting the agent to cover the rebuild.
 Use the same Recarto version for all clients sharing the store.
 
+Upgrading from schema 47 to 49 refreshes the JavaScript, TypeScript, TSX,
+Vue, Svelte and GraphQL parsers. The next index reads unchanged files once
+to build a sparse text index. It stores fingerprints for candidate lookup.
+Returned code still has to match the current file. Run `recarto index`
+before a session to keep this first pass off the agent's critical path.
+
 ### Releasing
 
 Tag a commit (`git tag X.Y.Z && git push origin X.Y.Z`). GitLab CI cross-compiles the
@@ -314,7 +319,19 @@ to the actual call sites. To check a missing step, pass the row's `caller`
 as `symbol` and `path` as `file` to `get_code_snippet`. A specific question
 like `How do refunds work after a timeout?` keeps the timeout in the search.
 
-An exact name takes priority, including qualified names such as `Worker.run`.
+For a question with several steps, name the subject and the actions you
+need to understand. For example, try `How does a frame get decoded and
+verified?`. Recarto looks for implementations of each step and code that
+calls them together. It can return up to two call sites between the
+ranked definitions. A shared receiver or a similar name alone never
+establishes a call. Static analysis can miss dynamic dispatch.
+
+Use `include_snippet=true` to request the whole leading definition if
+it fits alongside the locations. For source from multiple steps or a
+large function, try [source passages](#trying-source-passages).
+
+A named subject takes priority, including qualified names such as `Worker.run`.
+Quote an identifier in backticks to distinguish it from a product name.
 If a task names a source file, Recarto can rank definitions inside it. When
 several definitions tie for the requested name, `get_task_context` returns
 alternatives with versioned references. Pass the chosen `ref` as the `symbol`
@@ -341,7 +358,11 @@ nearby documentation. BM25 finds candidates. Recarto scores how much of
 the question each one covers, including common abbreviations and compound
 names. For longer questions it also compares up to 12 short symbol descriptions
 with the question using MiniLM. This runs locally without a persistent
-per-symbol vector index. Prompt hooks use code-shaped names and paths.
+per-symbol vector index. When an explanation lacks support in declarations
+and calls, Recarto can also use its file index to check up to 24 relevant
+files. It verifies the current file hashes, then combines the ranks of
+matching function bodies and declarations. Prompt hooks use code-shaped
+names and paths.
 
 If the vocabulary differs too much, a search can miss relevant code. Try
 the names you expect, or use `search_content` for a string in a function
@@ -357,9 +378,41 @@ results so Recarto has room for both the independent lead and a suggestion.
 name, look it up directly. Add a separate sentence like `Exclude tests.`
 to leave out recognized test definitions.
 
+### Looking up settings
+
+Give `get_task_context` the original question. Include the build target or
+manifest path when different components might pin different versions.
+
+```json
+{"task":"Which version of Pebble is pinned in images/Dockerfile.worker? Which tests guard it?"}
+```
+
+Read `matches` for a verified setting, its path, line and optional enclosing
+scope. Equal candidates can come from different workspaces or manifests.
+A `reference` or `test_reference` identifies a textual use. Check it before
+inferring runtime behavior. Ask about a recorded decision when you need
+the rationale. Recarto keeps the current value separate from the record.
+
+The lookup covers common declarations in Dockerfiles, package manifests,
+JSON, YAML, TOML, XML and properties files. It reads a bounded set of live
+files, skips sensitive values and does not execute build tools or resolve
+environment overrides. `notes` and `truncated` signal incomplete evidence.
+Use `search_content` for a wider text search when the declaration is missing
+or generated.
+
 ### Trying source passages
 
-Use this opt-in when an answer depends on source, such as a guard in one
+For a mix of navigation and behavior questions, pass `evidence="auto_v1"`.
+Recarto can return a short definition location, one verified body, a pair
+of related statements or a passage with other ranked locations. Additional
+locations can guide a follow-up read. Only a call inside a displayed passage
+can connect it to another step. A feature map keeps its graph format.
+
+```json
+{"task":"How does the client handle redirects?","evidence":"auto_v1"}
+```
+
+Use `evidence="passages_v1"` to focus on source, such as a guard in one
 method and the exception raised by another. With Python Requests indexed,
 try these arguments to `get_task_context`.
 
@@ -373,25 +426,36 @@ The same lookup works from a shell.
 recarto graph context 'Why does `Response.ok` return false for a 404 and which exception is caught?' --evidence=passages_v1
 ```
 
-- Read `symbols[].snippet` as a complete definition. An `excerpt` contains
-  a smaller block. Cite `path` and `start_line` through `end_line` for that
-  block. `line` locates the declaration. To check omitted branches, pass
-  the row's `ref` as `symbol` to `get_code_snippet`.
+- A `snippet` contains a whole definition. It can include an adjacent
+  comment explaining a rule. `line` locates the declaration and an
+  earlier `start_line` locates that comment. An `excerpt` contains a
+  smaller block. Cite its `path` and `start_line` through `end_line`.
+  To check omitted branches, pass its `ref` as `symbol` to `get_code_snippet`.
+- For a process question, Recarto can pair two blocks that explain
+  different steps. A `calls` row for the pair requires the call site in
+  the displayed code. A location without source is a lead to investigate.
 - For a unique named subject Recarto can include a second definition.
   `calls` gives the indexed call site when it fits. `relation="same_owner"`
   only means the definitions share a parent. Check the code before
-  inferring a runtime connection.
+  inferring a runtime connection. In `auto_v1`, if a short entry point
+  delegates to a wrapper, Recarto can show one more operation when the
+  calling statement matches the question and both call sites fit.
 - For a location question with one quoted message, check `matches`.
   This scan has time, file and byte limits. Use `search_content` directly
   when you already know the literal or need a wider search.
-- Check `truncated` and `notes`. You may get only locations when the
-  source can't be verified or the budget is tight. Narrow an ambiguous
-  name first. Overviews, explicit test requests and relationship questions
-  keep their existing formats. History describes earlier decisions and
-  fixes. Verify current behavior in the source.
+- `truncated=true` can mean an excerpt was used or another result was
+  omitted, even with budget left. Check `notes`. You may get only
+  locations when the source can't be verified or a complete statement
+  won't fit. Narrow an ambiguous name first. Structural overviews,
+  explicit test requests and relationship questions keep their existing
+  formats. Verify historical decisions and fixes against current code.
 
-Omit `include_snippet` when requesting passages. The default stays
-location-first.
+Omit `include_snippet` with either evidence mode. Without these flags,
+task context favors locations for code questions. A ranked alternative
+alone cannot bring in unrelated memories. Named subjects, overview entries
+and selected passages can each have their own history. Compare the
+source coverage checks with
+one-call answers and token use in agents.
 
 ## Working within a token budget
 
@@ -682,6 +746,11 @@ The counters are cumulative for the local store.
 the graph index and recall — directly. Hooks are exit-0 CLI calls, so their latency is
 essentially these two (post-edit reconcile + session-start injection; session start waits at most 2 s for a first index and otherwise indexes in the background):
 
+A large Git checkout can spend much of each lookup checking for edits.
+Recarto can reuse [Git’s untracked cache](https://git-scm.com/docs/git-status#_untracked_files_and_performance)
+at the worktree root if Git already has it enabled. Recarto leaves the Git
+setting alone and checks individual files inside new directories.
+
 **Linux / macOS**
 
 ```sh
@@ -753,8 +822,13 @@ Recarto repairs itself:
   underneath is then repaired *before* the session's first write. That server's tool
   calls wait for the check or repair, and after 10 s fail with a message to try
   again. One process checks a store at a time. A check cut short (the session closed
-  or was killed) is not retried for an hour. Hooks and one-shot CLI commands skip
-  the check.
+  or was killed) is not retried for an hour. Hooks and incremental index commands
+  skip the check.
+- **Before the first `recarto index`.** The same check runs on the primary store
+  before loading its first code graph. A server started immediately afterward
+  shares that result. Foreground indexing also lets Git cache file timestamps
+  unless you set `GIT_OPTIONAL_LOCKS=0`. Background indexing and individual
+  queries leave Git's index alone.
 - **On demand.** `recarto repair` rebuilds this repo's store; `recarto repair --path
   <store.db>` targets any other one (the workspace or feedback store, another repo's
   cache). It has no corruption precondition, so it doubles as "rebuild my store,

@@ -394,3 +394,22 @@ func TestContentCountOnlyDoesNotNeedSymbolData(t *testing.T) {
 		t.Fatalf("count only: %+v, %+v, %v", m, meta, err)
 	}
 }
+
+func TestLiveGitPathsCombinesTrackedAndUntrackedCandidates(t *testing.T) {
+	root := t.TempDir()
+	gitInit(t, root)
+	for _, path := range []string{"a/keep.go", "b/keep.go", "c/new.go", "d/private.go", "e/other.go"} {
+		writeFile(t, root, path, "package p\n")
+	}
+	gitRun(t, root, "add", "a/keep.go", "b/keep.go")
+	writeFile(t, root, ".gitignore", "keep.go\nprivate.go\n")
+	for _, paths := range [][]string{
+		{"a/keep.go", "b/keep.go"},
+		{"a/keep.go", "b/keep.go", "c/new.go", "d/private.go", "e/*.go"},
+	} {
+		got, err := liveGitPaths(t.Context(), root, paths...)
+		if err != nil || !got["a/keep.go"] || !got["b/keep.go"] || got["c/new.go"] != (len(paths) > 2) || got["d/private.go"] || got["e/other.go"] {
+			t.Errorf("paths %q: %v, %v", paths, got, err)
+		}
+	}
+}

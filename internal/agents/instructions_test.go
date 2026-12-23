@@ -14,6 +14,18 @@ func TestInstructionsCoachesCandidateSymbols(t *testing.T) {
 	}
 }
 
+func TestInstructionsOfferSeparateSourceOptions(t *testing.T) {
+	// The MCP handler rejects requests that combine these options.
+	guide := Instructions(features.Set{features.MemoryTools: false})
+	if !strings.Contains(guide, "original question as `task` with `evidence=\"auto_v1\"`") || !strings.Contains(guide, "`include_snippet=true` for one body or `evidence=\"passages_v1\"`") {
+		t.Error("guide should present the source options as alternatives")
+	}
+	off := Instructions(features.Set{features.GraphTools: false})
+	if strings.Contains(off, "include_snippet") || strings.Contains(off, "passages_v1") || strings.Contains(off, "auto_v1") {
+		t.Error("source options require graph tools")
+	}
+}
+
 func TestInstructionsMentionTodo(t *testing.T) {
 	for _, want := range []string{"todo", "complete_todo"} {
 		if !strings.Contains(Instructions(nil), want) {

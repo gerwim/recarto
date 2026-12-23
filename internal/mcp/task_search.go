@@ -34,7 +34,7 @@ type taskParts [][]graph.SearchResult
 func taskMatches(ctx context.Context, rs []repoState, in TaskContextInput, clues graph.TaskHints) ([]taskMatch, error) {
 	task, files := in.Task, clues.Files
 	anchors := make(taskParts, len(rs))
-	hasFile := false
+	scoped := len(files) > 0
 	// An explicit single-word request may be a simple name such as
 	// "Run" that would be too noisy to act on inside an automatic hook.
 	if !in.Overview && len(clues.Names)+len(files) == 0 && strings.IndexFunc(task, unicode.IsSpace) < 0 {
@@ -54,13 +54,19 @@ func taskMatches(ctx context.Context, rs []repoState, in TaskContextInput, clues
 			if err != nil {
 				return nil, err
 			}
+			// A file constraint applies even when the file is absent or
+			// another worktree has an exact match for the requested name.
+			if scoped {
+				hits = slices.DeleteFunc(hits, func(hit graph.SearchResult) bool {
+					return !slices.Contains(files, hit.Path)
+				})
+			}
 			anchors[i] = hits
-			hasFile = hasFile || len(hits) > 0
 		}
 		if clues.TypeQuestion() {
 			return anchors.merge(rs, hierarchyTask), nil
 		}
-		if named := anchors.named(literals, files); named != nil {
+		if named := anchors.named(literals); named != nil {
 			matches := named.merge(rs, namedTask)
 			if clues.Definition {
 				matches = slices.DeleteFunc(matches, func(m taskMatch) bool { return m.hit.Score < matches[0].hit.Score })
@@ -77,7 +83,7 @@ func taskMatches(ctx context.Context, rs []repoState, in TaskContextInput, clues
 	ranked := make(taskParts, len(rs))
 	found := false
 	for i, s := range rs {
-		if s.empty || (hasFile && len(anchors[i]) == 0) {
+		if s.empty || (scoped && len(anchors[i]) == 0) {
 			continue
 		}
 		var hits []graph.SearchResult
@@ -85,7 +91,7 @@ func taskMatches(ctx context.Context, rs []repoState, in TaskContextInput, clues
 		switch {
 		case in.Overview:
 			hits, err = s.rc.Graph.SearchOverview(ctx, s.rc.Git.Worktree, task, taskSymbolLimit+1)
-		case hasFile:
+		case scoped:
 			hits, err = s.rc.Graph.SearchInFiles(ctx, s.rc.Git.Worktree, task, files, taskSymbolLimit+1)
 		default:
 			// No explicit name resolved. A word from a missing identifier
@@ -100,39 +106,18 @@ func taskMatches(ctx context.Context, rs []repoState, in TaskContextInput, clues
 		ranked[i] = hits
 		found = found || len(hits) > 0
 	}
-	if hasFile && !found {
+	if scoped && !found {
 		return anchors.merge(rs, fileOutline), nil
 	}
 	return ranked.merge(rs, rankedTask), nil
 }
 
-// Keep all requested names but drop incidental neighbours. If the task
-// identifies the file containing a name, definitions of that same name
-// in other files cannot be the requested target.
-func (parts taskParts) named(names, files []string) taskParts {
-	if len(names) == 0 {
-		return nil
-	}
-	scoped := make(map[string]bool)
-	for _, hits := range parts {
-		for _, hit := range hits {
-			if !slices.Contains(files, hit.Path) {
-				continue
-			}
-			for _, name := range names {
-				if hit.MatchesName(name) {
-					scoped[name] = true
-				}
-			}
-		}
-	}
+// Keep requested names without treating a file outline as a definition.
+func (parts taskParts) named(names []string) taskParts {
 	var out taskParts
 	for i, hits := range parts {
 		for _, hit := range hits {
-			keep := slices.ContainsFunc(names, func(name string) bool {
-				return hit.MatchesName(name) && (!scoped[name] || slices.Contains(files, hit.Path))
-			})
-			if !keep {
+			if !slices.ContainsFunc(names, hit.MatchesName) {
 				continue
 			}
 			if out == nil {

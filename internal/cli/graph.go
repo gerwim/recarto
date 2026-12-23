@@ -698,6 +698,7 @@ const graphUsage = `recarto graph <sub> — query the code graph
   context <task…>                   matching code, changes, tests and memories as JSON
       --overview                    treat the task as a feature name
       --include-snippet             include the first definition if it fits
+      --evidence=auto_v1            choose locations or source for the question
       --evidence=passages_v1        select source passages (omit --include-snippet)
   impact <symbol> [--depth=1..4]    likely callers and tests as JSON
       --token-budget=<n> --repo=<r>  optional for context and impact

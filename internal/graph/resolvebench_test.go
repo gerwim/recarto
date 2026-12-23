@@ -177,6 +177,9 @@ func TestResolveBenchProfile(t *testing.T) {
 		step("S5 name", func() (int64, error) { return 0, resolveNameFallback(ctx, c, m) })
 		step("S6 ctor", func() (int64, error) { return 0, resolveImplicitConstructors(ctx, c, m) })
 		step("denormalize", func() (int64, error) { return 0, applyWinners(ctx, c, m.calls) })
+		step("dependent calls", func() (int64, error) {
+			return 0, resolveDependentCalls(ctx, c, wt, true)
+		})
 		step("rebuild idx_dst", exec(`CREATE INDEX IF NOT EXISTS idx_edge_candidates_dst ON edge_candidates(dst_node_id)`))
 		step("analyze", func() (int64, error) {
 			if _, err := c.ExecContext(ctx, `PRAGMA analysis_limit=1000`); err != nil {

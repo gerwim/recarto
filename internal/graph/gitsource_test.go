@@ -296,3 +296,55 @@ func TestSourcesDoNotReadThroughAnExternalLink(t *testing.T) {
 		}
 	}
 }
+
+func TestWorktreeTokenExpandsUntrackedDirectories(t *testing.T) {
+	for _, cache := range []string{"false", "true"} {
+		t.Run(cache, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			gitInit(t, root)
+			t.Setenv("GIT_OPTIONAL_LOCKS", "1")
+			writeFile(t, root, ".gitignore", "*.ignored\n")
+			gitRun(t, root, "add", ".gitignore")
+			gitRun(t, root, "config", "core.untrackedCache", cache)
+			writeFile(t, root, "flat.go", "package p")
+			writeFile(t, root, "other/sub/file.go", "package p")
+			const path = "-x [new]/sub/added.go"
+			writeFile(t, root, path, "package p")
+			stamp := time.Unix(1_700_000_000, 0)
+			stamped := func() {
+				t.Helper()
+				if err := os.Chtimes(filepath.Join(root, path), stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stamped()
+			first := IndexToken(ctx, root)
+			if first == "" || WorktreeToken(ctx, root, "") != first {
+				t.Fatal("index and read-only status disagree")
+			}
+			writeFile(t, root, "-x [new]/extra.ignored", "ignored")
+			if got := WorktreeToken(ctx, root, ""); got != first {
+				t.Error("adding ignored content changed the token")
+			}
+			writeFile(t, root, path, "package q")
+			stamp = stamp.Add(2 * time.Second)
+			stamped()
+			second := WorktreeToken(ctx, root, "")
+			if second == "" || second == first {
+				t.Fatal("same-size edit in an untracked subdirectory was missed")
+			}
+			writeFile(t, root, "other/sub/new.go", "package p")
+			third := WorktreeToken(ctx, root, "")
+			if third == "" || third == second {
+				t.Fatal("new nested file was missed")
+			}
+			if err := os.Remove(filepath.Join(root, "other/sub/new.go")); err != nil {
+				t.Fatal(err)
+			}
+			if got := WorktreeToken(ctx, root, ""); got != second {
+				t.Error("removing the nested file did not restore the previous token")
+			}
+		})
+	}
+}

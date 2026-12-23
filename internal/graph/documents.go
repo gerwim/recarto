@@ -18,9 +18,16 @@ const (
 )
 
 func searchWords(s string, limit int) []string {
+	return splitWords(s, limit, terms.SingularAcronym)
+}
+
+func splitWords(s string, limit int, normalize func(string) string) []string {
 	var words []string
 	seen := make(map[string]bool)
 	for _, raw := range terms.Words(s) {
+		if normalize != nil {
+			raw = normalize(raw)
+		}
 		word := strings.ToLower(raw)
 		if len(word) < 2 || len(word) > 64 || seen[word] {
 			continue

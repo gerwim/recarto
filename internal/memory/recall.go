@@ -60,9 +60,12 @@ type RecallQuery struct {
 	MinScore       float64 // drop candidates scoring below this (0 → no floor)
 	LexicalOnly    bool    // skip semantic retrieval on hot code-pattern hooks
 	NoRefExpansion bool    // use files and symbols as structural anchors only
-	// AcceptRefs optionally restricts records before scoring and limiting,
-	// for callers that know which files and symbols belong together.
-	AcceptRefs func([]Ref) bool
+	// Accept restricts candidates before scoring and limiting. A caller
+	// can require both a compatible anchor and support in the record.
+	Accept func(*Record) bool
+	// LiveFiles are paths actually read from this worktree for this
+	// request. A non-code file need not have an entry in the code graph.
+	LiveFiles []string
 }
 
 // RecallResult is a selected memory with its score and per-signal breakdown.
@@ -282,7 +285,7 @@ func (e *Engine) scored(ctx context.Context, q RecallQuery) ([]RecallResult, int
 		if q.Kind != "" && r.Kind != q.Kind {
 			continue
 		}
-		if q.AcceptRefs != nil && !q.AcceptRefs(r.Refs) {
+		if q.Accept != nil && !q.Accept(r) {
 			continue
 		}
 		sr, err := e.scoreRecord(ctx, q, r, now, text.ranks[r.ID], refs.overlap(r.Refs), text.hasSemantic)
@@ -330,6 +333,11 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 	dangling, drifted, err := e.EvaluateRefs(ctx, q.Worktree, r)
 	if err != nil {
 		return RecallResult{}, err
+	}
+	if len(q.LiveFiles) > 0 {
+		dangling = slices.DeleteFunc(dangling, func(ref Ref) bool {
+			return ref.Type == RefFile && slices.Contains(q.LiveFiles, ref.Value)
+		})
 	}
 	if len(dangling) > 0 {
 		privileged := r.Pinned || r.Kind == KindBug

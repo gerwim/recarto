@@ -58,9 +58,15 @@ func inAttempt(src Source, attempt string) Source {
 // lsFiles lists root's tracked and untracked-but-not-ignored files, limited to
 // paths when given.
 func lsFiles(ctx context.Context, root, attempt string, paths ...string) ([]string, error) {
-	// --cached: tracked; --others: untracked; --exclude-standard: respect
-	// .gitignore/.git/info/exclude; -z: NUL-separated (handles spaces).
-	args := []string{"--literal-pathspecs", "ls-files", "--cached", "--others", "--exclude-standard", "-z"}
+	return gitFileList(ctx, root, attempt, true, paths)
+}
+
+func gitFileList(ctx context.Context, root, attempt string, untracked bool, paths []string) ([]string, error) {
+	args := []string{"--literal-pathspecs", "ls-files", "--cached"}
+	if untracked {
+		args = append(args, "--others", "--exclude-standard")
+	}
+	args = append(args, "-z")
 	if len(paths) > 0 {
 		args = append(append(args, "--"), paths...)
 	}
@@ -242,23 +248,80 @@ func HasCode(ctx context.Context, root string, nonGit bool, candidates ...string
 	return holdsCode(rels), nil
 }
 
-// WorktreeToken fingerprints HEAD, the index and pending edits with one
-// Git call. Empty means Git could not provide a complete snapshot, so the
-// caller must reconcile. The hook and indexer use the same stat precision.
+// WorktreeToken fingerprints HEAD, the index and pending edits. An empty
+// token means Git could not provide a complete snapshot and the caller
+// must reconcile. The hook and indexer use the same stat precision.
 func WorktreeToken(ctx context.Context, root, attempt string) string {
-	// v2 includes the HEAD object ID even in a clean checkout. -z preserves
-	// paths byte-for-byte. Report every untracked file, including those in
-	// new directories, and request separate add/delete records for renames.
-	cmd := gitCmd(ctx, attempt, root, "status", "--porcelain=v2", "--branch",
-		"--no-ahead-behind", "--no-renames", "--untracked-files=all", "-z", "--", ".")
-	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0")
-	status, err := cmd.Output()
+	return worktreeToken(ctx, root, attempt, false)
+}
+
+// IndexToken allows foreground `recarto index` to use Git's normal
+// stat-cache refresh. Otherwise a fresh checkout can force every later
+// status check to re-read unchanged files. Respect GIT_OPTIONAL_LOCKS
+// from the caller. Hooks, background work and queries remain read-only.
+func IndexToken(ctx context.Context, root string) string {
+	return worktreeToken(ctx, root, "", true)
+}
+
+// At a worktree root, normal status without a pathspec can reuse Git's
+// untracked cache. A collapsed directory alone cannot identify edits to
+// existing files inside it. Expand those paths with Git's ignore rules.
+// Subdirectory callers still need the pathspec and full enumeration.
+func worktreeStatus(ctx context.Context, root, attempt string, foreground, atRoot bool) ([]byte, error) {
+	status := func(all bool) ([]byte, error) {
+		args := []string{"status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "-z"}
+		if all {
+			args = append(args, "--untracked-files=all", "--", ".")
+		} else {
+			args = append(args, "--untracked-files=normal")
+		}
+		cmd := gitCmd(ctx, attempt, root, args...)
+		if !foreground {
+			cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0")
+		}
+		return cmd.Output()
+	}
+	data, err := status(!atRoot)
+	if err != nil || !atRoot {
+		return data, err
+	}
+	// Remove directory placeholders. Their mtimes also change for
+	// ignored files, which should leave the token untouched.
+	var dirs []string
+	kept := data[:0]
+	for record := range bytes.SplitSeq(data, []byte{0}) {
+		if bytes.HasPrefix(record, []byte("? ")) && bytes.HasSuffix(record, []byte("/")) {
+			dirs = append(dirs, string(record[2:]))
+		} else if len(record) > 0 {
+			kept = append(kept, record...)
+			kept = append(kept, 0)
+		}
+	}
+	if len(dirs) == 0 {
+		return data, nil
+	}
+	paths, err := lsFiles(ctx, root, attempt, dirs...)
+	if err != nil {
+		// In particular, the path list can exceed the OS argument limit.
+		return status(true)
+	}
+	for _, path := range paths {
+		kept = append(kept, '?', ' ')
+		kept = append(kept, path...)
+		kept = append(kept, 0)
+	}
+	return kept, nil
+}
+
+func worktreeToken(ctx context.Context, root, attempt string, foreground bool) string {
+	_, gitErr := os.Lstat(filepath.Join(root, ".git"))
+	status, err := worktreeStatus(ctx, root, attempt, foreground, gitErr == nil)
 	if err != nil {
 		return ""
 	}
 	// Porcelain paths are always relative to the repository root, even
 	// when the caller indexes only a subdirectory.
-	if _, err := os.Lstat(filepath.Join(root, ".git")); err != nil {
+	if gitErr != nil {
 		top, err := gitCmd(ctx, attempt, root, "rev-parse", "--show-toplevel").Output()
 		if err != nil {
 			return ""

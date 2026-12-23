@@ -178,3 +178,26 @@ func TestRecallNoResolverIsInert(t *testing.T) {
 		}
 	}
 }
+
+func TestObservedFilesOnlyOverrideTheirOwnMissingFileWarning(t *testing.T) {
+	e := newTestEngine(t, clock.Real{})
+	refs := []Ref{{Type: RefFile, Value: "job.toml"}, {Type: RefFile, Value: "old.toml"}, {Type: RefSymbol, Value: "worker"}}
+	_, _, _, err := e.Record(t.Context(), NewMemory{Kind: KindDecision, Title: "Batch window", Body: "Use a short window until the driver catches up.", Refs: refs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.SetRefResolver(fakeResolver{dangling: map[string]bool{"job.toml": true, "old.toml": true, "worker": true}})
+	for _, tc := range []struct {
+		files []string
+		want  int
+	}{
+		{nil, 3},
+		{[]string{"job.toml", "worker"}, 2},
+		{nil, 3},
+	} {
+		got, err := e.Ranked(t.Context(), RecallQuery{Files: []string{"job.toml"}, Worktree: "/wt", LiveFiles: tc.files})
+		if err != nil || len(got) != 1 || len(got[0].DanglingRefs) != tc.want {
+			t.Fatalf("files %q: %+v %v", tc.files, got, err)
+		}
+	}
+}
