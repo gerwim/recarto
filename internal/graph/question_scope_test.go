@@ -1,7 +1,9 @@
 package graph
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -25,7 +27,7 @@ func TestScopeNamesOnlyNarrowOrdinaryQuestions(t *testing.T) {
 		{"How does the server handle Orbit events in service.go?", nil},
 		{"Where do we parse the timeout of 5m?", nil},
 	} {
-		got := parseConcept(tc.text).scopeNames()
+		got, _ := parseConcept(tc.text).scopeNames()
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%q: got %q, want %q", tc.text, got, tc.want)
 		}
@@ -76,4 +78,57 @@ func TestQuestionScopeAccountsForDeclarations(t *testing.T) {
 			t.Errorf("%q: want %v", tc.word, tc.want)
 		}
 	}
+}
+
+func TestQuestionScopeIgnoresUnrelatedCommonMatches(t *testing.T) {
+	e := newTestEngine(t)
+	var code strings.Builder
+	code.WriteString("package camera\nfunc CopyAndExportFrames() {}\n")
+	for i := range conceptWindow + 1 {
+		fmt.Fprintf(&code, "func LoadImagesFromServer%d() { apply() }\n", i)
+	}
+	indexGo(t, e, "server.go", code.String())
+	const task = "How does the server load coral images and apply a watermark?"
+	check := func(text string, missing bool) {
+		t.Helper()
+		q := parseConcept(text)
+		ctx := t.Context()
+		hits, err := q.conceptHits(ctx, e.st.DB, "/wt", "", "", 5)
+		if err != nil || len(hits) != conceptWindow {
+			t.Fatalf("want a full window: %d hits, %v", len(hits), err)
+		}
+		got, err := q.missingScope(ctx, e.st.DB, "/wt", hits)
+		if err != nil || got != missing {
+			t.Errorf("%q (%q): missing=%v, want %v, error %v", text, q.words, got, missing, err)
+		}
+	}
+	check(task, true)
+	check("How does the server load the images and apply a watermark?", false)
+	check("How does the server load coral reef images?", false)
+	check("How does the server load coral images and apply a watermark before copying and exporting frames?", false)
+	check("How does the server load coral images and apply a watermark in Go?", true)
+	check("How does the server load Go images and apply a watermark?", false)
+	check("How does the server load images without using a coral watermark?", false)
+	check("How does the server load coral images or apply a watermark?", false)
+	check("How does `LoadImagesFromServer1` load coral images and apply a watermark?", false)
+	// A user can name an operation in ordinary prose while describing
+	// the result in terms the repository doesn't use.
+	const action = "What happens to shadows when the image filter rejects a frame?"
+	indexGo(t, e, "rules.go", "package camera\n// ImageFilter filters images.\nfunc ImageFilter() {}\n")
+	check(action, true)
+	indexGo(t, e, "rules.go", "package camera\n// ImageFilter chooses which frames to keep.\nfunc ImageFilter() {}\n")
+	check(action, false)
+	// Evidence in another worktree is irrelevant, but a body in the
+	// same checkout can supply the missing part of the question.
+	src := []byte("package camera\nfunc render() { draw(watermark) }\n")
+	if err := e.IndexFile(t.Context(), "/other", "render.go", src, 1, int64(len(src))); err != nil {
+		t.Fatal(err)
+	}
+	check(task, true)
+	indexGo(t, e, "render.go", string(src))
+	check(task, false)
+	if _, err := e.st.DB.Exec("UPDATE files SET source_rowid=NULL WHERE worktree=? AND path=?", "/wt", "render.go"); err != nil {
+		t.Fatal(err)
+	}
+	check(task, false)
 }

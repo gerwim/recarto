@@ -1,7 +1,10 @@
 package graph
 
 import (
+	"regexp"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/terms"
@@ -12,9 +15,27 @@ import (
 // an implementation.
 type sourceRanking struct {
 	passages            *passageWindow
+	mapping             *regexp.Regexp
 	requireConfirmation bool
 	lexical, semantic   *conceptRanker
 	minimum             int
+}
+
+var fromTo = regexp.MustCompile(`(?i)\bfrom\s+([[:alnum:]_]{2,64})\s+to\s+([[:alnum:]_]{2,64})\b`)
+
+// A pair of adjacent arguments or a map entry can distinguish a
+// requested transition from its inverse. Restrict this signal to two
+// explicit query terms in order on one line of a verified body.
+func (q conceptQuery) mapping() *regexp.Regexp {
+	if !q.openQuestion() {
+		return nil
+	}
+	m := fromTo.FindStringSubmatch(q.text)
+	if m == nil || strings.EqualFold(m[1], m[2]) ||
+		!slices.Contains(q.words, strings.ToLower(m[1])) || !slices.Contains(q.words, strings.ToLower(m[2])) {
+		return nil
+	}
+	return regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(m[1]) + `[ \t]*(?:,|:|=>|->)[ \t]*` + regexp.QuoteMeta(m[2]) + `\b`)
 }
 
 func (r *conceptRanker) sourceRanking(policy sourcePolicy, anchored bool) sourceRanking {
@@ -30,6 +51,10 @@ func (r *conceptRanker) sourceRanking(policy sourcePolicy, anchored bool) source
 	if !anchored || policy == additionalLocation && ranking.semantic == nil {
 		ranking.minimum = 3
 	}
+	ranking.mapping = q.mapping()
+	if q.openQuestion() {
+		ranking.lexical.phrases = terms.QuestionPhrases(q.text, q.words)
+	}
 	return ranking
 }
 
@@ -39,21 +64,53 @@ type bodyMatch struct {
 	text      string
 	words     topicWords
 	frequency wordScores
+	phrase    bool
+}
+
+// Lexical inflections, related words and joined names all retain the
+// first two bytes of a query term or alias. Keep five bits per ASCII
+// byte so case variants share a bucket. Collisions only do extra work.
+type sourcePrefixes [32]uint32
+
+func (p *sourcePrefixes) add(term string) {
+	if len(term) == 0 {
+		return
+	}
+	first := term[0] & 31
+	if len(term) == 1 {
+		// In a joined spelling the next byte belongs to the next word.
+		p[first] = ^uint32(0)
+	} else {
+		p[first] |= 1 << (term[1] & 31)
+	}
+}
+
+// Called only for words of at least two bytes. A non-ASCII prefix
+// needs the full Unicode case conversion before comparison.
+func (p *sourcePrefixes) possible(word string) bool {
+	return word[0] >= utf8.RuneSelf || word[1] >= utf8.RuneSelf ||
+		p[word[0]&31]&(1<<(word[1]&31)) != 0
 }
 
 func (r *conceptRanker) matchSource(src []byte) bodyMatch {
 	body := bodyMatch{text: string(src)}
-	for _, word := range terms.IndexWords(body.text) {
-		if len(word) < 2 || len(word) > 64 {
+	for pos, raw := range terms.IndexWords(body.text) {
+		if len(raw) < 2 || len(raw) > 64 {
 			continue
 		}
-		word = strings.ToLower(terms.SingularAcronym(word))
+		if r.lexical != nil && !r.prefixes.possible(raw) {
+			continue
+		}
+		word := strings.ToLower(terms.SingularAcronym(raw))
 		if graphFiller(word) {
 			continue
 		}
 		matches := r.wordCoverage(word)
 		body.words |= matches
 		if matches != 0 {
+			if !body.phrase && len(r.phrases) != 0 {
+				body.phrase = r.phrases.At(body.text, pos, raw)
+			}
 			for i := range r.words {
 				if matches&(1<<i) != 0 {
 					body.frequency[i]++
@@ -93,15 +150,22 @@ func (s sourceRanking) score(h *conceptHit, src []byte, file float64) sourceMatc
 	}
 	if s.semantic != nil {
 		h.result.Score = s.semantic.implementationScore(h, body, file)
-		return sourceMatch{body.words, direct}
+	} else {
+		// A supporting location for a well documented answer and searches
+		// with embeddings disabled rely entirely on direct word coverage.
+		score := float64(covered) + .45*float64(body.words.count()) + .4*float64(b.name.count())
+		if h.result.form == parse.BodyCompound {
+			score *= 1.25
+		}
+		h.result.Score = score
 	}
-	// A supporting location for a well documented answer and searches
-	// with embeddings disabled rely entirely on direct word coverage.
-	score := float64(covered) + .45*float64(body.words.count()) + .4*float64(b.name.count())
-	if h.result.form == parse.BodyCompound {
-		score *= 1.25
+	// A diagnostic repeating a whole phrase from the question can
+	// distinguish an implementation from callers with the same terms.
+	if direct && body.phrase {
+		h.result.Score += .32
+	} else if direct && s.mapping != nil && s.mapping.MatchString(body.text) {
+		h.result.Score += .2
 	}
-	h.result.Score = score
 	return sourceMatch{body.words, direct}
 }
 

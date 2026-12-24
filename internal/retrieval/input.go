@@ -6,8 +6,8 @@ import (
 	"github.com/gerwim/recarto/internal/graph"
 )
 
-// WithInput keeps the source of a named input together with the control
-// that uses it. Only extend a chosen excerpt, never change the definition.
+// WithInput keeps the source of a named input together with the branch
+// or result using it. Only extend a chosen excerpt within its definition.
 // The caller checks the cost of the entire reply before keeping the edit.
 func (q Query) WithInput(p Passage, d graph.SourceDefinition) Passage {
 	if !p.Excerpt || len(q.residual) == 0 {
@@ -20,7 +20,7 @@ func (q Query) WithInput(p Passage, d graph.SourceDefinition) Passage {
 		return p
 	}
 	for i, s := range d.Statements {
-		if i == 0 || s.Input == "" || !s.Control {
+		if i == 0 || s.Input == "" {
 			continue
 		}
 		prev := d.Statements[i-1]
@@ -33,7 +33,7 @@ func (q Query) WithInput(p Passage, d graph.SourceDefinition) Passage {
 			p.StartByte = d.StartByte + prev.Start
 			p.Text = d.Text[prev.Start:end]
 			return p
-		case prev.End == end && s.End-end <= 768:
+		case s.Control && prev.End == end && s.End-end <= 768:
 			// Only spend space on the following decision if it supplies an
 			// additional requested fact. A large loop needs a separate read.
 			next := d.Text[s.Start:s.End]

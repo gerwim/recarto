@@ -59,6 +59,26 @@ func TestReaderWithoutManifestIsTentative(t *testing.T) {
 	}
 }
 
+func TestProcessVerbsAreNotSettingRequests(t *testing.T) {
+	for _, task := range []string{
+		"How does a gateway find a backend port if the port is busy?",
+		"Please explain how workers check the environment after startup.",
+	} {
+		if q, ok := Plan(task); ok {
+			t.Errorf("%s unexpectedly diverted to settings: %+v", task, q)
+		}
+	}
+	for _, task := range []string{
+		"Find the backend port configured for a gateway.",
+		"How does a gateway find BACKEND_PORT in the environment?",
+		"How does a gateway find a backend port in app.yaml?",
+	} {
+		if _, ok := Plan(task); !ok {
+			t.Errorf("%s missed an explicit request", task)
+		}
+	}
+}
+
 func TestPreferDeclarationsThatMatchScopeAndAction(t *testing.T) {
 	type file struct{ name, content string }
 	inputs := []file{
@@ -69,6 +89,8 @@ func TestPreferDeclarationsThatMatchScopeAndAction(t *testing.T) {
 		{"lib/Cargo.toml", "[dependencies]\npocket-ui = '1.0'\npocket = { version = '2.0', features=['macros'] }\n"},
 		{".github/workflows/test.yml", "steps:\n- uses: tools/upload@v2\n- uses: other/upload@v1\n"},
 		{"net/env.yaml", "backend:\n  rate_limit: 99\nfrontend:\n  rate_limit: 3\n"},
+		{"schema.yaml", "responses:\n  example:\n    send_window: 1024\n"},
+		{"package.json", `{"devDependencies":{"@gateway/backend-tools":"^0.2.0"}}`},
 	}
 	for _, tc := range []struct {
 		q    string
@@ -89,6 +111,11 @@ func TestPreferDeclarationsThatMatchScopeAndAction(t *testing.T) {
 		{"What is the value of frontend.rate_limit in net/env.yaml?", []string{"rate_limit: 3"}},
 		{"Show the rate limit in ../net/env.yaml", nil},
 		{"Where is throttle_limit set in net/env.yaml?", nil},
+		{"Where is the default send window chosen?", nil},
+		{"What is the default send window in the example?", []string{"send_window: 1024"}},
+		{"What is the default send window in schema.yaml?", []string{"send_window: 1024"}},
+		{"Where is SEND_WINDOW configured?", []string{"send_window: 1024"}},
+		{"Which gateway backend dependency is pinned?", []string{`"@gateway/backend-tools":"^0.2.0"`}},
 	} {
 		q, ok := Plan(tc.q)
 		if !ok {

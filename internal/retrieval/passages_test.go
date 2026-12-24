@@ -756,3 +756,212 @@ func TestPreviousControlKeepsDottedFieldsAndComponentNames(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectShowsCompetingDispatchEntries(t *testing.T) {
+	const prefix = "configure_request_handler_route(message, header, retry, primary)"
+	dispatch := []string{"on(request, SEND, send)", "on(request, SEND, retry)", "on(request, RETRY, retry)"}
+	all := append([]string{prefix}, dispatch...)
+	all = append(all, "on(request, STOP, stop)", "finish()")
+	c := body(strings.Join(all, "\n"))
+	c.Origin = Operation
+	c.Name = "dispatch"
+	pos := 0
+	for i, stmt := range all {
+		c.Definition.Statements = append(c.Definition.Statements, graph.StatementSpan{Start: pos, End: pos + len(stmt), Line: 7 + i})
+		pos += len(stmt) + 1
+	}
+	want := strings.Join(dispatch, "\n")
+	for _, task := range []string{"How does the message handler fall back from SEND to RETRY?", "Why can a header reach my request handler with only a RETRY route?"} {
+		q := Interpret(task, nil)
+		got := Select(q, []Candidate{c}, len(want)+8, raw)
+		if len(got) != 1 || got[0].Text != want || got[0].StartLine != 8 || got[0].EndLine != 10 {
+			t.Errorf("%s: expected both destinations and the shared handler, got %+v", task, got)
+		}
+		got = Select(q, []Candidate{c}, len(want)+8, func(p Passage) int { return len(p.Text) + 9 })
+		if len(got) != 1 || got[0].Text == want || len(got[0].Text)+9 > len(want)+8 {
+			t.Errorf("did not preserve the affordable excerpt: %+v", got)
+		}
+
+	}
+}
+
+func TestDispatchRequiresOneUnambiguousGroup(t *testing.T) {
+	const primary = "hooks.route(READ, cache.read);"
+	const fallback = "hooks.route(READ, disk.read);"
+	fixture := func(lines ...string) alternatives {
+		c := body(strings.Join(lines, "\n"))
+		c.Definition.StartByte = 47
+		for i, offset := 0, 0; i < len(lines); i++ {
+			end := offset + len(lines[i])
+			if lines[i] != "" {
+				c.Definition.Statements = append(c.Definition.Statements, graph.StatementSpan{Start: offset, End: end, Line: 7 + i})
+			}
+			offset = end + 1
+		}
+		return alternatives{source: c}
+	}
+	q := Interpret("What happens when the cache handles READ?", nil)
+	g := fixture(primary, fallback)
+	want := g.source.Definition.Text
+	p, ok := q.dispatch(g, len(want))
+	if !ok || p.Text != want || p.StartByte != 47 || p.StartLine != 7 || p.EndLine != 8 {
+		t.Fatalf("dispatch %+v %v", p, ok)
+	}
+	if _, ok := q.dispatch(g, len(want)-1); ok {
+		t.Fatal("returned part of an oversized dispatch")
+	}
+	for _, tc := range []alternatives{
+		fixture(primary, "other(READ, disk.read);"),
+		fixture(primary, "hooks.route(SAVE, disk.read);"),
+		fixture(primary, "hooks.route(SAVE, cache.read);"),
+		fixture(primary, "hooks.route(READ, disk.read());"),
+		fixture(primary, primary), fixture(primary, "", fallback),
+		fixture(primary, fallback, "done()", primary, fallback),
+		fixture("on(SAVE, store)", "on(SAVE, sync)"),
+	} {
+		if p, ok := q.dispatch(tc, 1024); ok {
+			t.Errorf("accepted unrelated group %+v", p)
+		}
+	}
+	for _, task := range []string{"What handles read?", "What handles READ and SAVE?", "Which READ returns code 409?"} {
+		if _, ok := Interpret(task, nil).dispatch(g, 1024); ok {
+			t.Errorf("accepted %q", task)
+		}
+	}
+	g.options = []option{{complete: true}}
+	if _, ok := q.dispatch(g, 1024); ok {
+		t.Fatal("replaced a complete definition")
+	}
+	g.options = nil
+	g.source.Origin = Subject
+	if _, ok := q.dispatch(g, 1024); ok {
+		t.Fatal("overrode a named subject")
+	}
+}
+
+func TestSelectShowsTheStatedCondition(t *testing.T) {
+	const other = "if busy { worker.wait(device.in_use) }"
+	const diagnostic = "for !ready { worker.wait(f'{device} is in use, trying another one') }"
+	c := body(other + "\n" + diagnostic)
+	c.Origin = Operation
+	c.Name = "check"
+	c.Definition.Statements = []graph.StatementSpan{
+		{End: len(other), Line: 7, Control: true},
+		{Start: len(other) + 1, End: len(c.Definition.Text), Line: 8, Control: true},
+	}
+	task := "How does the worker wait when a device is in use?"
+	for _, tc := range []struct {
+		question string
+		limit    int
+		want     string
+	}{
+		{task, len(diagnostic), diagnostic},
+		{task, len(diagnostic) - 1, other},
+		{task, len(c.Definition.Text), c.Definition.Text},
+		{"How does a worker wait for device use?", len(diagnostic), other},
+	} {
+		got := Select(Interpret(tc.question, nil), []Candidate{c}, tc.limit, func(p Passage) int { return len(p.Text) })
+		if len(got) != 1 || got[0].Text != tc.want {
+			t.Errorf("%s at %d: %+v, want %q", tc.question, tc.limit, got, tc.want)
+		}
+	}
+}
+
+func TestProcessPairPrefersConfirmedCallOverUnlinkedAction(t *testing.T) {
+	q := Interpret("How do packets decode and verify?", nil)
+	lead := body("return verify(packets)")
+	lead.Name, lead.Origin = "decode", Operation
+	linked, other := body("return packets.verify()"), body("return valid")
+	linked.Name, other.Name, other.Origin = "verify", "verify", Operation
+	linked.FromLead = []Call{{Line: 7, StartByte: 7}}
+	linked.Definition.Statements = []graph.StatementSpan{{Start: 0, End: len(linked.Definition.Text), Line: 7}}
+	check := func(want int) {
+		t.Helper()
+		got := Select(q, []Candidate{lead, other, linked}, 200, raw)
+		if len(got) != 2 || got[0].Index != 0 || got[1].Index != want {
+			t.Fatalf("want supporting passage %d, got %+v", want, got)
+		}
+	}
+	check(2)
+	linked.FromLead[0].StartByte = len(lead.Definition.Text)
+	check(1)
+}
+
+func TestProcessPairSkipsUnlinkedRepetition(t *testing.T) {
+	q := Interpret("How do packets decode and verify?", nil)
+	lead, other := body("decode(packets)"), body("return decode(packets)")
+	lead.Name, lead.Origin = "decode", Operation
+	other.Name, other.Origin = "decode", Operation
+	selectPair := func() []Passage {
+		return Select(q, []Candidate{lead, other}, 200, raw)
+	}
+	if got := selectPair(); len(got) != 1 || got[0].Index != 0 {
+		t.Fatalf("repeated the same topic in an unconnected implementation: %+v", got)
+	}
+	other.ToLead = []Call{{Line: 7, StartByte: 7}}
+	if got := selectPair(); len(got) != 2 {
+		t.Fatalf("lost a verified call: %+v", got)
+	}
+	other.ToLead = nil
+	other.Definition.Text = "return verify(decode(packets))"
+	if got := selectPair(); len(got) != 2 {
+		t.Fatalf("lost an additional action: %+v", got)
+	}
+}
+
+func TestSelectCanReplaceSingleWordFragmentWithStrongerImplementation(t *testing.T) {
+	q := Interpret("How does the server free space under a memory limit?", nil)
+	const log = "log(server)"
+	lead := body(log + "\n" + strings.Repeat("padding ", 30))
+	lead.Name, lead.Origin = "allocate", Operation
+	lead.Definition.Statements = []graph.StatementSpan{
+		{Line: 7, Start: 0, End: len(log)},
+		{Line: 8, Start: len(log) + 1, End: len(lead.Definition.Text)},
+	}
+	other := body("return free(server, memory, limit)")
+	other.Origin = Alternative
+	check := func(want int) {
+		t.Helper()
+		got := Select(q, []Candidate{lead, other}, 80, raw)
+		if len(got) != 1 || got[0].Index != want {
+			t.Fatalf("want primary %d, got %+v", want, got)
+		}
+	}
+	check(1)
+	other.Origin = Ranked
+	check(0) // The runner-up needs independent support from search.
+	other.Origin = Alternative
+	lead.Name = "free"
+	check(0)
+	lead.Name = "allocate"
+	lead.Definition.Text = log
+	lead.Definition.Statements = lead.Definition.Statements[:1]
+	check(0) // A complete leading action still takes priority.
+}
+
+func TestSelectFinalizerRequiresVisibleCallAndImplementation(t *testing.T) {
+	const cleanup = "finally { release(quota); }"
+	pre := "try { acquire();\n" + strings.Repeat(" ", 200) + "} "
+	lead := body(pre + cleanup)
+	lead.Origin = Subject
+	lead.Definition.Statements = []graph.StatementSpan{{
+		Line: 7, Start: 0, End: len(pre + cleanup), FinallyStart: len(pre),
+	}}
+	helper := body("return quota - 1")
+	helper.Name, helper.Origin = "release", Callee
+	q := Interpret("How much quota does release return?", nil)
+	pick := func(budget int) []Passage {
+		return Select(q, []Candidate{lead, helper}, budget, raw)
+	}
+	helper.FromLead = []Call{{Line: 7, StartByte: 6}}
+	if got := pick(100); len(got) != 0 {
+		t.Errorf("call outside the clause: %+v", got)
+	}
+	helper.FromLead[0] = Call{Line: 8, StartByte: len(pre) + 10}
+	if got := pick(100); len(got) != 2 || got[0].Text != cleanup || got[0].StartLine != 8 || got[1].Index != 1 {
+		t.Errorf("missing complete finalizer or callee: %+v", got)
+	}
+	if got := pick(len(cleanup)); len(got) > 0 {
+		t.Errorf("standalone cleanup excerpt: %+v", got)
+	}
+}

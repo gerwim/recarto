@@ -323,3 +323,76 @@ func TestMethodFragmentRetainsStatementOffsetsWithoutTheFile(t *testing.T) {
 		})
 	}
 }
+
+func TestPHPFragmentRetainsStatementOffsetsWithoutTheFile(t *testing.T) {
+	for _, tc := range []struct {
+		kind, declaration string
+	}{
+		{"method", "#[Validate]\r\n  public static function render(?string $item): string"},
+		{"function", "function render(?string $item): string"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			const guard = "if (!$item) { return 'ø'; }"
+			const result = "return $item;"
+			body := tc.declaration + " {\r\n    " + guard + "\r\n    " + result + "\r\n  }"
+			before, after := "<?php\n// function\n  ", "\n"
+			if tc.kind == "method" {
+				before, after = "<?php\nclass Renderer {\n  ", "\n}"
+			}
+			d := SnippetCandidate{language: "php", Kind: tc.kind, startByte: len(before), endByte: len(before) + len(body)}
+			got := fragmentSpans([]byte(before+body+after), d, 3)
+			if len(got) != 2 || !got[0].Control || !got[1].FollowsGuard {
+				t.Fatalf("declaration requires a full file parse: %+v", got)
+			}
+			for i, want := range []string{guard, result} {
+				if span := got[i]; span.Line != 4+strings.Count(tc.declaration, "\n")+i || body[span.Start:span.End] != want {
+					t.Errorf("statement %d lost its original byte or line range: %+v", i, span)
+				}
+			}
+		})
+	}
+}
+
+func TestStatementInputOnReturn(t *testing.T) {
+	for _, tc := range []struct {
+		lang, source, input string
+	}{
+		{"php", "function Count() { $parts = split(); return size($parts); }", "$parts"},
+		{"go", "func Count() int { parts := split(); return len(parts) }", "parts"},
+		{"go", "func Count() string { parts := split(); return response.parts }", ""},
+	} {
+		d := SnippetCandidate{language: tc.lang, Kind: "function", endByte: len(tc.source)}
+		got := fragmentSpans([]byte(tc.source), d, 1)
+		if len(got) != 2 || got[1].Control || got[1].Input != tc.input {
+			t.Errorf("%s: want input %q on return, got %+v", tc.lang, tc.input, got)
+		}
+	}
+}
+
+func TestEvidenceCleanupClauseBoundaries(t *testing.T) {
+	const block = "finally { release(); }"
+	const nested = "if (ready) { try { work(); } finally { release(); } }"
+	for _, tc := range []struct {
+		lang, source, want string
+	}{
+		{"typescript", "function run() { try { work(); } " + block + " }", block},
+		{"php", "function run() { try { read('ø'); }\r\n" + block + " }", block},
+		{"python", "def run():\n    try:\n        work()\n    finally:\n        release()", "finally:\n        release()"},
+		{"javascript", "function run() { " + nested + " }", ""},
+		{"javascript", "function run() { try { work(); } catch (e) { release(); } }", ""},
+	} {
+		d := SnippetCandidate{language: tc.lang, Kind: "function", endByte: len(tc.source)}
+		got := fragmentSpans([]byte(tc.source), d, 1)
+		if len(got) != 1 {
+			t.Errorf("%s: expected one top-level statement, got %+v", tc.lang, got)
+			continue
+		}
+		clause := ""
+		if start := got[0].FinallyStart; start != 0 {
+			clause = tc.source[start:got[0].End]
+		}
+		if clause != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.lang, clause, tc.want)
+		}
+	}
+}

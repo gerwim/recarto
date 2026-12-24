@@ -110,7 +110,7 @@ func (e *Engine) setResolvePending(ctx context.Context, worktree string) error {
 }
 
 func (e *Engine) clearResolvePending(ctx context.Context, worktree string) error {
-	return e.st.WriteTx(ctx, func(c store.Conn) error {
+	return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 		_, err := c.ExecContext(ctx,
 			`DELETE FROM meta WHERE key=?`, resolvePendingKey(worktree))
 		return err
@@ -148,11 +148,15 @@ func (e *Engine) indexedFiles(ctx context.Context, worktree string) (map[string]
 	return have, nil
 }
 
-// worklistOf splits entries into the files that may have changed since they
-// were indexed, and returns the listed paths. A file with a pending edit is
-// read even when its stat matches: the edit may have kept its size and its
-// mtime at the filesystem's precision.
-func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[string][]pendingEdit) (worklist []FileEntry, seen map[string]bool) {
+type indexJob struct {
+	FileEntry
+	verifyOnly bool // a matching hash needs no stat write, migration or edit acknowledgement
+}
+
+// worklistOf returns the files to check and all listed paths. A pending
+// edit or an explicit forced run can reveal a change even when both
+// size and mtime match the last index.
+func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[string][]pendingEdit, force bool) (worklist []indexJob, seen map[string]bool) {
 	// A cheap mtime/size pre-check: the worklist is reported as the progress
 	// total, and reading + hashing happens in pass 2.
 	seen = map[string]bool{}
@@ -164,10 +168,11 @@ func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[stri
 		}
 		seen[fe.Path] = true
 		prev, known := have[fe.Path]
-		if known && !prev.missingSource && prev.refreshTerms == 0 && prev.reparse == 0 && prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0 {
-			continue
+		verifyOnly := known && !prev.missingSource && prev.refreshTerms == 0 && prev.reparse == 0 &&
+			prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0
+		if !verifyOnly || force {
+			worklist = append(worklist, indexJob{FileEntry: fe, verifyOnly: verifyOnly})
 		}
-		worklist = append(worklist, fe)
 	}
 	return worklist, seen
 }
@@ -241,7 +246,7 @@ func (e *Engine) absentAt(worktree, path string, edits []pendingEdit, listedAt i
 
 // changedPaths includes new and modified files and any previously indexed
 // paths that disappeared from the listing.
-func changedPaths(worklist []FileEntry, have map[string]indexedFile, seen map[string]bool) []string {
+func changedPaths(worklist []indexJob, have map[string]indexedFile, seen map[string]bool) []string {
 	paths := make([]string, 0, len(worklist))
 	for _, fe := range worklist {
 		paths = append(paths, fe.Path)
@@ -291,7 +296,9 @@ func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, pub
 	if err != nil {
 		return err
 	}
-	worklist, seen := worklistOf(entries, have, edits)
+	// An interrupted run may have been verifying content despite unchanged
+	// file stats. Recheck hashes on recovery before clearing its marker.
+	worklist, seen := worklistOf(entries, have, edits, o.force || marked)
 
 	// Capture names and inheritance once, immediately before the first
 	// write. A migration or checkout can touch many files and change few.
@@ -343,35 +350,9 @@ func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, pub
 			break
 		}
 	}
-	// Resolution depends only on the stored nodes/edges. If this reconcile changed
-	// nothing (e.g. the freshness token moved but no source file did), the existing
-	// resolution is still correct — skip the full-worktree re-resolve. A pending
-	// recovery (or WithForce) overrides that: the store's resolution is suspect, so
-	// resolve even with an empty worklist.
-	bindings := changes.modules != 0 || len(changes.exports) > 0 || changes.webBases || changes.goMethods > 0 || changes.rustMethods || changes.pythonOrder
-	mutated := changes.graph || bindings
-	if mutated || pending {
-		// Ensure the secondary indexes exist before resolving (Resolve keys on
-		// idx_nodes_name / idx_type_bindings_file_name / ...). After a bulk first
-		// index this rebuilds, in one pass each, the indexes dropped above; otherwise
-		// it is a cheap IF NOT EXISTS no-op that also self-heals a store left without
-		// them by a crash between the drop and this rebuild.
-		if err := e.createGraphSecondaryIndexes(ctx); err != nil {
-			return err
-		}
-		if changes.graph || pending {
-			if err = e.resolveChanges(ctx, worktree, before, o.progress); err != nil {
-				return err
-			}
-		}
-		// If an upgrade coincides with an edit, its metadata may
-		// affect calls outside the dirty files' resolution scope.
-		if bindings && !pending && (!changes.graph || len(before.paths) > 0) {
-			o.progress.Phase("resolving module calls")
-			if err = e.resolveModuleRefresh(ctx, worktree, changes); err != nil {
-				return err
-			}
-		}
+	resolved, err := e.resolveReconciled(ctx, worktree, changes, before, pending, o.progress)
+	if err != nil {
+		return err
 	}
 	// Every committed write is now resolved (or nothing was written at all):
 	// drop the pending marker. Clearing any earlier would reopen the crash
@@ -401,11 +382,47 @@ func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, pub
 	// lands AFTER the last in-loop checkpoint; without this, every completed
 	// index leaves all of that in the WAL. Best-effort: TRUNCATE yields to
 	// concurrent readers, and the Stop hook retries at the next idle boundary.
-	if mutated || pending || refreshed || publish != nil {
+	if resolved || refreshed || publish != nil {
 		_ = e.st.Checkpoint(ctx)
 	}
 	o.progress.Done()
 	return nil
+}
+
+// resolveReconciled reports whether the graph needed a resolution pass.
+// Keep the durable pending marker until all such passes have succeeded.
+func (e *Engine) resolveReconciled(ctx context.Context, worktree string, changes indexChanges, before dirtyState, pending bool, progress Progress) (bool, error) {
+	// Resolution depends only on the stored nodes/edges. If this reconcile changed
+	// nothing (e.g. the freshness token moved but no source file did), the existing
+	// resolution is still correct — skip the full-worktree re-resolve. A pending
+	// recovery (or WithForce) overrides that: the store's resolution is suspect, so
+	// resolve even with an empty worklist.
+	bindings := changes.modules != 0 || len(changes.exports) > 0 || changes.webBases || changes.goMethods > 0 || changes.rustMethods || changes.pythonOrder
+	if !changes.graph && !bindings && !pending {
+		return false, nil
+	}
+	// Ensure the secondary indexes exist before resolving (Resolve keys on
+	// idx_nodes_name / idx_type_bindings_file_name / ...). After a bulk first
+	// index this rebuilds, in one pass each, the indexes dropped above; otherwise
+	// it is a cheap IF NOT EXISTS no-op that also self-heals a store left without
+	// them by a crash between the drop and this rebuild.
+	if err := e.createGraphSecondaryIndexes(ctx); err != nil {
+		return false, err
+	}
+	if changes.graph || pending {
+		if err := e.resolveChanges(ctx, worktree, before, progress); err != nil {
+			return false, err
+		}
+	}
+	// If an upgrade coincides with an edit, its metadata may
+	// affect calls outside the dirty files' resolution scope.
+	if bindings && !pending && (!changes.graph || len(before.paths) > 0) {
+		progress.Phase("resolving module calls")
+		if err := e.resolveModuleRefresh(ctx, worktree, changes); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 type indexChanges struct {
@@ -423,7 +440,7 @@ type indexChanges struct {
 // Report changes to the graph separately from stat and search-only updates.
 // Only graph changes need reference resolution.
 func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
-	worklist []FileEntry, listedAt int64, have map[string]indexedFile, prog Progress, capture func([]parsedFile) error) (indexChanges, error) {
+	worklist []indexJob, listedAt int64, have map[string]indexedFile, prog Progress, capture func([]parsedFile) error) (indexChanges, error) {
 	if len(worklist) == 0 {
 		return indexChanges{}, capture(nil) // deletions only
 	}
@@ -442,17 +459,21 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		touch bool
 		err   error
 	}
-	readParse := func(fe FileEntry) outcome {
+	readParse := func(job indexJob) outcome {
+		fe := job.FileEntry
 		from := e.clk.Now().UnixNano()
 		content, err := read(fe.Path)
 		to := e.clk.Now().UnixNano()
 		if err != nil {
 			return outcome{err: err}
 		}
-		listed := listedOf(fe, listedAt, len(content))
 		hash := sha256hex(content)
 		prev := have[fe.Path]
 		unchanged := prev.hash == hash
+		if unchanged && job.verifyOnly {
+			return outcome{skip: true}
+		}
+		listed := listedOf(fe, listedAt, len(content))
 		touch := func() outcome {
 			// Content identical (the mtime moved, or a pending record forced the
 			// read): refresh the stored stat so the next reconcile's cheap
@@ -537,7 +558,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	jobs := make(chan FileEntry)
+	jobs := make(chan indexJob)
 	// The writer drains results into a batch, then stops draining for the ~0.4s it
 	// holds the write lock flushing that batch. With only nworkers of buffer the
 	// pool fills it and stalls for the rest of every flush — on a large first index
@@ -729,7 +750,8 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 // making it exactly as precise as Reconcile's own mtime/size pre-check: even
 // another edit to an already-dirty file triggers a reconcile. A tool that
 // restores the timestamp and preserves size can still defeat the stat check.
-// Post-edit hooks bypass that shortcut for files they report.
+// Post-edit hooks bypass that shortcut for files they report. WithForce
+// bypasses it for every file.
 //
 // While another process indexes the worktree it waits for that process, then
 // re-checks freshness, so the work is done once. Before it returns it takes in
@@ -841,7 +863,7 @@ func (e *Engine) reconcileLocked(ctx context.Context, worktree string, src Sourc
 			// completed build mark lets the next session skip the wait.
 			return e.writeBuilt(ctx, worktree)
 		}
-		return e.st.WriteTx(ctx, func(c store.Conn) error {
+		return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 			_, err := c.ExecContext(ctx,
 				`INSERT INTO meta(key, value) VALUES (?, ?)
 				 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -869,7 +891,7 @@ func (e *Engine) markBuiltIfFinished(ctx context.Context, worktree string) error
 
 // writeBuilt writes worktree's built mark.
 func (e *Engine) writeBuilt(ctx context.Context, worktree string) error {
-	return e.st.WriteTx(ctx, func(c store.Conn) error {
+	return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 		_, err := c.ExecContext(ctx,
 			`INSERT INTO meta(key, value) VALUES (?, '1') ON CONFLICT(key) DO NOTHING`, builtKey(worktree))
 		return err

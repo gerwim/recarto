@@ -11,9 +11,50 @@ import (
 // it directly after a usage lead. An object elsewhere can be an input,
 // an output, or something the user explicitly wants to avoid.
 var (
-	operationLead = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:(?:where|how) (?:do|can|should|would|could) (?:i|we|you|one)|(?:which|what) (?:function|method|routine|operation|api))\s+`)
-	omittedAction = regexp.MustCompile(`(?i)\s+(?:without|instead of|rather than)\s+([a-z]+ing)\b`)
+	operationLead   = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:(?:where|how) (?:do|can|should|would|could) (?:i|we|you|one)|(?:which|what) (?:function|method|routine|operation|api))\s+`)
+	omittedAction   = regexp.MustCompile(`(?i)\s+(?:without|instead of|rather than)\s+([a-z]+ing)\b`)
+	exampleQuestion = regexp.MustCompile(`(?i)\b(?:examples?|samples?|benchmarks?|bench(?:es)?)\b`)
 )
+
+// An example can name the exact behavior it demonstrates while the
+// library implements it under a shorter name. Reconsider the lead only
+// when an example would anchor an implementation answer. Preserve usage
+// requests and explicit examples.
+func (q conceptQuery) preferLibrary(ranked []*conceptHit) {
+	if len(ranked) < 2 || !q.openQuestion() || !examplePath(ranked[0].result.Path) ||
+		!processQuestion.MatchString(q.text) || operationLead.MatchString(q.text) || exampleQuestion.MatchString(q.text) {
+		return
+	}
+	top := productionHits(ranked[:min(questionPage+1, len(ranked))])
+	next := 0
+	for i, h := range top {
+		if examplePath(h.result.Path) {
+			continue
+		}
+		// Stable partition of the first page and one alternate. Scores belong to
+		// positions, as in preferOperation.
+		for j := i; j > next; j-- {
+			a, b := top[j-1], top[j]
+			a.result.Score, b.result.Score = b.result.Score, a.result.Score
+			top[j-1], top[j] = b, a
+		}
+		next++
+	}
+}
+
+func examplePath(path string) bool {
+	for {
+		dir, rest, ok := strings.Cut(path, "/")
+		if !ok {
+			return false
+		}
+		switch strings.ToLower(dir) {
+		case "examples", "samples", "benchmarks", "benches":
+			return true
+		}
+		path = rest
+	}
+}
 
 func (q conceptQuery) openQuestion() bool {
 	return q.question && len(q.files) == 0 && q.hints.unscoped(q.intent) &&

@@ -198,6 +198,22 @@ func StatementNode(n *sitter.Node) *sitter.Node {
 	return n
 }
 
+// FinallyClause returns a complete cleanup clause. It runs on leaving
+// the try statement. Never lift a nested clause out of its condition.
+func FinallyClause(stmt *sitter.Node) *sitter.Node {
+	switch stmt.Kind() {
+	case "try_statement", "try_with_resources_statement", "try_expression":
+		if n := stmt.NamedChildCount(); n > 0 && !stmt.HasError() {
+			last := stmt.NamedChild(n - 1)
+			switch last.Kind() {
+			case "finally_clause", "finally_block", "finally":
+				return last
+			}
+		}
+	}
+	return nil
+}
+
 // StatementFlow identifies branches and explicit exits at the current
 // level. Some grammars omit a field name for the condition or return.
 func StatementFlow(n *sitter.Node) (control, terminal bool) {

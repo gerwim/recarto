@@ -6,20 +6,23 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/embedding"
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Each query owns its cache. A term recurring across many signatures is
 // compared to the query only once. No repository vocabulary or prompt text
 // is retained between calls.
 type conceptRanker struct {
-	query   conceptQuery
-	model   *embedding.Model
-	words   []queryWord
-	pooled  []float32
-	scores  map[string]wordScores
-	lexical map[string]topicWords
-	buffer  embedding.Buffer
-	fields  wordBuffer
+	query    conceptQuery
+	model    *embedding.Model
+	words    []queryWord
+	pooled   []float32
+	scores   map[string]wordScores
+	lexical  map[string]topicWords
+	prefixes sourcePrefixes
+	phrases  terms.Phrases
+	buffer   embedding.Buffer
+	fields   wordBuffer
 }
 
 type wordScores [maxConceptTerms]float64
@@ -32,7 +35,14 @@ func newConceptRanker(q conceptQuery, model *embedding.Model) *conceptRanker {
 		r.scores = make(map[string]wordScores)
 	}
 	for _, word := range q.words {
-		r.words = append(r.words, queryWord{word, codeAliases(word), model.Embed(word)})
+		aliases := codeAliases(word)
+		r.words = append(r.words, queryWord{word, aliases, model.Embed(word)})
+		if model == nil {
+			r.prefixes.add(word)
+			for _, alias := range aliases {
+				r.prefixes.add(alias)
+			}
+		}
 	}
 	r.pooled = model.Embed(strings.Join(q.words, " "))
 	return r

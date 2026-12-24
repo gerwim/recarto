@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/graph"
 )
 
@@ -186,4 +187,39 @@ func markAlternatives(matches []taskMatch, names []string) {
 			}
 		}
 	}
+}
+
+// A single code lookup can start while Git checks the current checkout.
+// Literal, settings and multi-repository requests have separate search
+// and freshness rules. They continue to resolve their scope first.
+func (r taskRequest) prepareSearch(ctx context.Context, a *app.App, in TaskContextInput) ([]repoState, []taskMatch, bool, error) {
+	if r.settings == nil && r.literal == "" {
+		rc, served, err := graphTarget(a, in.Repo)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if !served && !rc.Git.NonGit && !app.SharedStore(rc.Git.RepoID) {
+			s := repoState{rc: rc, built: true}
+			if len(a.Repos) > 0 {
+				s.label = repoLabel(a, rc)
+			}
+			var matches []taskMatch
+			freshness, ok := rc.Graph.CheckAndSearch(ctx, rc.Git.Worktree, freshWait, func(lookup context.Context) error {
+				var err error
+				matches, err = taskMatches(lookup, []repoState{s}, in, r.clues)
+				return err
+			})
+			if ok {
+				return []repoState{s}, matches, true, nil
+			}
+			if ctx.Err() != nil {
+				return nil, nil, false, ctx.Err()
+			}
+			state, err := stateOf(ctx, a, rc, false, func() graph.Freshness { return freshness })
+			state.label = s.label
+			return []repoState{state}, nil, false, err
+		}
+	}
+	rs, err := r.contextRepos(ctx, a)
+	return rs, nil, false, err
 }

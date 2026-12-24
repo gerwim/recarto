@@ -32,6 +32,9 @@ func jvmType(n *sitter.Node) *sitter.Node {
 }
 
 func (f *extraction) jvmDefinition(n *sitter.Node, s *Symbol) {
+	if f.Language == "java" {
+		s.Parameters = f.javaParameters(n, s)
+	}
 	switch s.Kind {
 	case "namespace":
 		// Scala also has braced packages. Their children already get the
@@ -56,6 +59,14 @@ func (f *extraction) jvmReference(m *match, e *Edge) {
 		typ := jvmType(m.typ)
 		e.DstName = f.text(typ)
 		e.pointAt(typ)
+		if f.Language == "java" {
+			if qualified := f.javaTypeName(m.typ); qualified != e.DstName {
+				e.Recv = strings.TrimSuffix(qualified, "."+e.DstName)
+			}
+		}
+	}
+	if f.Language == "java" && e.Kind == "calls" && e.DstName != "" {
+		e.ArgCount = f.javaArguments(m.node)
 	}
 	e.Recv = strings.TrimPrefix(e.Recv, "this.")
 }

@@ -120,7 +120,8 @@ func (page *operationPage) score(ctx context.Context, checkout *sourceCheckout, 
 				}
 				page[slot] = op
 			} else {
-				direct := op.body != 0 && (op.body|b.scope).count() >= 2
+				direct := op.body != 0 && ((op.body|b.scope).count() >= 2 ||
+					op.body&b.name != 0 && op.connectsPage())
 				documented := op.body == 0 && op.links()&pageMask != 0 && b.scope != 0 && b.doc.count() >= 2
 				if !direct && !documented {
 					continue
@@ -141,6 +142,13 @@ func (page *operationPage) score(ctx context.Context, checkout *sourceCheckout, 
 
 func (op *linkedOperation) links() uint16        { return op.callers | op.callees }
 func (op *linkedOperation) coverage() topicWords { return op.behavior.scope | op.body }
+
+// A caller and a distinct delegate on the page corroborate an intermediate
+// step. A call cycle between two operations doesn't supply both votes.
+func (op *linkedOperation) connectsPage() bool {
+	callers, callees := op.callers&pageMask, op.callees&pageMask
+	return callers != 0 && callees != 0 && callers&callees == 0
+}
 
 type pageTopics struct {
 	matches, names, docs topicWords
@@ -180,11 +188,12 @@ func (page operationPage) selectNeighbor(extra []*linkedOperation) (int, *linked
 				novelty--
 			}
 			gain := in.result.Score - out.result.Score + .15*float64(novelty)
-			// Normally require a clear margin. When the current result has
-			// no matching code, or the strongest contextual match adds
-			// a missing named term, a positive advantage suffices.
+			// Require a clear margin to displace matching code unless
+			// the strongest contextual match supplies a missing name
+			// or a more specific implementation replaces a repeated one.
 			novel := in.behavior.name&^scope != 0 && in.semantic >= strongest && in.semantic > out.semantic
-			if out.body != 0 && !novel {
+			refines := lost == 0 && in.moreSpecific(out, i)
+			if out.body != 0 && !novel && !refines {
 				gain -= .5
 			}
 			if gain > best {
@@ -195,6 +204,15 @@ func (page operationPage) selectNeighbor(extra []*linkedOperation) (int, *linked
 		}
 	}
 	return pos, selected
+}
+
+// A linked implementation can explain more of the same named action.
+// Require the contextual match to agree with the additional code evidence.
+func (in *linkedOperation) moreSpecific(out *linkedOperation, pos int) bool {
+	return in.links()&pageMask&^(1<<pos) != 0 &&
+		in.semantic >= companionSimilarity && in.semantic > out.semantic &&
+		out.behavior.name != 0 && out.behavior.name == in.behavior.name &&
+		out.body != in.body && out.body&^in.body == 0
 }
 
 // A caller and its delegate can have the same operation name plus
@@ -224,6 +242,14 @@ func (page operationPage) repeats(in *linkedOperation, pos int) bool {
 func (in *linkedOperation) canReplace(out *linkedOperation, pos int, kept pageTopics) bool {
 	if in.links()&^(1<<pos) == 0 || in.body.count() < out.body.count() {
 		return false
+	}
+	if in.body != 0 && in.coverage().count() == 1 {
+		// A single word may name the missing step between two results.
+		// Keep both endpoints and all topics, including documented ones.
+		return out.body == 0 && out.behavior.name == 0 &&
+			in.connectsPage() && in.links()&(1<<pos) == 0 &&
+			in.behavior.name&kept.matches&^kept.names != 0 &&
+			(out.coverage()|out.behavior.doc)&^kept.matches == 0
 	}
 	covered := kept.matches | in.coverage()
 	if out.body == 0 {

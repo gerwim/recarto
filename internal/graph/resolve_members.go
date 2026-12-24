@@ -113,14 +113,15 @@ func resolveStatic(ctx context.Context, c store.Conn, m *resolveMaps) error {
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, e := range m.calls {
-		// In Go a selector on an identifier is commonly a package or
-		// value, even if a type elsewhere happens to share its spelling.
-		if e.imported || e.syntax == "new" || e.syntax == "member" || e.dstRecv == "" || m.files[e.fileID].lang == "go" {
+		// Go selectors can name packages. In Java a bound variable
+		// already had typed lookup and cannot denote a namesake type.
+		lang := m.files[e.fileID].lang
+		if e.imported || e.syntax == "new" || e.syntax == "member" || e.dstRecv == "" ||
+			lang == "go" || lang == "java" && e.bound {
 			continue
 		}
 		parent := e.dstRecv[strings.LastIndexByte(e.dstRecv, '.')+1:]
 		for _, n := range m.members[memberKey{parent, e.dstName}] {
-			lang := m.files[e.fileID].lang
 			if n.kind == "constructor" && lang != "dart" || !n.accepts(e.argCount) || !sameLangFamily(lang, m.files[n.fileID].lang) {
 				continue
 			}

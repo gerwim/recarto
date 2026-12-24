@@ -304,6 +304,8 @@ func TestHeaderRefreshRestoresTemplateAndCaller(t *testing.T) {
 		wt := t.TempDir()
 		src := memSource{files: map[string]string{
 			"range.h":  "/* earlier parse lost the template */",
+			"list.hpp": "/* earlier parse lost the class */",
+			"base.hpp": "struct Unchanged {};",
 			"call.cpp": "#include \"range.h\"\nint load() { return clamp(3); }",
 			"other.h":  "/* template reference */\nint stay(void);",
 		}}
@@ -318,12 +320,20 @@ func TestHeaderRefreshRestoresTemplateAndCaller(t *testing.T) {
 		// fix too, even though its source contains no loop macros.
 		const header = "#define SDK_API\nSDK_API void init();\n" +
 			"template <typename T> T clamp(T x) { return x; }\n"
+		const list = "#define LIB_API\nLIB_API\n" +
+			"template<typename T> struct List { void sort() { if (A<T>::x && !B::done()) { return; } } };\n"
 		src.files["range.h"] = header
-		_, err := e.st.DB.Exec(`UPDATE files SET reparse=?,content_hash=?,size=? WHERE path='range.h';
-			UPDATE files SET reparse=6 WHERE path='other.h';
-			CREATE TRIGGER keep_control BEFORE UPDATE OF source_rowid ON files WHEN old.path='other.h'
-			BEGIN SELECT RAISE(ABORT,'rewriting an unchanged C header'); END;`,
-			reason, sha256hex([]byte(header)), len(header))
+		src.files["list.hpp"] = list
+		for _, path := range []string{"range.h", "list.hpp"} {
+			b := []byte(src.files[path])
+			if _, err := e.st.DB.Exec(`UPDATE files SET reparse=?,content_hash=?,size=? WHERE path=?`,
+				reason, sha256hex(b), len(b), path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := e.st.DB.Exec(`UPDATE files SET reparse=6 WHERE path IN ('other.h','base.hpp');
+			CREATE TRIGGER keep_control BEFORE UPDATE OF source_rowid ON files WHEN old.path IN ('other.h','base.hpp')
+			BEGIN SELECT RAISE(ABORT,'rewriting an unchanged header'); END;`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -338,6 +348,7 @@ func TestHeaderRefreshRestoresTemplateAndCaller(t *testing.T) {
 		const links = "SELECT count(*) FROM edges e JOIN nodes n ON n.id=e.dst_node_id WHERE e.kind='calls' AND n.name='clamp'"
 		check("SELECT count(*) FROM files WHERE reparse<>0", 0)
 		check("SELECT count(*) FROM files WHERE path='range.h' AND language='cpp'", 1)
+		check("SELECT count(*) FROM nodes WHERE qualified_name='List.sort'", 1)
 		check("SELECT count(*) FROM graph_deltas", 0)
 		check(links, 1)
 		src.files["range.h"] = strings.Replace(header, "clamp", "clamp_long", 1)

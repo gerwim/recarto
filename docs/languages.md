@@ -81,6 +81,25 @@ Language filters stay exact even when a call crosses one of these boundaries.
   fewer syntax errors can win when it contains a complete template
   declaration outside a `__cplusplus` guard. The file's filter ID follows
   the selected grammar. A `.m` file is treated as Objective-C.
+- When a standalone uppercase macro hides a template, Recarto can retry
+  the damaged C++ parse with the marker blanked out. It checks that each
+  recovered template starts at the original position and that the total
+  extent of syntax errors shrinks. It does not expand macros or evaluate
+  which preprocessor branches the compiler selects.
+- C++ class, struct and union specializations with bodies own their
+  methods. `Filter<T*>` and `Filter<int>` both use the base name `Filter`.
+  Check their signatures to tell the specializations apart.
+- Java calls check argument counts, including varargs, record constructors
+  and explicit receiver parameters. Lookup follows explicit type imports,
+  a single generic upper bound and up to eight levels of inherited methods.
+  An unresolved typed receiver no longer guesses a method on an unrelated
+  class. For tied overloads of the same member in one file, Recarto can
+  compare the types of literals, casts, constructions, local variables
+  and method parameters. It uses only positions where the declarations
+  differ and keeps alternate candidates. An incomplete list leaves the
+  argument count open. Generic substitutions, widening, boxing, wildcard
+  imports, anonymous classes and missing dependencies can still make
+  targets ambiguous.
 - C# lookups account for partial types, scoped aliases, argument counts,
   private methods, local functions, attribute shorthand and target-typed
   `new()`. A unique strong match can supply the declared return type for
@@ -171,7 +190,7 @@ Schema 39 invalidates the derived code graph once, including worktrees with
 unchanged source files. The next index discovers newly supported files and
 rebuilds the graph. Memories, bugs and todos remain in the store.
 
-From schema 49 through 64, Recarto queues incremental refreshes on
+From schema 49 through 68, Recarto queues incremental refreshes on
 existing graphs. The next index builds compact semantic descriptions,
 updates numbered words, checks C and C++ loop macros, changes Rust test
 classification and refreshes module information for JavaScript, TypeScript,
@@ -187,8 +206,13 @@ files. For unchanged files it updates existing references and refreshes
 affected method calls. Schema 63 revisits competing targets for Rust
 calls on `self` or `Self`. Schema 64 checks Python classes with multiple
 bases and the calls affected by method order. Schema 65 adds Python
-class exports and imported receiver types. The normal refresh preserves
-the graph change history and memories. Run `recarto index` in each checkout before an
+class exports and imported receiver types. Schema 66 reparses Java files
+to resolve calls with argument counts and imports. Schema 67 adds type
+information for Java arguments. Upgrading through both versions takes
+one parsing pass. Schema 68 checks C++ files and `.h` files indexed as C
+for specializations and templates hidden by a macro. Files without
+`template` skip this parser refresh. The normal refresh preserves the graph change history
+and memories. Run `recarto index` in each checkout before an
 agent session to pay this cost up front.
 
 The parser accepts incomplete source during edits. It limits repeated

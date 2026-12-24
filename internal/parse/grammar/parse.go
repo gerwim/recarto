@@ -68,6 +68,9 @@ func parseSource(id, path string, src []byte, ranges []sitter.Range) (*sitter.Tr
 	}
 	if (id == "c" || id == "cpp") && tree.RootNode().HasError() {
 		tree = recoverLoopMacro(tree, id, src, ranges)
+		if id == "cpp" {
+			tree = recoverTemplateMacro(tree, src, ranges)
+		}
 	}
 	if id == "kotlin" && tree.RootNode().HasError() {
 		recovered, err := recoverKotlin(tree, src, ranges)
@@ -91,11 +94,18 @@ func parseSource(id, path string, src []byte, ranges []sitter.Range) (*sitter.Tr
 			tree.Close()
 			return header, alternate, nil
 		}
-		if alternate == "cpp" && preferTemplateHeader(tree, header, src) {
-			// A later clean Objective-C parse still takes precedence.
-			tree.Close()
-			tree, id = header, alternate
-			continue
+		if alternate == "cpp" && tree.RootNode().HasError() {
+			// A recovered class may expose more errors inside its
+			// methods. Keep an existing preference for C++ in that case.
+			preferred := preferTemplateHeader(tree, header, src)
+			original := header
+			header = recoverTemplateMacro(header, src, ranges)
+			if preferred || (header != original && preferTemplateHeader(tree, header, src)) {
+				// A later clean Objective-C parse still takes precedence.
+				tree.Close()
+				tree, id = header, alternate
+				continue
+			}
 		}
 		header.Close()
 	}
@@ -170,16 +180,24 @@ func parse(id string, src []byte, ranges []sitter.Range) (*sitter.Tree, error) {
 // alone. The prefix has no line breaks. Subtract its byte length when
 // mapping a range back to the original fragment.
 func DeclarationSource(id, kind string, fragment []byte) ([]byte, int) {
-	if kind == "method" && (id == "javascript" || id == "typescript" || id == "tsx") {
+	var prefix, suffix string
+	switch {
+	case id == "php" && kind == "function":
+		// The PHP grammar treats text before the opening tag as HTML.
+		prefix = "<?php "
+	case id == "php" && kind == "method":
+		prefix, suffix = "<?php class C {", "\n}"
+	case kind == "method" && (id == "javascript" || id == "typescript" || id == "tsx"):
 		// A method at the top level is a syntax error. Both object and
 		// class methods can be read in a class body.
-		const prefix = "class C {"
-		src := make([]byte, 0, len(prefix)+len(fragment)+2)
-		src = append(src, prefix...)
-		src = append(src, fragment...)
-		return append(src, '\n', '}'), len(prefix)
+		prefix, suffix = "class C {", "\n}"
+	default:
+		return fragment, 0
 	}
-	return fragment, 0
+	src := make([]byte, 0, len(prefix)+len(fragment)+len(suffix))
+	src = append(src, prefix...)
+	src = append(src, fragment...)
+	return append(src, suffix...), len(prefix)
 }
 
 // ParseSourceRange picks a fragment's grammar from the whole file.
@@ -243,33 +261,38 @@ const (
 	// A repeated read usually asks for a column on the same line. Keep
 	// these copies small, especially for indentation-sensitive grammars.
 	revisitChunkSize = 512
-	// The Go binding retains every copy until the parser returns. Bound
-	// retries without forward progress by the memory they can consume.
-	maxReadRetries = (16 << 20) / revisitChunkSize
+	// The Go binding retains every copy until the parser returns. Limit
+	// the bytes copied and separately bound the number of callbacks,
+	// including empty probes at EOF.
+	maxRevisitBytes = 16 << 20
+	maxReadRetries  = 64 << 10
 )
 
 type sourceInput struct {
-	src               []byte
-	furthest, retries int
-	stalled           bool
+	src          []byte
+	furthest     int
+	retries      int
+	revisitBytes int
+	stalled      bool
 }
 
 func (in *sourceInput) read(offset int, _ sitter.Point) []byte {
-	size := inputChunkSize
+	size := min(inputChunkSize, max(0, len(in.src)-offset))
 	if offset > in.furthest {
-		in.furthest, in.retries = offset, 0
+		in.furthest, in.retries, in.revisitBytes = offset, 0, 0
 	} else {
-		size = revisitChunkSize
+		size = min(size, revisitChunkSize)
 		in.retries++
+		in.revisitBytes += size
 		// A scanner may look all the way to EOF before retrying from
 		// successively later tokens. Allow several reads per byte, but
 		// stop short loops in small drafts well before the native timeout.
-		if in.retries > min(maxReadRetries, 4096+8*in.furthest) {
+		if in.revisitBytes > maxRevisitBytes || in.retries > min(maxReadRetries, 4096+8*in.furthest) {
 			in.stalled = true
 		}
 	}
-	if in.stalled || offset >= len(in.src) {
+	if in.stalled || size == 0 {
 		return nil
 	}
-	return in.src[offset:min(offset+size, len(in.src))]
+	return in.src[offset : offset+size]
 }

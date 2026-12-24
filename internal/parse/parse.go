@@ -167,6 +167,7 @@ type Result struct {
 	Symbols       []Symbol
 	Edges         []Edge
 	Bindings      []TypeBinding
+	ArgumentTypes map[int][]string // edge index to known Java argument types by position
 	Arguments     []ArgumentUse
 	Results       []ResultUse
 }
@@ -260,6 +261,9 @@ func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) 
 		f.extract(names, m.Captures)
 	}
 	f.hashBodies()
+	if f.Language == "java" {
+		f.javaImports(tree.RootNode())
+	}
 	if f.goPkg != nil {
 		f.goPkg.finish(path, tree.RootNode(), &f.Result)
 	}
@@ -292,16 +296,17 @@ func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) 
 type extraction struct {
 	bodies [][]sitter.Node
 	Result
-	path      string
-	src       []byte
-	walker    *sitter.TreeCursor
-	py        *pyFile
-	rust      *rustFile
-	module    *webModule
-	goPkg     *goPackage
-	scripts   []webScript
-	aliases   map[string][]csharpAlias
-	globalEnd uint // last C# top-level statement, computed on demand
+	path       string
+	src        []byte
+	walker     *sitter.TreeCursor
+	py         *pyFile
+	rust       *rustFile
+	module     *webModule
+	goPkg      *goPackage
+	scripts    []webScript
+	aliases    map[string][]csharpAlias
+	javaLocals map[string][]TypeBinding
+	globalEnd  uint // last C# top-level statement, computed on demand
 }
 
 // A query pattern emits a definition, reference or binding. All three are
@@ -663,7 +668,9 @@ func (f *extraction) bindingType(n *sitter.Node) string {
 		return rubyName(f.text(n))
 	case "go":
 		return goType(n, f.src)
-	case "java", "kotlin", "scala":
+	case "java":
+		return f.javaTypeName(n)
+	case "kotlin", "scala":
 		return f.text(jvmType(n))
 	case "typescript", "tsx":
 		return webType(n, f.src)
@@ -700,6 +707,9 @@ func (f *extraction) addBinding(m *match) {
 	b := TypeBinding{Name: f.text(m.binding), TypeName: typ, Rooted: rooted, StartByte: m.binding.StartByte()}
 	if f.Language == "go" && !goParameterScope(m.binding, &b) {
 		return
+	}
+	if f.Language == "java" {
+		f.javaBinding(m, &b)
 	}
 	if f.Language == "swift" {
 		b.StartByte = swiftBindingScope(m.binding)

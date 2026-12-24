@@ -35,14 +35,14 @@ func TestServerRunningFollowsMarks(t *testing.T) {
 		t.Fatal("running before any mark")
 	}
 	first, second := markServing(t, "r1"), markServing(t, "r1")
-	if !ServerRunning("r1") {
+	if !ServerRunning("r1") || !SharedStore("r1") {
 		t.Error("not running with two marks")
 	}
 	if ServerRunning("r2") {
 		t.Error("another repo's marks count for r2")
 	}
 	first()
-	if !ServerRunning("r1") {
+	if !ServerRunning("r1") || SharedStore("r1") {
 		t.Error("not running while the second mark is held")
 	}
 	second()
@@ -52,6 +52,20 @@ func TestServerRunningFollowsMarks(t *testing.T) {
 	for n := range 2 {
 		if _, err := os.Stat(slot(t, "r1", n)); err != nil {
 			t.Errorf("slot %d: %v", n, err)
+		}
+	}
+}
+
+func TestSharedStoreIncludesTaskOnlyServers(t *testing.T) {
+	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
+	for i := range 2 {
+		release, err := MarkTaskServing("r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if ServerRunning("r") || SharedStore("r") != (i == 1) || SharedStore("other") {
+			t.Fatalf("unexpected visibility with %d task-only servers", i+1)
 		}
 	}
 }

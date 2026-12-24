@@ -9,7 +9,7 @@ import (
 // MayHaveTemplate screens unchanged C headers during a parser upgrade.
 // A byte match alone never changes a file's language.
 func MayHaveTemplate(src []byte) bool {
-	return bytes.Contains(src, []byte("template"))
+	return bytes.Contains(src, []byte(templateKeyword))
 }
 
 // Macros can leave syntax errors in both grammars. Require a complete

@@ -224,7 +224,8 @@ func memorySubject(r scopedResult, scope []taskMatch) string {
 func taskMemory(r scopedResult, request taskRequest) TaskMemory {
 	record := r.Record
 	task := request.in.Task
-	item := TaskMemory{ID: record.ID, Kind: record.Kind, Repo: r.repo, Scope: r.scope, Caveat: r.Caveat(), Title: record.Title}
+	item := TaskMemory{ID: record.ID, Kind: record.Kind, Repo: r.repo, Scope: r.scope, Title: record.Title}
+	item.Caveat = r.CaveatWithRating(request.tools == AllTools)
 	// Unlike full memory views the compact task page omits branch names.
 	// Keep cross-branch history useful without implying it is current.
 	if same, known := r.Signals["branch"]; known && same == 0 && record.Branch != "" && item.Caveat == "" {

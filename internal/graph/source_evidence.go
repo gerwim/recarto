@@ -38,6 +38,7 @@ func (d SourceDefinition) Usage(text string) SnippetUsage {
 type StatementSpan struct {
 	Start, End   int
 	Line         int
+	FinallyStart int    // optional offset of a complete final cleanup clause
 	Control      bool   // includes a conditional, loop, or other nested control flow
 	Input        string // adjacent assignment and use of the same name
 	FollowsGuard bool   // a terminal result that depends on a preceding control
@@ -275,11 +276,15 @@ func statementSpans(root *sitter.Node, src []byte, d SnippetCandidate, firstLine
 		}
 		control, terminal := parse.StatementFlow(stmt)
 		input := ""
-		if control {
+		if control || terminal {
 			input = parse.StatementInput(previous, stmt, src)
 		}
+		var finally int
+		if clause := parse.FinallyClause(stmt); clause != nil && clause.EndByte() == child.EndByte() {
+			finally = int(clause.StartByte()) - d.startByte
+		}
 		previous = stmt
-		spans = append(spans, StatementSpan{Input: input, Start: int(child.StartByte()) - d.startByte,
+		spans = append(spans, StatementSpan{Input: input, FinallyStart: finally, Start: int(child.StartByte()) - d.startByte,
 			End: int(child.EndByte()) - d.startByte, Line: int(child.StartPosition().Row) + firstLine,
 			Control: control, FollowsGuard: terminal && len(spans) > 0 && spans[len(spans)-1].Control})
 	}

@@ -25,6 +25,16 @@ func serveSlots(repoID string) (string, error) {
 // once it has exited. A slot a ServerRunning check is reading counts as held
 // and is skipped. Slot files are never removed (see store.LockFile).
 func MarkServing(repoID string) (release func(), err error) {
+	return takeServerSlot(repoID, "")
+}
+
+// MarkTaskServing counts a single-tool server separately. It shares the
+// store, but hooks must never advertise the full catalogue on its behalf.
+func MarkTaskServing(repoID string) (release func(), err error) {
+	return takeServerSlot(repoID, "-task")
+}
+
+func takeServerSlot(repoID, suffix string) (release func(), err error) {
 	dir, err := serveSlots(repoID)
 	if err != nil {
 		return nil, err
@@ -32,7 +42,7 @@ func MarkServing(repoID string) (release func(), err error) {
 	// The loop ends: a slot past every existing file is new, so only a server
 	// racing for that same slot can hold it, and then the next one is tried.
 	for n := 0; ; n++ {
-		release, ok, err := store.TryLockFile(filepath.Join(dir, strconv.Itoa(n)+".lock"))
+		release, ok, err := store.TryLockFile(filepath.Join(dir+suffix, strconv.Itoa(n)+".lock"))
 		if err != nil {
 			return nil, err
 		}
@@ -51,13 +61,26 @@ func MarkServing(repoID string) (release func(), err error) {
 // checks never count each other as a server.
 func ServerRunning(repoID string) bool {
 	dir, err := serveSlots(repoID)
+	return err == nil && heldSlots(dir, 1) != 0
+}
+
+// SharedStore is a performance hint for queries that could be repeated if
+// another server updates its counters. Slot checks are not a freshness test.
+func SharedStore(repoID string) bool {
+	dir, err := serveSlots(repoID)
 	if err != nil {
-		return false
+		return true
 	}
+	n := heldSlots(dir, 2)
+	return n == 2 || n+heldSlots(dir+"-task", 2-n) >= 2
+}
+
+func heldSlots(dir string, limit int) int {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return false
+		return 0
 	}
+	n := 0
 	for _, e := range entries {
 		release, ok, err := store.TryShareLockFile(filepath.Join(dir, e.Name()))
 		if err != nil {
@@ -65,9 +88,13 @@ func ServerRunning(repoID string) bool {
 			continue
 		}
 		if !ok {
-			return true
+			n++
+			if n == limit {
+				break
+			}
+			continue
 		}
 		release()
 	}
-	return false
+	return n
 }

@@ -168,6 +168,7 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 			return nil, err
 		}
 		q.preferOperation(ranked)
+		q.preferLibrary(ranked)
 	}
 	if behavior {
 		group := &resultGroup{behaviorWords: q.words}

@@ -206,13 +206,14 @@ func prepareServe(ctx context.Context, cfg app.Config) (app.Served, app.Config, 
 // full serve path — including the background open and sync goroutine — over an
 // in-memory transport. It owns, and closes, the App open returns.
 func (tools Catalogue) serve(ctx context.Context, sv app.Served, open func(context.Context) (*app.App, error), t sdk.Transport) error {
+	mark := app.MarkServing
 	if tools == TaskOnly {
 		if !sv.Features.On(features.GraphTools) {
 			return errors.New("serve --task-only requires graph-tools")
 		}
 		// A single-tool session cannot satisfy general hook suggestions.
 		// Leave any full server's independent markers alone.
-		sv.RepoIDs = nil
+		mark = app.MarkTaskServing
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -220,8 +221,11 @@ func (tools Catalogue) serve(ctx context.Context, sv app.Served, open func(conte
 	// (app.ServerRunning); marking before Run means every mark is held before
 	// the handshake can be answered.
 	for _, id := range sv.RepoIDs {
-		release, err := app.MarkServing(id)
+		release, err := mark(id)
 		if err != nil {
+			if tools == TaskOnly {
+				continue // Only a performance hint.
+			}
 			// Unmarked, that repo's hooks only leave out their pointers at the tools; serving matters more.
 			fmt.Fprintf(os.Stderr, "recarto: hooks will not point at the MCP tools: %v\n", err)
 			continue

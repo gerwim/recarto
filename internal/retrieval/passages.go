@@ -47,9 +47,11 @@ type option struct {
 	coverage coverage
 	// A full declaration or its entire executable body is preferable
 	// to an equally relevant fragment with missing context.
-	complete bool
-	reused   bool
-	cost     int
+	complete  bool
+	finalizer bool // eligible only with an implementation called in this clause
+	reused    bool
+	phrase    bool
+	cost      int
 }
 
 type alternatives struct {
@@ -138,6 +140,13 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 	if process {
 		anchor = processAnchor(groups)
 	}
+	// A single matching word in a fragment is a weak reason to commit
+	// to one operation. Let another independently supported implementation
+	// compete when neither a name nor a complete leading body fits.
+	weakLead := anchor == 0 && allowAlternatives && groups[0].name == 0 &&
+		!slices.ContainsFunc(groups[0].options, func(o option) bool {
+			return o.complete || o.coverage.count() >= 2
+		})
 	best := selection{preferRank: process}
 	delegation := len(candidates) == 2 && delegates(candidates[0].Definition)
 	for i, group := range groups {
@@ -148,16 +157,26 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 		// away a fitting named body for the call alone. Two explicitly
 		// requested subjects can still share space through excerpts.
 		protect := subjects == 1 && slices.ContainsFunc(group.options, func(o option) bool { return o.complete })
+		competes := weakLead && group.source.Origin == Alternative
 		for _, primary := range group.options {
 			// A requested number can still establish that a lower match
 			// contains the decisive source.
-			if anchor >= 0 && i != anchor && primary.coverage&q.numbers == 0 {
+			if anchor >= 0 && i != anchor && !competes && !primary.finalizer && primary.coverage&q.numbers == 0 {
 				continue
 			}
 			if protect && !primary.complete {
 				continue
 			}
 			m.comparePrimary(&best, primary, &group, groups[i+1:], capacity, delegation)
+		}
+	}
+	// A single fragment of a long operation can show just one of
+	// several handlers for the same key. If the query names the key,
+	// prefer the full sequence from the chosen definition when it fits.
+	if len(best.passages) == 1 && best.passages[0].Index == 0 && best.passages[0].Excerpt &&
+		len(q.constants) != 0 && !slices.ContainsFunc(candidates, Candidate.connected) {
+		if p, ok := q.dispatch(groups[0], capacity); ok && cost(p) <= capacity {
+			best.passages[0] = p
 		}
 	}
 	return best.passages
@@ -167,7 +186,7 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 // statement from it fits, prefer a requested operation connected by a
 // direct call, then another independently supported step.
 func processAnchor(groups []alternatives) int {
-	if len(groups[0].options) > 0 {
+	if slices.ContainsFunc(groups[0].options, func(o option) bool { return !o.finalizer }) {
 		return 0
 	}
 	best := -1
@@ -248,6 +267,10 @@ func (q Query) primaryScore(a option, group *alternatives) int {
 	if a.complete {
 		score += 2
 	}
+	if a.phrase {
+		// Give an intact phrase the weight of two additional words.
+		score += 8
+	}
 	return score
 }
 
@@ -298,7 +321,9 @@ func (m matcher) comparePrimary(best *selection, a option, group *alternatives, 
 			score++
 		}
 	}
-	best.consider(score, a.cost, a, nil)
+	if !a.finalizer {
+		best.consider(score, a.cost, a, nil)
+	}
 	if !explain && group.source.Origin != Subject {
 		return
 	}
@@ -406,7 +431,10 @@ func (m matcher) callPrefix(lead Passage, site Call) coverage {
 // when the implementation uses different terminology. For a sibling we
 // require both a named operation and additional evidence in its body.
 func (q Query) complement(a, b option, leadName coverage, other *alternatives, delegation bool, site callEvidence) int {
-	_, _, linked := other.source.Connection(a.Passage, b.Passage)
+	_, reverse, linked := other.source.Connection(a.Passage, b.Passage)
+	if a.finalizer && (!linked || reverse) {
+		return 0
+	}
 	operation := other.name & a.coverage
 	extra := b.coverage &^ a.coverage
 	var support int
@@ -422,7 +450,8 @@ func (q Query) complement(a, b option, leadName coverage, other *alternatives, d
 		if confirmed != 0 {
 			// A visible call and its implementation establish the
 			// requested operation even if only part of its name recurs.
-			return max(1+q.support(b.coverage), 4*q.support(operation&^leadName))
+			// Break ties with independently ranked steps in its favor.
+			return 1 + max(1+q.support(b.coverage), 4*q.support(operation&^leadName))
 		}
 		return 1 + q.support(b.coverage)
 	case Alternative:
@@ -446,7 +475,9 @@ func (q Query) complement(a, b option, leadName coverage, other *alternatives, d
 	case Operation:
 		// A complete body can establish the second operation even
 		// when its action is only named by the declaration.
-		if !b.complete && extra == 0 {
+		// Avoid shortening the lead just to repeat the same named
+		// action somewhere else without showing a call or a new term.
+		if extra == 0 && (!b.complete || !linked && leadName != 0 && other.name == leadName) {
 			return 0
 		}
 		support = 1 + q.support(extra)

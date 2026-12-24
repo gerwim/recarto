@@ -192,11 +192,15 @@ for the [affected files](docs/languages.md#indexing-and-upgrades). Run
 `RECARTO_SEMANTIC=fast` or `0` can finish building semantic records
 from the stored graph when the default mode is enabled again.
 
-Schemas 59 through 65 check C headers for C++ templates, refresh Go method
+Schemas 59 through 68 check C headers for C++ templates, refresh Go method
 calls, follow explicit JavaScript and TypeScript re-exports and qualified
 base types, and revisit ambiguous Rust calls on `self` and `Self`.
 They also check Python method order across multiple base classes and
 follow directly imported classes through aliases and instance calls.
+Java files are reparsed for imports, inheritance and overloads, including
+argument types that are visible in source. The latest refresh checks
+C++ files and C headers for specializations and templates hidden by
+a standalone macro.
 Stop existing MCP servers before switching versions, run
 `recarto index` in each checkout and restart the clients.
 
@@ -298,6 +302,7 @@ recarto memory show       render all active memory as markdown (--branch)
 recarto memory rate       rate a memory: rate <id> <verified|noisy|outdated|incorrect> [--reason "..."] [--allow-secret]
 recarto memory disputed   list active disputed memories (--include-drifted)
 recarto index             build/refresh the code graph for this worktree
+recarto index --force     check every source file by content and resolve calls again
 recarto graph languages   list language IDs, file extensions and special filenames
 recarto graph <sub>       query the code graph (context|impact|search|grep|refs|callers|callees|impls|annotated|outline|arch|query|snippet)
                           graph search [--symbol=Name ...] <concept words>  (candidate-guided)
@@ -912,6 +917,12 @@ Recarto repairs itself:
   shares that result. Foreground indexing also lets Git cache file timestamps
   unless you set `GIT_OPTIONAL_LOCKS=0`. Background indexing and individual
   queries leave Git's index alone.
+- **After replacing files with preserved timestamps.** An edit that keeps
+  both file size and modification time can escape the normal stat check.
+  If a definition is missing or a snippet still says the file changed,
+  run `recarto index --force` in the affected checkout. This reads all
+  eligible files, reuses unchanged declarations and resolves links again.
+  It can take longer than a normal refresh.
 - **On demand.** `recarto repair` rebuilds this repo's store; `recarto repair --path
   <store.db>` targets any other one (the workspace or feedback store, another repo's
   cache). It has no corruption precondition, so it doubles as "rebuild my store,

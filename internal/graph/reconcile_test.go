@@ -91,6 +91,60 @@ func (m *mutMemSource) List() ([]FileEntry, error) {
 }
 func (m *mutMemSource) Read(p string) ([]byte, error) { return []byte(m.files[p]), nil }
 
+type failedReadSource struct{ Source }
+
+func (failedReadSource) Read(string) ([]byte, error) { return nil, os.ErrPermission }
+
+func TestReconcileIfStaleForceChecksContent(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	const wt = "/wt"
+	src := &mutMemSource{files: map[string]string{
+		"changed.go": "package p\nfunc Start(){}",
+		"stable.go":  "package p\nfunc Stable(){}",
+	}}
+	node := func(name string) string {
+		t.Helper()
+		var id string
+		if err := e.st.DB.QueryRowContext(ctx, `SELECT id FROM nodes WHERE name=?`, name).Scan(&id); err != nil {
+			t.Fatalf("find %s: %v", name, err)
+		}
+		return id
+	}
+	if err := e.ReconcileIfStale(ctx, wt, src, "token"); err != nil {
+		t.Fatal(err)
+	}
+	node("Start")
+	stable := node("Stable")
+	// This source reports size and mtime from the length. Replacing
+	// five bytes leaves both fields and the checkout token unchanged.
+	src.files["changed.go"] = "package p\nfunc Ready(){}"
+	if err := e.ReconcileIfStale(ctx, wt, src, "token", WithForce()); err != nil {
+		t.Fatal(err)
+	}
+	node("Ready")
+	if countRows(t, e, "nodes", wt) != 2 || node("Stable") != stable {
+		t.Fatal("expected only the changed file to be replaced")
+	}
+
+	// A failed forced verification must not let the next normal refresh
+	// publish an unchecked file under the old token.
+	src.files["changed.go"] = "package p\nfunc Retry(){}"
+	if err := e.ReconcileIfStale(ctx, wt, failedReadSource{src}, "token", WithForce()); err == nil {
+		t.Fatal("forced read should fail")
+	}
+	if e.graphFresh(ctx, wt, "token") {
+		t.Fatal("interrupted verification marked current")
+	}
+	if err := e.ReconcileIfStale(ctx, wt, src, "token"); err != nil {
+		t.Fatal(err)
+	}
+	node("Retry")
+	if !e.graphFresh(ctx, wt, "token") || node("Stable") != stable {
+		t.Fatal("recovery did not complete with the same unchanged declaration")
+	}
+}
+
 // TestReconcileSkipsUnchangedContentOnMtimeChange proves the content-hash
 // fast-path: when only mtime changes but content is identical, the file is NOT
 // re-indexed (its node ids stay stable, since IndexFile deletes+reinserts).

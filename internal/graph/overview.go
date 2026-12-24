@@ -29,7 +29,7 @@ func (e *Engine) SearchOverview(ctx context.Context, worktree, topic string, lim
 	if err != nil {
 		return nil, err
 	}
-	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
+	e.countSearch(ctx)
 	return dedupBySymbol(hits, limit), nil
 }
 

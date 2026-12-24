@@ -197,6 +197,10 @@ func TestWriteTxBulkCleansProfileOnSetupFailure(t *testing.T) {
 	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 	ctx := context.Background()
+	var before, after int
+	if err := st.DB.QueryRow("PRAGMA wal_autocheckpoint").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
 
 	orig := execApplyFKOff
 	execApplyFKOff = func(context.Context, *sql.Conn) error {
@@ -231,6 +235,12 @@ func TestWriteTxBulkCleansProfileOnSetupFailure(t *testing.T) {
 	}
 	if fk != 1 {
 		t.Fatalf("foreign_keys = %d after setup failure, want 1", fk)
+	}
+	if err := st.DB.QueryRow("PRAGMA wal_autocheckpoint").Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("wal_autocheckpoint = %d after setup failure, want %d", after, before)
 	}
 }
 

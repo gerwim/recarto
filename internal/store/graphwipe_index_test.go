@@ -482,6 +482,7 @@ func TestGraphWipeMigrationEmptiesTheCodeGraph(t *testing.T) {
 // Undo newer additions in reverse migration order. Reopening a simulated
 // older store must produce the same schema as a fresh store.
 const revertToV39 = `
+    DROP TABLE java_arguments;
     ALTER TABLE files DROP COLUMN go_package;
     DROP TABLE module_reexports;
     DROP TRIGGER files_source_delete;

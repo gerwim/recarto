@@ -6,7 +6,49 @@ import (
 	"testing"
 
 	"github.com/gerwim/recarto/internal/embedding"
+	"github.com/gerwim/recarto/internal/terms"
 )
+
+// Compare the source scan to scoring every word. Joined names, a
+// one-letter prefix, acronym plurals, Unicode case folding and aliases
+// all have to survive a cheap rejection before normalization.
+func TestSourceCoverageAgreesWithAllWords(t *testing.T) {
+	check := func(words []string, src string) {
+		t.Helper()
+		q := conceptQuery{words: words, explain: true}
+		for _, model := range []*embedding.Model{nil, embedding.Default()} {
+			r := newConceptRanker(q, model)
+			var want bodyMatch
+			for _, raw := range terms.IndexWords(src) {
+				if len(raw) < 2 || len(raw) > 64 {
+					continue
+				}
+				word := strings.ToLower(terms.SingularAcronym(raw))
+				if graphFiller(word) {
+					continue
+				}
+				scores := r.word(word)
+				for i := range words {
+					if scores[i] >= .75 {
+						want.words |= 1 << i
+						want.frequency[i]++
+					}
+				}
+			}
+			got := r.matchSource([]byte(src))
+			if got.words != want.words || got.frequency != want.frequency {
+				t.Fatalf("words=%v model=%t source=%q: got %v, want %v", words, model != nil, src, got, want)
+			}
+		}
+	}
+	check([]string{"retry", "payment", "user", "id"}, "retryPayment userID UserIDs userid RETRIES payments refunded")
+	check([]string{"x", "coordinate", "utf8", "xml"}, "xcoordinate coordinates UTF8 XMLs parseXML2")
+	check([]string{"kernel", "镜像", "äpfel", "iota"}, "Kernel KERNEL 镜像 Äpfel ÄPFEL İota")
+	check([]string{"reserve", "verify", "load", "v2"}, "Reservation verification verified loaders V2 v20")
+	for term, names := range graphSynonyms {
+		check([]string{term}, strings.Join(names, " ")+" "+strings.ToUpper(strings.Join(names, " ")))
+	}
+}
 
 func TestWordCoverageMatchesFullScores(t *testing.T) {
 	q := parseConcept("How does the engine retry failed payments after upstream network timeouts?")

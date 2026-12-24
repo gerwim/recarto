@@ -138,6 +138,7 @@ type writeStmts struct {
 	ftsStem        *sql.Stmt
 	ftsTri         *sql.Stmt
 	edge           *sql.Stmt
+	javaArgument   *sql.Stmt
 	argument       *sql.Stmt
 	result         *sql.Stmt
 	member         *sql.Stmt
@@ -217,6 +218,7 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 	s.moduleCall = prep(`INSERT OR REPLACE INTO module_calls(edge_id,specifier,name,package_key) VALUES (?,?,?,?)`)
 	s.member = prep(`INSERT INTO member_receivers(edge_id,receiver,member) VALUES (?,?,?)`)
 	s.result = prep(`INSERT INTO call_results(edge_id,producer_id,awaited,result_index,result_count) VALUES (?,?,?,?,?)`)
+	s.javaArgument = prep(`INSERT INTO java_arguments(edge_id,types) VALUES (?,?)`)
 	s.argument = prep(`INSERT INTO call_arguments(edge_id,parent_id,position,name,elements) VALUES (?,?,?,?,?)`)
 	s.binding = prep(`INSERT INTO type_bindings(id,file_id,name,type_name,scope_start_byte,scope_end_byte,rooted,member_owner)
 		 VALUES (?,?,?,?,?,?,?,?)`)
@@ -233,7 +235,7 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 func (s *writeStmts) Close() {
 	for _, st := range []*sql.Stmt{
 		s.node, s.nodeUpd, s.formUpd, s.source, s.semantic.stmt, s.ftsRow, s.fts, s.ftsStem, s.ftsTri,
-		s.edge, s.argument, s.result, s.member, s.binding, s.contains, s.moduleType, s.moduleBase, s.modulePath, s.moduleCall, s.moduleExport, s.moduleReexport, s.packageName,
+		s.edge, s.javaArgument, s.argument, s.result, s.member, s.binding, s.contains, s.moduleType, s.moduleBase, s.modulePath, s.moduleCall, s.moduleExport, s.moduleReexport, s.packageName,
 	} {
 		if st != nil {
 			_ = st.Close()
@@ -278,6 +280,7 @@ type fileGraph struct {
 	module    moduleRows
 	source    string
 	results   []resultRow
+	javaTypes []javaTypesRow
 	arguments []argumentRow
 	nodes     []nodeRow
 	edges     []edgeRow
@@ -307,6 +310,11 @@ type edgeRow struct {
 	line, startByte     int64
 	argCount            int
 	rooted              bool
+}
+
+type javaTypesRow struct {
+	edge  int
+	types string
 }
 
 type argumentRow struct {
@@ -414,7 +422,14 @@ func buildFileGraph(path string, src []byte, res parse.Result) (fileGraph, error
 		}
 	}
 
-	for _, ed := range res.Edges {
+	for i, ed := range res.Edges {
+		if types := res.ArgumentTypes[i]; len(types) > 0 {
+			raw, err := json.Marshal(types)
+			if err != nil {
+				return fileGraph{}, err
+			}
+			g.javaTypes = append(g.javaTypes, javaTypesRow{i, string(raw)})
+		}
 		var owner any
 		if i := spans.enclosing(ed.StartByte); i >= 0 {
 			owner = g.nodes[i].id
@@ -734,6 +749,11 @@ func (s *writeStmts) writeEdges(ctx context.Context, fileID string, g fileGraph)
 			if _, err := s.member.ExecContext(ctx, edgeID(i), ed.member.Receiver, ed.member.Name); err != nil {
 				return err
 			}
+		}
+	}
+	for _, a := range g.javaTypes {
+		if _, err := s.javaArgument.ExecContext(ctx, edgeID(a.edge), a.types); err != nil {
+			return err
 		}
 	}
 	if err := s.writeModule(ctx, fileID, g, edgeID); err != nil {

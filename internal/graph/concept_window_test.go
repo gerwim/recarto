@@ -7,6 +7,11 @@ import (
 )
 
 func TestBoundedConceptWindowMatchesExhaustiveScoring(t *testing.T) {
+	t.Run("large", func(t *testing.T) { checkConceptWindow(t, 5000) })
+	t.Run("medium", func(t *testing.T) { checkConceptWindow(t, 1250) })
+}
+
+func checkConceptWindow(t *testing.T, frequency int) {
 	e := newTestEngine(t)
 	var code strings.Builder
 	code.WriteString("package p\nfunc Brassopal() {}\n")
@@ -19,12 +24,12 @@ func TestBoundedConceptWindowMatchesExhaustiveScoring(t *testing.T) {
 	// Give the FTS index a background vocabulary outside this worktree.
 	// The rowid gap exercises the conservative document-count bound.
 	if _, err := e.st.DB.Exec(`WITH RECURSIVE seq(x) AS (
-		SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<18000
+		SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<?1*18/5
 	)
 	INSERT INTO nodes_fts_stem(rowid,node_id,name,location)
-	SELECT 50000+x,'background'||x,CASE WHEN x<=5000 THEN 'brass'
-		WHEN x<=10000 THEN 'opal' ELSE 'steel' END, 'orchid'
-	FROM seq`); err != nil {
+	SELECT 10*?1+x,'background'||x,CASE WHEN x<=?1 THEN 'brass'
+		WHEN x<=2*?1 THEN 'opal' ELSE 'steel' END, 'orchid'
+	FROM seq`, frequency); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

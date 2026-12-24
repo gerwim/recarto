@@ -129,7 +129,7 @@ func (e *Engine) searchGuided(ctx context.Context, worktree, query string, candi
 			return nil, err
 		}
 		if !ok {
-			_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
+			e.countSearch(ctx)
 			return []SearchResult{}, nil
 		}
 	}
@@ -147,7 +147,7 @@ func (e *Engine) searchGuided(ctx context.Context, worktree, query string, candi
 			return nil, err
 		}
 		if len(literal) >= limit && len(candidateSymbols) == 0 && !containerKinds[literal[limit-1].Kind] {
-			_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
+			e.countSearch(ctx)
 			return literal, nil
 		}
 	}
@@ -163,7 +163,7 @@ func (e *Engine) searchGuided(ctx context.Context, worktree, query string, candi
 	if err != nil {
 		return nil, err
 	}
-	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
+	e.countSearch(ctx)
 
 	// Suggested names must not supply a different type relationship or
 	// override the requested declaration.

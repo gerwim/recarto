@@ -1237,6 +1237,34 @@ UPDATE files SET reparse=3 WHERE language='python' AND reparse IN (0,10) AND (
 UPDATE meta SET value='v64:' || value WHERE value<>'' AND key IN (
     SELECT 'graph_token:' || worktree FROM files WHERE language='python' AND reparse=3
 );`},
+	// v66: Java method calls and constructions now carry argument
+	// counts. Refresh both sides of the link in each affected worktree.
+	{sql: `
+UPDATE files SET reparse=1 WHERE language='java';
+UPDATE meta SET value='v65:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='java'
+);`},
+	// v67: store explicit argument types for Java overloads. A file
+	// pending the v66 refresh can supply both in the same pass.
+	{sql: `
+CREATE TABLE IF NOT EXISTS java_arguments(
+ edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+ types TEXT NOT NULL
+) WITHOUT ROWID;
+UPDATE meta SET value='v66:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='java' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='java';`},
+	// v68: a standalone macro can hide a template in a C++ source
+	// file or leave an ambiguous header indexed as C. Reuse the v59
+	// template check and keep pending loop recovery in the same pass.
+	{sql: `
+UPDATE meta SET value='v67:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=0 AND
+      (language='cpp' OR (language='c' AND path GLOB '*.h'))
+);
+UPDATE files SET reparse=6 WHERE reparse=0 AND
+  (language='cpp' OR (language='c' AND path GLOB '*.h'));`},
 }
 
 type migrationColumn struct{ table, name, def string }

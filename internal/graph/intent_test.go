@@ -104,3 +104,60 @@ mod tests {
 		t.Errorf("trace: %+v, %v", trace, err)
 	}
 }
+
+func TestImplementationQuestionsPreferLibraryToExamples(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	for _, dir := range []string{"examples", "cmd/samples", "benchmarks"} {
+		sample := dir + "/compress.go"
+		e, wt := indexedWorktree(t, map[string][]byte{
+			"compress.go": []byte("package codec\nfunc compressFrame() { encode() }"),
+			sample:        []byte("package main\n// CompressVideoFrame compresses a video frame.\nfunc CompressVideoFrame() { codec.Encode() }"),
+		})
+		ctx := t.Context()
+		query := "Where does the codec compress a video frame?"
+		hits, err := e.Search(ctx, wt, query, "", "", 2)
+		if err != nil || len(hits) != 2 || hits[0].Path != "compress.go" || hits[1].Path != sample || hits[0].Score < hits[1].Score {
+			t.Fatalf("implementation: %v, %v", hits, err)
+		}
+		for _, usage := range []string{"How do I compress a video frame?", "Where does the example compress a video frame?", "CompressVideoFrame"} {
+			hits, err := e.Search(ctx, wt, usage, "", "", 2)
+			if err != nil || len(hits) == 0 || hits[0].Path != sample {
+				t.Errorf("usage %s: %v, %v", usage, hits, err)
+			}
+		}
+		scoped, err := e.SearchInFiles(ctx, wt, query, []string{sample}, 2)
+		if err != nil || len(scoped) != 1 || scoped[0].Path != sample {
+			t.Errorf("named file: %v, %v", scoped, err)
+		}
+	}
+}
+
+func TestLibraryPreferenceKeepsTiersAndPositions(t *testing.T) {
+	order := func(paths ...string) []*conceptHit {
+		var hits []*conceptHit
+		for i, path := range paths {
+			hits = append(hits, &conceptHit{result: SearchResult{Path: path, Score: 9 - float64(i)}})
+		}
+		return hits
+	}
+	q := parseConcept("How does the server handle an expired session?")
+	a, b := "Examples/web.go", "benches/load.rs"
+	hits := order(a, b, "core.go", "api.go", "tests.go", "late.go")
+	hits[4].priority, hits[5].priority = 1, 2
+	q.preferLibrary(hits)
+	for i, path := range []string{"core.go", "api.go", a, b, "tests.go", "late.go"} {
+		if hits[i].result.Path != path || hits[i].result.Score != 9-float64(i) {
+			t.Errorf("at %d: %+v", i, hits[i].result)
+		}
+	}
+	unchanged := order("core.go", a, "api.go")
+	q.preferLibrary(unchanged)
+	if unchanged[1].result.Path != a {
+		t.Error("discarded a supporting example behind a library definition")
+	}
+	outside := order(a, a, a, a, b, b, "lib.go")
+	q.preferLibrary(outside)
+	if outside[6].result.Path != "lib.go" {
+		t.Error("promoted a distant match")
+	}
+}

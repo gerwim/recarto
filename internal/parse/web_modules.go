@@ -102,7 +102,8 @@ func relativeScript(src []byte, source *sitter.Node) string {
 		return ""
 	}
 	path := unquoteImport(source.Utf8Text(src))
-	if !(strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../")) || strings.ContainsAny(path, "\\?#%\x00") {
+	relative := strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../")
+	if !relative || strings.ContainsAny(path, "\\?#%\x00") {
 		return ""
 	}
 	return path

@@ -275,3 +275,67 @@ func TestCausalQuestionFindsBodyBeyondNamedDeclaration(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceRankingRespectsDirection(t *testing.T) {
+	for _, tc := range []struct{ question, body, reverse string }{
+		{"How does a job transition from READY to ACTIVE?", "job.transition(READY, active)", "job.transition(ACTIVE, ready)"},
+		{"How do records map from legacy to current?", "records = {legacy: current}", "records = {current: legacy}"},
+		{"Where is an event routed from primary to backup?", "event = {primary => backup}", "event = {backup => primary}"},
+	} {
+		q := parseConcept(tc.question)
+		r := newConceptRanker(q, nil).sourceRanking(combineRankings, true)
+		score := func(body string) float64 {
+			h := conceptHit{result: SearchResult{Name: "dispatch"}}
+			if !r.score(&h, []byte(body), 1).direct {
+				t.Fatalf("missing direct match for %q with %q", body, q.words)
+			}
+			return h.result.Score
+		}
+		if got, opposite := score(tc.body), score(tc.reverse); got <= opposite {
+			t.Errorf("%s: forward %v should beat reverse %v", tc.question, got, opposite)
+		}
+	}
+}
+
+func TestSourceDirectionNeedsBothWholeTerms(t *testing.T) {
+	q := parseConcept("How does a job transition from READY to ACTIVE?")
+	m := q.mapping()
+	if m == nil || !m.MatchString("route(job,READY, ACTIVE)") {
+		t.Fatal("lost direct mapping")
+	}
+	for _, s := range []string{"READY, reactivated", "already, ACTIVE", "active: ready", "ready,\nactive", "ready_to_active", "ready, initial, active"} {
+		if m.MatchString(s) {
+			t.Errorf("credited %q", s)
+		}
+	}
+	q.files = []string{"jobs.go"}
+	if q.mapping() != nil {
+		t.Error("named path is scoped")
+	}
+	for _, s := range []string{"How does a job move to ACTIVE from READY?", "How does a job move from active to active?", "Which tests cover transitions from READY to ACTIVE?"} {
+		if parseConcept(s).mapping() != nil {
+			t.Errorf("unexpected preference for %q", s)
+		}
+	}
+}
+
+func TestSourceRankingPrefersAnIntactDiagnostic(t *testing.T) {
+	for _, tc := range []struct{ question, body, scattered string }{
+		{"How does a job retry if the lease is no longer valid?", "retry(job, f'{lease} is no longer valid')", "retry(job, f'{lease} is valid no longer')"},
+		{"Why does the worker wait when a device is in use?", "worker.wait('Device is in use')", "worker.wait('Use is in device')"},
+		{"How does the listener detect that a request is too large?", "listener.error('request is too large')", "listener.error('too large is request')"},
+	} {
+		q := parseConcept(tc.question)
+		r := newConceptRanker(q, nil).sourceRanking(combineRankings, true)
+		score := func(body string) float64 {
+			h := conceptHit{result: SearchResult{Name: "check"}}
+			if !r.score(&h, []byte(body), 1).direct {
+				t.Fatalf("no direct match for %q with %q", body, q.words)
+			}
+			return h.result.Score
+		}
+		if got, other := score(tc.body), score(tc.scattered); got <= other {
+			t.Errorf("%s: phrase %v should beat scattered %v", tc.question, got, other)
+		}
+	}
+}

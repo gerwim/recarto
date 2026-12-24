@@ -17,9 +17,11 @@ import (
 // Query keeps the question separate from the names already resolved by
 // the caller. Repeating an exact name in every candidate isn't new support.
 type Query struct {
-	residual []string
-	numbers  coverage
-	explain  bool
+	residual  []string
+	constants []string
+	phrases   terms.Phrases
+	numbers   coverage
+	explain   bool
 }
 
 // Interpret builds a bounded lexical view for source selection. A number
@@ -38,11 +40,16 @@ func Interpret(task string, resolved []string) Query {
 		}
 		if numeric {
 			q.numbers |= 1 << len(q.residual)
+		} else if len(raw) >= 2 && raw != word && strings.ToUpper(raw) == raw {
+			q.constants = append(q.constants, raw)
 		}
 		q.residual = append(q.residual, word)
 		if len(q.residual) == 32 {
 			break
 		}
+	}
+	if q.explain && !q.HasNumber() {
+		q.phrases = terms.QuestionPhrases(task, q.residual)
 	}
 	return q
 }

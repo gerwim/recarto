@@ -21,6 +21,11 @@ func cName(n *sitter.Node, src []byte) (string, *sitter.Node) {
 			n = n.NamedChild(0)
 		case "qualified_identifier":
 			if part := n.ChildByFieldName("scope"); part != nil {
+				// Recovery can swallow a template class body into the
+				// qualifier of a call and present it as a definition.
+				if part.Kind() == "dependent_name" && part.HasError() && strings.Contains(part.Utf8Text(src), "{") {
+					return "", nil
+				}
 				if part.Kind() == "template_type" {
 					part = part.ChildByFieldName("name")
 				}
@@ -66,8 +71,15 @@ func (f *extraction) cDefinition(m *match, s *Symbol) *sitter.Node {
 			}
 		}
 	case "struct", "class", "union", "enum":
-		if p := n.Parent(); p != nil && p.Kind() == "type_definition" && f.text(p.ChildByFieldName("declarator")) == s.Name {
+		p := n.Parent()
+		if p != nil && p.Kind() == "type_definition" && f.text(p.ChildByFieldName("declarator")) == s.Name {
 			return nil
+		}
+		if f.Language == "cpp" && m.name.Parent().Kind() == "template_type" {
+			n = cppSpecialization(p)
+			if n == nil {
+				return nil
+			}
 		}
 	case "declaration":
 		// A pure virtual declaration is also the method on its interface.
@@ -79,6 +91,18 @@ func (f *extraction) cDefinition(m *match, s *Symbol) *sitter.Node {
 		n = p
 	}
 	return n
+}
+
+// A use of Box<int> beside a block can look like a type definition
+// during edits. Require the template declaration around the body.
+func cppSpecialization(parent *sitter.Node) *sitter.Node {
+	if parent != nil && parent.Kind() == "declaration" {
+		parent = parent.Parent()
+	}
+	if parent == nil || parent.Kind() != "template_declaration" {
+		return nil
+	}
+	return parent
 }
 
 func insideClass(n *sitter.Node) bool {

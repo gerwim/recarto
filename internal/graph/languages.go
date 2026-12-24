@@ -2,6 +2,7 @@ package graph
 
 import (
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -68,8 +69,8 @@ type fallbackKey struct {
 // targets is the full-index equivalent of fallbackTargetSQL. A constructor
 // has different possible callees than an ordinary call with the same spelling.
 // Bare calls and qualified calls can also have distinct target sets.
-func (k fallbackKey) targets(index *resolveMaps) []*resolveNode {
-	var eligible []*resolveNode
+func (k fallbackKey) targets(index *resolveMaps) []denormWinner {
+	var eligible []denormWinner
 	for _, m := range index.callable[k.name] {
 		if !sameLangFamily(k.lang, index.files[m.fileID].lang) || !k.matches(m) || m.private && !index.insideType(k.caller, m.parentID) {
 			continue
@@ -77,7 +78,17 @@ func (k fallbackKey) targets(index *resolveMaps) []*resolveNode {
 		if len(eligible) == maxFallbackTargets {
 			return nil
 		}
-		eligible = append(eligible, m)
+		eligible = append(eligible, denormWinner{
+			dstID: m.id, path: index.files[m.fileID].path, start: m.start, conf: .2,
+		})
+	}
+	if len(eligible) == 1 {
+		eligible[0].conf = .45
+	}
+	// All callers share the same order within each locality tier.
+	// Only the tiers depend on the caller's file.
+	if len(eligible) > 1 {
+		sort.Slice(eligible, func(i, j int) bool { return betterCandidate(eligible[i], eligible[j]) })
 	}
 	return eligible
 }
@@ -118,7 +129,7 @@ func (k fallbackKey) matches(m *resolveNode) bool {
 	// If we know the receiver, normal member and base lookup have already
 	// run. An unrelated class's Add cannot implement List<T>.Add. An
 	// extension method remains possible without knowing all imports.
-	if k.bound && (k.lang == "go" || k.lang == "csharp" && m.dispatch != "extension") {
+	if k.bound && (k.lang == "go" || k.lang == "java" || k.lang == "csharp" && m.dispatch != "extension") {
 		return false
 	}
 	return m.kind != "method" || !k.bare || !slices.Contains(noBareMethods, k.lang)
@@ -212,9 +223,9 @@ const privateInScope = `EXISTS (
 var fallbackTargetSQL = `m.name = ed.dst_name AND m.local_end_byte = 0 AND ` + sameFamilySQL + `
     AND ` + acceptsSQL(fallbackArgCount, "m") + `
     AND (m.is_private=0 OR ` + privateInScope + `)
-    AND ( (ed.syntax = 'new' AND (ef.language <> 'csharp'
+    AND ( (ed.syntax = 'new' AND (ef.language NOT IN ('csharp','java')
            OR ` + qualifiedTypeSQL("m.qualified_name", "ed", "ed.dst_name || '.' || ed.dst_name") + `)
-          AND (ef.language <> 'csharp' OR m.file_id = ed.file_id OR ed.dst_recv <> '' OR ed.rooted
+          AND (ef.language NOT IN ('csharp','java') OR m.file_id = ed.file_id OR ed.dst_recv <> '' OR ed.rooted
                OR NOT ` + localConstructionSQL + `)
           AND ((m.kind = 'constructor' AND m.dispatch <> 'static')
               OR (m.kind = 'function' AND ef.language IN ` + languageListSQL(webLanguages) + `)))
@@ -223,7 +234,7 @@ var fallbackTargetSQL = `m.name = ed.dst_name AND m.local_end_byte = 0 AND ` + s
               AND (ed.syntax <> 'type_hint' OR (ef.language = 'csharp' AND m.dispatch = 'extension'))
               AND (ed.syntax <> 'member' OR (m.kind = 'method' AND m.dispatch <> 'associated'))
               AND (ed.syntax <> 'path' OR m.kind = 'function')
-              AND (ef.language NOT IN ('csharp','go') OR ed.dst_recv = '' OR m.dispatch = 'extension'
+              AND (ef.language NOT IN ('csharp','go','java') OR ed.dst_recv = '' OR m.dispatch = 'extension'
                    OR NOT EXISTS (
                        SELECT 1 FROM recv_types rt
                         WHERE rt.edge_id=ed.id AND rt.type_name <> 'dynamic'))

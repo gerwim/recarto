@@ -8,6 +8,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/features"
+	"github.com/gerwim/recarto/internal/memory"
 )
 
 func TestTaskOnlyCatalogueAndHookVisibility(t *testing.T) {
@@ -36,7 +37,7 @@ func TestTaskOnlyCatalogueAndHookVisibility(t *testing.T) {
 		t.Fatalf("task-only tools during open: %+v, %v", listed, err)
 	}
 	close(release)
-	if app.ServerRunning(sv.RepoIDs[0]) {
+	if app.ServerRunning(sv.RepoIDs[0]) || app.SharedStore(sv.RepoIDs[0]) {
 		t.Error("task-only session enabled hook pointers to unavailable tools")
 	}
 	reply := callTool(t, cs, task, map[string]any{"task": "UnknownSymbol"})
@@ -44,11 +45,11 @@ func TestTaskOnlyCatalogueAndHookVisibility(t *testing.T) {
 		t.Errorf("get_task_context returned %s", resultText(reply))
 	}
 	_, closeAll := startServe(t, cfg, realOpen(cfg))
-	if !app.ServerRunning(sv.RepoIDs[0]) {
-		t.Error("missing full session marker")
+	if !app.ServerRunning(sv.RepoIDs[0]) || !app.SharedStore(sv.RepoIDs[0]) {
+		t.Error("missing full or task-only session marker")
 	}
 	wantServeClosed(t, closeAll())
-	if app.ServerRunning(sv.RepoIDs[0]) {
+	if app.ServerRunning(sv.RepoIDs[0]) || app.SharedStore(sv.RepoIDs[0]) {
 		t.Error("task-only session retained the full server's marker")
 	}
 	wantServeClosed(t, closeTask())
@@ -101,5 +102,27 @@ func TestTaskOnlyFollowupsStayWithinCatalogue(t *testing.T) {
 		if tc.notice == "" && (strings.Contains(hints, "exceeds budget") || len(got.Symbols) != 2) {
 			t.Errorf("stale notice after adding a member: %+v", got)
 		}
+	}
+}
+
+func TestTaskOnlyDriftWarning(t *testing.T) {
+	r := scopedResult{RecallResult: memory.RecallResult{
+		Record:      &memory.Record{Kind: memory.KindDecision},
+		DriftedRefs: []memory.Ref{{Type: memory.RefSymbol, Value: "PackOrders"}},
+	}}
+	full := taskMemory(r, taskRequest{tools: AllTools})
+	single := taskMemory(r, taskRequest{tools: TaskOnly})
+	if !strings.HasSuffix(full.Caveat, "PackOrders — verify and call rate_memory") ||
+		single.Caveat != strings.TrimSuffix(full.Caveat, " and call rate_memory") {
+		t.Fatalf("drift warning: full %q, task-only %q", full.Caveat, single.Caveat)
+	}
+
+	// A user-provided dispute takes priority over drift, even if its
+	// wording happens to include the name of a tool.
+	r.Record.ActiveDisputeCount = 1
+	r.Record.DisputeReason = "Review and call rate_memory"
+	got := taskMemory(r, taskRequest{tools: TaskOnly})
+	if !strings.HasSuffix(got.Caveat, r.Record.DisputeReason) {
+		t.Errorf("changed dispute: %q", got.Caveat)
 	}
 }

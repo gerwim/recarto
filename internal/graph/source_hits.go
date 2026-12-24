@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -92,15 +93,26 @@ func sourceSpans(ctx context.Context, c store.Conn, wt string, paths []string) (
 	if err != nil {
 		return nil, err
 	}
-	hits := make(map[string][]*conceptHit)
-	err = store.ReadRows(ctx, c, `
-SELECT n.id,n.name,n.qualified_name,n.kind,f.language,f.path,n.start_line,n.start_byte,n.end_byte,n.signature,n.body_form
+	const limit = 1536
+	const candidates = `
  FROM json_each(?) j
  CROSS JOIN files f ON f.worktree=? AND f.path=j.value
- CROSS JOIN nodes n ON n.file_id=f.id
- WHERE n.kind IN ('function','method','constructor','binding') AND n.is_test=0
- ORDER BY row_number() OVER (PARTITION BY j.key ORDER BY n.start_byte,n.id), j.key
- LIMIT 1536`, func(rows *sql.Rows) error {
+ CROSS JOIN nodes n ON n.file_id=f.id`
+	// The file index can prove the entire set fits without reading any
+	// declaration payload. Only oversize sets need a window over file ranks.
+	var large bool
+	files := string(data)
+	if err := c.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+candidates+" LIMIT 1 OFFSET ?)", files, wt, limit).Scan(&large); err != nil {
+		return nil, err
+	}
+	query := `
+SELECT n.id,n.name,n.qualified_name,n.kind,f.language,f.path,n.start_line,n.start_byte,n.end_byte,n.signature,n.body_form` + candidates + `
+ WHERE n.kind IN ('function','method','constructor','binding') AND n.is_test=0`
+	if large {
+		query += ` ORDER BY row_number() OVER (PARTITION BY j.key ORDER BY n.start_byte,n.id), j.key`
+	}
+	hits := make(map[string][]*conceptHit, len(paths))
+	err = store.ReadRows(ctx, c, query+" LIMIT ?", func(rows *sql.Rows) error {
 		for rows.Next() {
 			var h conceptHit
 			r := &h.result
@@ -110,6 +122,13 @@ SELECT n.id,n.name,n.qualified_name,n.kind,f.language,f.path,n.start_line,n.star
 			hits[r.Path] = append(hits[r.Path], &h)
 		}
 		return nil
-	}, string(data), wt)
+	}, files, wt, limit)
+	if !large {
+		for _, group := range hits {
+			slices.SortFunc(group, func(a, b *conceptHit) int {
+				return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.result.NodeID, b.result.NodeID))
+			})
+		}
+	}
 	return hits, err
 }

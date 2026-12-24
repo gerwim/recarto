@@ -209,3 +209,29 @@ func RedirectF(status int) string {
 		}
 	}
 }
+
+func TestTaskAutoShowsFinalizerWithVerifiedCall(t *testing.T) {
+	const calculation = "return units * 17;"
+	const charge = "if (units > 0) charge(units);"
+	a := passageApp(t, map[string]string{"usage.ts": `function charge(units: number) {
+    ` + calculation + `
+}
+export function settle_account(units: number) {
+    try {
+        // ` + strings.Repeat("padding ", 300) + `
+        send(units);
+    } finally {
+        ` + charge + `
+    }
+}`})
+	var got TaskContextOutput
+	callTaskTool(t, connect(t, a), "get_task_context", map[string]any{
+		"task": "How does settle_account calculate the charge for units?", "evidence": "auto_v1",
+	}, &got)
+	checkBudget(t, got, got.BudgetUsed, 550)
+	if len(got.Symbols) != 2 || !strings.HasPrefix(got.Symbols[0].Excerpt, "finally") ||
+		!strings.Contains(got.Symbols[0].Excerpt, charge) || got.Symbols[0].StartLine != 8 ||
+		!strings.Contains(got.Symbols[1].Snippet, calculation) || len(got.Calls) != 1 || got.Calls[0].Line != 9 {
+		t.Errorf("missing cleanup condition, call or implementation: %+v", got)
+	}
+}

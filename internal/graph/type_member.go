@@ -90,6 +90,15 @@ func (e *Engine) TypeMember(ctx context.Context, worktree string, owners []Searc
 	return best, defs[best.Ref()], nil
 }
 
+func (r *conceptRanker) memberTerms(h SearchResult, def SourceDefinition) (title, all topicWords) {
+	title = r.matching(searchWords(h.Name, 24))
+	all = title
+	for _, s := range def.Statements {
+		all |= r.matching(searchWords(def.Text[s.Start:s.End], 64))
+	}
+	return title, all
+}
+
 // A helper's name can describe the request better than the operation
 // that checks its input. Prefer a short caller when it keeps all the
 // terms visible and adds the requested action or a branch around the
@@ -99,16 +108,8 @@ func (e *Engine) preferLinkedMember(ctx context.Context, wt string, r *conceptRa
 	if len(a.Statements) == 0 || len(b.Statements) == 0 || len(b.Text) > 512 {
 		return false
 	}
-	coverage := func(h SearchResult, def SourceDefinition) (topicWords, topicWords) {
-		title := r.matching(searchWords(h.Name, 24))
-		all := title
-		for _, s := range def.Statements {
-			all |= r.matching(searchWords(def.Text[s.Start:s.End], 64))
-		}
-		return title, all
-	}
-	left, before := coverage(lead, a)
-	right, after := coverage(next, b)
+	left, before := r.memberTerms(lead, a)
+	right, after := r.memberTerms(next, b)
 	if left == 0 || right == 0 || before&^after != 0 || after.count() < 2 {
 		return false
 	}
@@ -132,8 +133,9 @@ func (e *Engine) preferLinkedMember(ctx context.Context, wt string, r *conceptRa
 		// A weaker association can break a ranking tie between two
 		// independently relevant spellings of the same operation. It
 		// cannot establish a call in the reply.
-		if s.Targets[0].Confidence != "high" && !(forward && len(sites) == 1 &&
-			slices.Equal(searchWords(lead.Name, 24), searchWords(next.Name, 24))) {
+		sameOperation := forward && len(sites) == 1 &&
+			slices.Equal(searchWords(lead.Name, 24), searchWords(next.Name, 24))
+		if s.Targets[0].Confidence != "high" && !sameOperation {
 			continue
 		}
 		offset := s.StartByte - body.StartByte

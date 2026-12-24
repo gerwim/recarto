@@ -174,6 +174,7 @@ var nonCallTarget = `
           WHEN 'kotlin' THEN n.kind IN ('interface','class')
           WHEN 'scala' THEN n.kind IN ('interface','class')
           ELSE 1 END)
+     AND (ef.language <> 'java' OR edges.dst_recv='' OR ` + qualifiedTypeSQL("n.qualified_name", "edges", "n.name") + `)
      AND (ef.language <> 'csharp' OR edges.kind NOT IN ('extends','annotates') OR ` + qualifiedTypeSQL("n.qualified_name", "edges", "n.name") + `)
      AND NOT (ef.language = 'python' AND (edges.kind = 'imports' OR (edges.kind = 'extends' AND n.kind <> 'class')))
    ORDER BY

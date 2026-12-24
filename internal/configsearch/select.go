@@ -151,6 +151,15 @@ func (q *Query) score(file []string, row declaration) (support, bool) {
 	if q.wantVersion && row.role == setting {
 		return support{}, false
 	}
+	// A field in an example payload cannot establish a runtime
+	// default. Honor explicit files, keys, versions and examples.
+	if !q.Required && !q.wantVersion && len(q.exact) == 0 && !contains(q.words, "examples") {
+		for part := range strings.SplitSeq(row.scope, ".") {
+			if strings.EqualFold(part, "example") || strings.EqualFold(part, "examples") {
+				return support{}, false
+			}
+		}
+	}
 	key := row.key
 	if row.subject != "" {
 		key = row.subject

@@ -47,7 +47,7 @@ SELECT ed.id, m.id, 0.45, 'ctor'
    AND ` + ctorCallSite + `
    AND ` + pythonTypeFallback + `
    AND m.dispatch <> 'explicit_ctor' AND ` + acceptsSQL("ed.arg_count", "m") + `
-   AND (ef.language <> 'csharp' OR ` + qualifiedTypeSQL("m.qualified_name", "ed", "ed.dst_name") + `)
+   AND (ef.language NOT IN ('csharp','java') OR ` + qualifiedTypeSQL("m.qualified_name", "ed", "ed.dst_name") + `)
    AND NOT EXISTS (SELECT 1 FROM _cand ec0 WHERE ec0.edge_id = ed.id)`
 
 // In languages with explicit construction, only new expressions get
@@ -196,32 +196,33 @@ SELECT rt.edge_id, m.id, 0.5, 'iface'
    AND NOT (rt.local_class AND m.contract <> rt.file_id)`
 }
 
-// A C# call on this, including an implicit this, can use a base method
-// after local and sibling lookup have failed. Explicit base always starts
+// A Java or C# call on this, including an implicit this, can use a base method
+// after local and sibling lookup have failed. An explicit parent call starts
 // in the parent, including inside an override with the same name.
 func inheritedSelfCall(candidates string) string {
-	return `(ed.dst_recv = 'base' OR
+	return `((ef.language='csharp' AND ed.dst_recv='base') OR
+    (ef.language='java' AND ed.dst_recv='super') OR
     (ed.dst_recv IN ('','this') AND NOT EXISTS (
       SELECT 1 FROM ` + candidates + ` ec WHERE ec.edge_id = ed.id)))`
 }
 
-// S2b resolves inherited methods on Python and C# receivers. A bound type
+// S2b resolves inherited methods on Python, Java and C# receivers. A bound type
 // without a direct match can use the nearest declaration in its ancestry.
-// Explicit super().m() and base.M() start one level above the enclosing
+// Explicit super().m(), super.m() and base.M() start above the enclosing
 // class. Python also permits lookup on a class named by the receiver.
 func inheritedReceivers(candidates, source string) string {
 	return `
 INSERT OR IGNORE INTO ` + candidates + `(edge_id, dst_node_id, confidence, method)
 WITH RECURSIVE calls AS MATERIALIZED (
-  SELECT ed.id AS edge_id, ed.dst_name, ed.dst_recv, ed.file_id, ed.start_byte, ed.rooted, ed.arg_count, ef.language
+  SELECT ed.id AS edge_id, ed.dst_name, ed.dst_recv, ed.file_id, ed.start_byte, ed.rooted, ed.arg_count, ef.language, ed.src_node_id
 ` + source + `
    WHERE ef.worktree = ?1 AND ed.kind = 'calls' AND ed.syntax <> 'new'
      AND ((ef.language = 'python' AND (ed.dst_recv GLOB '[A-Z]*' OR ed.dst_recv = 'super()'))
-       OR (ef.language = 'csharp' AND ` + inheritedSelfCall(candidates) + `))
+       OR (ef.language IN ('csharp','java') AND ` + inheritedSelfCall(candidates) + `))
 ), recv AS MATERIALIZED (
   SELECT edge_id, dst_name, file_id, type_name, rooted, arg_count, python_class FROM recv_types rt
    WHERE ef_language = 'python'
-      OR (ef_language = 'csharp' AND NOT EXISTS (SELECT 1 FROM ` + candidates + ` ec WHERE ec.edge_id = rt.edge_id))
+      OR (ef_language IN ('csharp','java') AND NOT EXISTS (SELECT 1 FROM ` + candidates + ` ec WHERE ec.edge_id = rt.edge_id))
   UNION
   SELECT edge_id, dst_name, file_id, dst_recv, rooted, arg_count, NULL FROM calls
    WHERE language = 'python' AND dst_recv GLOB '[A-Z]*'
@@ -250,7 +251,13 @@ var stratInheritedTail = `
       CROSS JOIN owners k ON k.file_id = c.file_id
            AND k.start_byte <= c.start_byte AND c.start_byte < k.end_byte
      WHERE (c.language = 'python' AND c.dst_recv = 'super()')
-        OR (c.language = 'csharp' AND c.dst_recv IN ('base','','this')))
+        OR (c.language = 'csharp' AND c.dst_recv IN ('base','','this'))
+        -- A method declared in an anonymous class inside a method does
+        -- not inherit the enclosing named class's base.
+        OR (c.language = 'java' AND c.dst_recv IN ('super','','this')
+            AND (c.src_node_id=k.id OR EXISTS (
+                SELECT 1 FROM edges cm WHERE cm.kind='contains'
+                 AND cm.dst_node_id=c.src_node_id AND cm.src_node_id=k.id))))
    WHERE innermost = 1
 ), pairs AS MATERIALIZED (
   SELECT DISTINCT type_name, file_id, rooted, python_class,
@@ -273,7 +280,9 @@ var stratInheritedTail = `
     FROM pairs p
     JOIN files pf ON pf.id = p.file_id
     CROSS JOIN nodes t ON t.name = p.leaf AND t.kind IN ('class','record','interface')
-         AND ((p.rooted=0 AND p.leaf = p.type_name) OR t.qualified_name = p.type_name)
+         AND ((p.rooted=0 AND p.leaf = p.type_name) OR t.qualified_name = p.type_name
+              OR (pf.language='java' AND p.rooted=0 AND
+                  substr('.'||t.qualified_name, -length('.'||p.type_name))='.'||p.type_name))
     JOIN files tf ON tf.id = t.file_id AND tf.language = pf.language AND tf.worktree = pf.worktree
    WHERE p.python_class IS NULL AND NOT EXISTS (SELECT 1 FROM local l WHERE l.type_name = p.type_name AND l.file_id = p.file_id AND l.rooted=p.rooted)
 ), anc(root_id, node_id, depth) AS (
@@ -335,6 +344,8 @@ SELECT ed.id, m.id, 0.9, 'static'
 ` + changedCalls + `
        AND ed.kind = 'calls' AND ed.dst_recv <> '' AND ed.syntax NOT IN ('new','member')
        AND ef.language<>'go'
+       AND (ef.language<>'java' OR NOT EXISTS (
+            SELECT 1 FROM recv_types rt WHERE rt.edge_id=ed.id AND rt.type_name<>'dynamic'))
        AND (ef.language<>'python' OR (NOT ` + pythonTypeCall + ` AND NOT EXISTS (
             SELECT 1 FROM module_calls mc WHERE mc.edge_id=ed.id AND ` + moduleReceiverSQL + `)))
   -- Seek on idx_nodes_name_parent, then check the full receiver suffix.
@@ -428,6 +439,7 @@ SELECT edge_id, dst_node_id, CASE WHEN cnt = 1 THEN 0.45 ELSE 0.2 END, 'name' FR
                 AND ed.dst_recv <> 'super()' -- see resolveNameFallback
                 AND ` + pythonTypeFallback + `
                 AND NOT (ef.language = 'csharp' AND ed.dst_recv = 'base')
+                AND NOT (ef.language = 'java' AND ed.dst_recv = 'super')
                 AND (ed.dst_recv <> '' OR ef.language NOT IN ('javascript','typescript','tsx')
                      OR NOT EXISTS (SELECT 1 FROM module_calls mc` + throughReexport + ` WHERE mc.edge_id=ed.id))
                 -- Stop after finding one candidate beyond the cap. The

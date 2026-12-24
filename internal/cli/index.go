@@ -16,9 +16,8 @@ import (
 // Index reconciles the code graph for the current worktree and prints a summary.
 // Progress is reported to stderr (an animated bar on a TTY, periodic plain lines
 // otherwise) so the summary on stdout stays clean and machine-readable.
-// --force bypasses the freshness token and re-runs the secondary-index rebuild
-// plus a full resolve — the explicit heal lever for a store damaged outside
-// Recarto's view (e.g. by an aborted run under an older binary).
+// --force checks content even when file metadata is unchanged, restores
+// missing secondary indexes and re-runs a full resolve.
 func Index(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	wt := a.Git.Worktree
 	prog := newIndexProgress(os.Stderr, isatty.IsTerminal(os.Stderr.Fd()))

@@ -197,12 +197,12 @@ func (s *writeStmts) refreshDocuments(ctx context.Context, pf parsedFile, kept m
 type parserRefresh int
 
 const (
-	webAndSchemaRefresh parserRefresh = 1  // migration 48
+	declarationsRefresh parserRefresh = 1  // migrations 48 and 66
 	loopMacroRefresh    parserRefresh = 2  // migration 51
 	moduleRefresh       parserRefresh = 3  // migrations 54–56 and 65
 	goValueRefresh      parserRefresh = 4  // migration 57
 	receiverRefresh     parserRefresh = 5  // migration 58
-	headerRefresh       parserRefresh = 6  // migration 59
+	headerRefresh       parserRefresh = 6  // migrations 59 and 68
 	reexportRefresh     parserRefresh = 7  // migration 60
 	goMethodRefresh     parserRefresh = 8  // migration 61
 	webBaseRefresh      parserRefresh = 9  // migration 62
@@ -224,11 +224,11 @@ func (reason parserRefresh) needsParse(path string, content []byte) bool {
 	case headerRefresh:
 		return grammar.MayHaveTemplate(content)
 	case loopMacroRefresh:
-		// A store upgrading through v51 and v59 can need both.
-		if strings.HasSuffix(path, ".h") && grammar.MayHaveTemplate(content) {
+		// Upgrading through v51, v59 and v68 can require both.
+		lang, _ := parse.LangForExt(path)
+		if (lang == "cpp" || strings.HasSuffix(path, ".h")) && grammar.MayHaveTemplate(content) {
 			return true
 		}
-		lang, _ := parse.LangForExt(path)
 		return grammar.NeedsLoopRefresh(lang, content)
 	default:
 		return true
@@ -253,7 +253,7 @@ func (reason parserRefresh) affects(result parse.Result, content []byte) bool {
 		// and syntax recovery for a Go file. Only the latter needs new nodes.
 		return result.Language == "go" && grammar.NeedsGoValueRefresh(content)
 	}
-	if reason != webAndSchemaRefresh {
+	if reason != declarationsRefresh {
 		return true
 	}
 	switch result.Language {

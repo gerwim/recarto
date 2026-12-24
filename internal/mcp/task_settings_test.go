@@ -293,3 +293,24 @@ func TestTaskDistinguishesAKeyReferenceFromItsDeclaration(t *testing.T) {
 		}
 	}
 }
+
+func TestTentativeSettingsDeferToCodeForUnrelatedDeclarations(t *testing.T) {
+	a := passageApp(t, map[string]string{
+		"gateway.py":   "def find_backend_port(port):\n    while busy(port):\n        port += 1\n    return port\n\ndef default_send_window(size):\n    return size or 100\n",
+		"package.json": `{"devDependencies":{"@gateway/backend-tools":"^0.2.0"},"scripts":{"backend":"serve"}}`,
+		"app.yaml":     "gateway:\n  backend_port: 8900\n",
+		"openapi.yaml": "responses:\n  example:\n    send_window: 1024\n",
+	})
+	for _, tc := range []struct{ question, symbol string }{
+		{"How does a gateway find a backend port if the port is busy?", "find_backend_port"},
+		{"Where is the default send window chosen?", "default_send_window"},
+	} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: tc.question, Evidence: "auto_v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Matches) != 0 || len(got.Symbols) == 0 || got.Symbols[0].Symbol != tc.symbol {
+			t.Errorf("%s: wrong evidence: %+v", tc.question, got)
+		}
+	}
+}

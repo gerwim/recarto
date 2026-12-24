@@ -233,6 +233,9 @@ func resolveScopedCalls(ctx context.Context, c store.Conn, worktree string, stra
 			return err
 		}
 	}
+	if err := preferJavaOverloads(ctx, c, worktree, nil); err != nil {
+		return err
+	}
 	for _, stmt := range []string{`
 DELETE FROM edge_candidates
  WHERE edge_id IN (SELECT edge_id FROM _resolve_scope)
@@ -453,7 +456,7 @@ SELECT e.src_node_id AS class_id, e.dst_name AS base,
    AND (b.tpath <> COALESCE(tf.path, '') OR b.tname <> COALESCE(t.qualified_name, ''))`); err != nil {
 		return err
 	}
-	// A C# base can be added, removed or replaced while the derived type
+	// A C# or Java base can be added, removed or replaced while the derived type
 	// keeps all of its own methods. Calls typed as it or any descendant
 	// can still change their inherited target. Include removed types by
 	// name even if they no longer have a node.
@@ -465,7 +468,7 @@ SELECT e.src_node_id AS class_id, e.dst_name AS base,
 		if _, err := c.ExecContext(ctx, `
 INSERT INTO _moved(class_id,base,inherit)
  SELECT n.id, '', 1 FROM nodes n JOIN files f ON f.id = n.file_id
-  WHERE f.worktree = ? AND f.language = 'csharp'
+  WHERE f.worktree = ? AND f.language IN ('csharp','java')
     AND n.qualified_name IN (SELECT value FROM json_each(?))
     AND n.kind IN ('class','interface','record')`, worktree, changed); err != nil {
 			return err
@@ -495,6 +498,8 @@ WITH RECURSIVE down(id) AS (
   SELECT DISTINCT n.name FROM down CROSS JOIN nodes n ON n.id = down.id
   UNION SELECT n.qualified_name FROM down CROSS JOIN nodes n ON n.id = down.id
   UNION SELECT value FROM json_each(?)
+  -- A Java receiver can name a nested class without its package.
+  UNION SELECT substr(name, instr(name,'.')+1) FROM types WHERE instr(name,'.')>0
 ), overrides(base, name) AS MATERIALIZED (
   SELECT DISTINCT mv.base, m.name
     FROM _moved mv CROSS JOIN edges cm ON cm.src_node_id = mv.class_id AND cm.kind = 'contains'
@@ -527,7 +532,7 @@ SELECT ed.id FROM files f CROSS JOIN edges ed ON ed.file_id = f.id AND ed.kind =
 UNION
 SELECT ed.id
   FROM down CROSS JOIN nodes k ON k.id = down.id
-  CROSS JOIN edges ed ON ed.file_id = k.file_id AND ed.kind = 'calls' AND ed.dst_recv IN ('super()', 'base', 'this', '') AND ed.syntax <> 'new'
+  CROSS JOIN edges ed ON ed.file_id = k.file_id AND ed.kind = 'calls' AND ed.dst_recv IN ('super()', 'super', 'base', 'this', '') AND ed.syntax <> 'new'
  WHERE k.start_byte <= ed.start_byte AND ed.start_byte < k.end_byte
 UNION
 SELECT ed.id
@@ -845,7 +850,7 @@ SELECT '',n.id,n.signature,'','',1,-1 FROM files f CROSS JOIN nodes n ON n.file_
 		}
 		if !py && s != "" {
 			// Keep the deriving type for interface dispatch and inherited
-			// C# calls so structureChanged can bound the affected edges.
+			// C# and Java calls so structureChanged can bound the affected edges.
 			sig[derivedKey+s+"\x00"+d+"\x00"+m] = struct{}{}
 			continue
 		}

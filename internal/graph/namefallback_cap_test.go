@@ -3,9 +3,44 @@ package graph
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
+
+// Two consecutive calls can have the same eligible targets but different
+// locality preferences. Compare the capped set and all winner fields
+// against the full ordering, including ties on path and start offset.
+func TestNameFallbackLocalityPerCaller(t *testing.T) {
+	const lang = "go"
+	m := &resolveMaps{files: make(map[string]fileInfo), callable: make(map[string][]*resolveNode)}
+	k := fallbackKey{name: "Run", lang: lang, bare: true}
+	paths := []string{"z/c.go", "y.go", "a.go", "a/c.go", "z/d/e.go", "z/b.go", "w/d.go", "y/b.go"}
+	for i := 1; i <= maxFallbackTargets; i++ {
+		path := paths[i%len(paths)]
+		m.files[path] = fileInfo{id: path, lang: lang, path: path}
+		n := &resolveNode{id: fmt.Sprint(100 - i), fileID: path, kind: "function", start: int64(i % 3)}
+		m.callable[k.name] = append(m.callable[k.name], n)
+		matches := k.targets(m)
+		if len(matches) != i {
+			t.Fatalf("got %d eligible, want %d", len(matches), i)
+		}
+		var window [fallbackLimit]denormWinner
+		for _, caller := range []string{"z/d/e.go", "y.go", "unknown/main.go", "w/c.go", "a/c.go"} {
+			want := slices.Clone(matches)
+			for j := range want {
+				want[j].sameFile = want[j].path == caller
+				want[j].sameDir = topDir(want[j].path) == topDir(caller)
+			}
+			sort.Slice(want, func(i, j int) bool { return betterCandidate(want[i], want[j]) })
+			want = want[:min(10, len(want))]
+			if got := nearestTargets(matches, caller, &window); !slices.Equal(got, want) {
+				t.Fatalf("%s with %d targets: got %+v, want %+v", caller, i, got, want)
+			}
+		}
+	}
+}
 
 // TestNameFallbackSkipsHyperCommonNames locks the S5 fan-out cap: a name matching
 // more than 50 callables across the repo is too ambiguous for the name-only

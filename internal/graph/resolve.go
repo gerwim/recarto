@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/store"
@@ -118,6 +117,9 @@ func (e *Engine) Resolve(ctx context.Context, worktree string, prog Progress) er
 		}
 
 		prog.Phase("resolving references (6/8: picking best targets)")
+		if err := preferJavaOverloads(ctx, c, worktree, m); err != nil {
+			return err
+		}
 		if err := applyWinners(ctx, c, m.calls); err != nil {
 			return err
 		}
@@ -321,26 +323,22 @@ func scan(ctx context.Context, c store.Conn, query string, fn func(*sql.Rows) er
 // sort. S1-S4 have already set the winners for the calls they resolved.
 func resolveNameFallback(ctx context.Context, c store.Conn, m *resolveMaps) error {
 	files := m.files
-	stmt, err := c.PrepareContext(ctx,
-		`INSERT OR IGNORE INTO edge_candidates(edge_id, dst_node_id, confidence, method) VALUES (?,?,?,'name')`)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stmt.Close() }() // a statement close frees memory only; the transaction reports write errors
+	var writer fallbackWriter
+	defer writer.close()
 
 	// Count only targets that this call can reach. Filtering once per
 	// distinct spelling and call form bounds work for common method names.
-	eligible := make(map[fallbackKey][]*resolveNode)
-	var cand []denormWinner
+	eligible := make(map[fallbackKey][]denormWinner)
+	var window [fallbackLimit]denormWinner
 	for _, e := range m.calls {
 		// Explicit base calls can bind only through the class hierarchy.
 		if e.winner != nil || e.dstName == "" || e.noGuess || e.imported && e.dstRecv == "" || e.dstRecv == "super()" || e.rooted && e.syntax != "new" ||
-			(e.dstRecv == "base" && files[e.fileID].lang == "csharp") {
+			(e.dstRecv == "base" && files[e.fileID].lang == "csharp") || (e.dstRecv == "super" && files[e.fileID].lang == "java") {
 			continue
 		}
 		ef := files[e.fileID]
 		key := fallbackKey{argCount: e.argCount, lang: ef.lang, name: e.dstName, bare: e.dstRecv == "", syntax: e.syntax, bound: e.bound}
-		if ef.lang == "csharp" && e.syntax == "new" {
+		if (ef.lang == "csharp" || ef.lang == "java") && e.syntax == "new" {
 			key.qualifier, key.rooted = e.dstRecv, e.rooted
 			if m.localConstruction(e) {
 				key.localFile = e.fileID
@@ -357,27 +355,12 @@ func resolveNameFallback(ctx context.Context, c store.Conn, m *resolveMaps) erro
 		if len(matches) == 0 {
 			continue
 		}
-		// Confidence depends on ambiguity before the cap. Use the same
-		// locality order for capped matches and for the final winner.
-		conf := 0.2
-		if len(matches) == 1 {
-			conf = 0.45
+		cand := nearestTargets(matches, ef.path, &window)
+		if err := writer.insert(ctx, c, e.id, cand); err != nil {
+			return err
 		}
-		cand = cand[:0]
-		for _, match := range matches {
-			cand = append(cand, m.candidate(e, match.id, conf))
-		}
-		sort.Slice(cand, func(a, b int) bool {
-			return betterCandidate(cand[a], cand[b])
-		})
-		winner := cand[0] // the slice is reused for the next edge
+		winner := cand[0] // the window is reused for the next edge
 		e.winner = &winner
-		n := min(len(cand), 10)
-		for _, r := range cand[:n] {
-			if _, err := stmt.ExecContext(ctx, e.id, r.dstID, conf); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
@@ -449,7 +432,7 @@ func resolveImplicitConstructors(ctx context.Context, c store.Conn, m *resolveMa
 			if n.dispatch == "explicit_ctor" || !n.accepts(e.argCount) {
 				continue
 			}
-			if lang == "csharp" && !matchesQualified(n.qn, e.dstRecv, e.dstName, e.rooted) {
+			if (lang == "csharp" || lang == "java") && !matchesQualified(n.qn, e.dstRecv, e.dstName, e.rooted) {
 				continue
 			}
 			if !sameLangFamily(lang, m.files[n.fileID].lang) {

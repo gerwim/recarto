@@ -112,7 +112,7 @@ func TestSourceInputStalledRecovery(t *testing.T) {
 	}
 	for i := 4096; i <= 4098; i++ {
 		in.read(i, sitter.Point{})
-		for range maxReadRetries {
+		for range maxRevisitBytes / revisitChunkSize {
 			if got := len(in.read(i-1, sitter.Point{})); got != revisitChunkSize {
 				t.Fatalf("revisit before limit: %d bytes", got)
 			}
@@ -209,5 +209,37 @@ func TestObjectiveCIncompleteString(t *testing.T) {
 	root := tree.RootNode()
 	if root.EndByte() != uint(len(code)) || root.EndPosition().Column != uint(len(code)) || string(src) != code+"!" {
 		t.Fatalf("recovery changed the source or its length: end %v, source %q", root.EndPosition(), src)
+	}
+}
+
+// Error recovery can probe the line ending and then return to the last
+// token many times. Neither read needs a whole revisit chunk.
+func TestSourceInputShortRevisits(t *testing.T) {
+	in := sourceInput{src: make([]byte, 12<<10), furthest: -1}
+	eof := len(in.src)
+	in.read(eof, sitter.Point{})
+	for range maxReadRetries / 2 {
+		in.read(eof, sitter.Point{})
+		if got := len(in.read(eof-1, sitter.Point{})); got != 1 {
+			t.Fatalf("short revisit before byte limit: %d bytes", got)
+		}
+	}
+	in.read(eof, sitter.Point{})
+	if !in.stalled {
+		t.Fatal("unbounded EOF probes")
+	}
+}
+
+func TestSvelteRevisitedLine(t *testing.T) {
+	// Malformed tags on a single line make the lexer alternate between
+	// earlier input and EOF, using less than the full buffer near the end.
+	src := []byte(strings.Repeat("< *", 1800))
+	tree, _, err := Parse("svelte", "draft.svelte", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	if tree.RootNode().EndByte() != uint(len(src)) {
+		t.Fatal("lost the end of the source during error recovery")
 	}
 }

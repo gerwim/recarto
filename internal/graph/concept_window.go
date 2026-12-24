@@ -39,10 +39,6 @@ func (q conceptQuery) conceptHits(ctx context.Context, c store.Conn, worktree, k
 	return textHits(ctx, c, worktree, query, kind, lang, window)
 }
 
-// Choose a filter only for substantial posting lists. These thresholds
-// affect work, never which matches can enter the final window.
-const commonPosting = 4096
-
 type conceptPlan struct {
 	selective, common, paired []string
 	base, single              float64
@@ -58,6 +54,11 @@ func planConcepts(ctx context.Context, c store.Conn, words []string) (conceptPla
 		coalesce((SELECT max(rowid) FROM nodes_fts_stem),0)`).Scan(&first, &last); err != nil {
 		return plan, err
 	}
+	// A posting covering a few percent of a medium index can be worth
+	// narrowing. Bound the threshold on both ends to avoid planning
+	// tiny lists or scoring very long ones. Gaps can raise this estimate,
+	// but only the score bound decides when it is safe to stop early.
+	commonPosting := max(1024, min(4096, last/32))
 	if first <= 0 || last < 4*commonPosting {
 		return plan, nil
 	}

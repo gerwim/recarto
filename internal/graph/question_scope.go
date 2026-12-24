@@ -15,21 +15,22 @@ import (
 // A backend or format named inside a question can distinguish otherwise
 // identical operations. A name is a reason to require support somewhere
 // in the checkout, never a reason to infer that a particular hit uses it.
-func (q conceptQuery) scopeNames() []string {
+// The second result marks ordinary questions eligible for scope checks,
+// including questions without a capitalized name.
+func (q conceptQuery) scopeNames() (names []string, eligible bool) {
 	h := q.hints
 	if !q.question || !processQuestion.MatchString(q.text) || len(q.words) < 3 || q.intent == testSearch ||
 		len(q.files) > 0 || len(h.Files) > 0 || h.WantsTests || h.Definition || h.TypeQuestion() || h.Direction != "" ||
 		len(h.Names) > 0 && !h.topicName {
-		return nil
+		return nil, false
 	}
 
 	// Source word postings omit tests and fixtures, including when a
 	// test mention is too indirect to change the requested search order.
 	if slices.Contains(q.words, "tests") || slices.Contains(q.words, "test") {
-		return nil
+		return nil, false
 	}
 
-	var names []string
 	var ordinary bool
 	for field := range strings.FieldsFuncSeq(q.text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }) {
 		if len(field) > 64 {
@@ -40,7 +41,7 @@ func (q conceptQuery) scopeNames() []string {
 		// Alternatives, exclusions and examples need not be implemented.
 		switch word {
 		case "or", "without", "not", "except", "instead", "like":
-			return nil
+			return nil, false
 		}
 		if raw == word {
 			ordinary = ordinary || slices.Contains(q.words, word)
@@ -52,20 +53,21 @@ func (q conceptQuery) scopeNames() []string {
 		if slices.ContainsFunc(queryWords(raw, maxConceptTerms), func(part string) bool { return slices.Contains(q.words, part) }) {
 			names = append(names, raw)
 			if len(names) == maxConceptTerms {
-				return nil
+				return nil, false
 			}
 		}
 	}
 	// In a title-cased question capital letters do not mark a name.
 	if !ordinary {
-		return nil
+		return nil, false
 	}
-	return names
+	return names, true
 }
 
 func (q conceptQuery) missingScope(ctx context.Context, c store.Conn, wt string, hits []conceptHit) (bool, error) {
 	root := filepath.Base(wt)
-	for _, raw := range q.scopeNames() {
+	names, ordinary := q.scopeNames()
+	for _, raw := range names {
 		name := strings.ToLower(raw)
 		if strings.EqualFold(root, name) || slices.Contains(searchWords(root, 16), name) {
 			continue
@@ -78,10 +80,7 @@ func (q conceptQuery) missingScope(ctx context.Context, c store.Conn, wt string,
 				query += " OR " + sourceWordQuery(part)
 			}
 		}
-		var found bool
-		err := c.QueryRowContext(ctx, `SELECT EXISTS(
-            SELECT 1 FROM source_fts t CROSS JOIN files f ON f.source_rowid=t.rowid
-            WHERE source_fts MATCH ? AND f.worktree=?)`, query, wt).Scan(&found)
+		found, err := sourceTermExists(ctx, c, wt, query)
 		if err != nil {
 			return false, err
 		}
@@ -100,7 +99,77 @@ func (q conceptQuery) missingScope(ctx context.Context, c store.Conn, wt string,
 			return true, nil
 		}
 	}
-	return false, nil
+	if !ordinary || !q.hints.unscoped(q.intent) || len(q.hints.Names) != 0 ||
+		len(q.words) < 5 || len(q.words) == maxConceptTerms || len(hits) < conceptWindow {
+		return false, nil
+	}
+	return q.unrelatedScope(ctx, c, wt, hits)
+}
+
+func sourceTermExists(ctx context.Context, c store.Conn, wt, query string) (bool, error) {
+	var found bool
+	err := c.QueryRowContext(ctx, `SELECT EXISTS(
+            SELECT 1 FROM source_fts t CROSS JOIN files f ON f.source_rowid=t.rowid
+            WHERE source_fts MATCH ? AND f.worktree=?)`, query, wt).Scan(&found)
+	return found, err
+}
+
+// Common verbs and a shared noun can fill the lexical window for a
+// question about an unrelated activity. Allow a paraphrased phrase or
+// a few unmatched words in a detailed question. Only abstain if separate
+// gaps account for at least a quarter of the question's content.
+func (q conceptQuery) unrelatedScope(ctx context.Context, c store.Conn, wt string, hits []conceptHit) (bool, error) {
+	lexical := newConceptRanker(q, nil)
+	minimum := (len(q.words) + 3) / 4
+	missing := topicWords(1<<len(q.words)-1) &^ lexical.matching(searchWords(filepath.Base(wt), 16))
+	for i := range hits {
+		if missing.count() < minimum {
+			return false, nil
+		}
+		h := &hits[i]
+		b := lexical.describe(h)
+		// A question may describe an outcome in unfamiliar words while
+		// naming the operation. Keep a leading compound name when its
+		// documentation independently confirms another topic.
+		if i < questionPage && !h.result.IsTest() && b.nameSupport == 1 &&
+			b.name.count() >= 2 && b.doc&^b.scope != 0 {
+			return false, nil
+		}
+		missing &^= b.scope | b.doc | lexical.matching(strings.Fields(h.declaration))
+	}
+	for i, word := range q.words {
+		if missing.count() < minimum {
+			return false, nil
+		}
+		if missing&(1<<i) == 0 {
+			continue
+		}
+		found, err := sourceTermExists(ctx, c, wt, sourceWordQuery(word))
+		if err != nil {
+			return false, err
+		}
+		if found {
+			missing &^= 1 << i
+		}
+	}
+	// Each bit records one query word. Count the first bit of each run.
+	starts := missing &^ (missing << 1)
+	if starts.count() < 2 || missing.count() < minimum {
+		return false, nil
+	}
+	// A language name or an incomplete posting list makes the apparent
+	// gap inconclusive. Keep the existing ranking in either case.
+	args := []any{wt}
+	for i, word := range q.words {
+		if missing&(1<<i) != 0 {
+			args = append(args, word)
+		}
+	}
+	var uncertain bool
+	err := c.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM files WHERE worktree=?
+		AND (source_rowid IS NULL OR refresh_terms<>0 OR language IN (`+placeholders(len(args)-1)+`)))`, args...).Scan(&uncertain)
+	return !uncertain, err
 }
 
 // Preserve declarations from large files and expanded abbreviations,

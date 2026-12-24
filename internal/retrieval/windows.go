@@ -80,17 +80,35 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 	// no occurrence. Restrict the comparison to controls that fit.
 	var last map[string]int
 	repeats := make([]int, len(spans))
+	var phrases []bool
 	for i, s := range spans {
-		support[i] = m.match(def.Text[s.Start:s.End])
+		text := def.Text[s.Start:s.End]
+		support[i] = m.match(text)
+		// The entire try statement may crowd out the implementation of
+		// a call in its cleanup. Keep the finally keyword and all guards.
+		if index == 0 && links != nil && links[i] != 0 && s.FinallyStart > s.Start && s.FinallyStart < s.End {
+			section := def.Text[s.FinallyStart:s.End]
+			line := s.Line + strings.Count(def.Text[s.Start:s.FinallyStart], "\n")
+			offer(section, s.FinallyStart, line, true, option{coverage: m.match(section), finalizer: true})
+		}
 		executable |= support[i]
+		// Different branches can use the same identifiers. Preserve
+		// the one containing the condition as the user described it
+		// even when a shorter branch would otherwise stand in for it.
+		if index == 0 && c.Origin == Operation && len(text) <= limit && support[i].count() >= 2 && m.phrases.Match(text) {
+			if phrases == nil {
+				phrases = make([]bool, len(spans))
+			}
+			phrases[i] = true
+		}
 		if s.Control && support[i].count() >= 2 && s.End-s.Start <= limit {
 			if last == nil {
 				last = make(map[string]int)
 			}
-			repeats[i] = m.previousControl(last, i+1, def.Text[s.Start:s.End])
+			repeats[i] = m.previousControl(last, i+1, text)
 		}
 	}
-	offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: executable})
+	offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: executable, phrase: phrases != nil})
 	// A short implementation can use none of the question's words
 	// while its adjacent contract explains the exact behavior. Only
 	// include that comment together with the whole leading definition.
@@ -109,11 +127,12 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 		words  coverage
 		calls  uint64
 		reused bool
+		phrase bool
 	}
 	type window struct {
-		start, end, line int
-		mask             coverage
-		control, reused  bool
+		start, end, line        int
+		mask                    coverage
+		control, reused, phrase bool
 	}
 	seen := make(map[facts]int)
 	var best, overflow []window
@@ -133,12 +152,13 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 			before, hadControl := key, control
 			key.words |= support[j]
 			key.reused = key.reused || repeats[j] > i
+			key.phrase = key.phrase || phrases != nil && phrases[j]
 			if links != nil {
 				key.calls |= links[j]
 			}
 			control = control || spans[j].Control && support[j] != 0
 			if i == 0 && j == len(spans)-1 {
-				offer(def.Text[s.Start:end], s.Start, s.Line, true, option{complete: true, coverage: key.words})
+				offer(def.Text[s.Start:end], s.Start, s.Line, true, option{complete: true, coverage: key.words, phrase: key.phrase})
 				continue
 			}
 			// Extending the same window with no new evidence can only
@@ -160,13 +180,13 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 				w = &overflow[m.support(key.words)]
 			}
 			if w.mask == 0 || control && !w.control || control == w.control && end-s.Start < w.end-w.start {
-				*w = window{s.Start, end, s.Line, key.words, control, key.reused}
+				*w = window{s.Start, end, s.Line, key.words, control, key.reused, key.phrase}
 			}
 		}
 	}
 	for _, w := range append(best, overflow...) {
 		if w.mask != 0 {
-			offer(def.Text[w.start:w.end], w.start, w.line, true, option{coverage: w.mask, reused: w.reused})
+			offer(def.Text[w.start:w.end], w.start, w.line, true, option{coverage: w.mask, reused: w.reused, phrase: w.phrase})
 		}
 	}
 	return out

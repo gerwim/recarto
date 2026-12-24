@@ -104,8 +104,16 @@ func Plan(text string) (Query, bool) {
 	// Keep this tentative so an undeclared constant still gets code search.
 	reader := readRE.MatchString(shape)
 	keyHint := key && (config || location && reader)
-	if !q.Required && !keyHint && !(location && (config || pin || packageHint)) {
+	locationHint := location && (config || pin || packageHint)
+	if !q.Required && !keyHint && !locationHint {
 		return Query{}, false
+	}
+	// In a process question, "find" and "check" can describe the
+	// operation itself. Keep explicit names, manifests and pins.
+	if !q.Required && !pin && len(names) == 0 {
+		if _, process := terms.Explanation(text); process {
+			return Query{}, false
+		}
 	}
 	q.wantVersion = q.wantVersion || pin && !key
 	q.Tests, q.Readers = testRE.MatchString(shape), reader

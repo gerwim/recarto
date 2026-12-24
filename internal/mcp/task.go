@@ -301,7 +301,9 @@ func (tools Catalogue) getTaskContext(ctx context.Context, a *app.App, in TaskCo
 	}
 	request := planTask(in, enabled)
 	request.tools = tools
-	rs, err := request.contextRepos(ctx, a)
+	search := in
+	search.Task = request.code
+	rs, matches, searched, err := request.prepareSearch(ctx, a, search)
 	if err != nil {
 		return out, err
 	}
@@ -316,103 +318,130 @@ func (tools Catalogue) getTaskContext(ctx context.Context, a *app.App, in TaskCo
 		return request.literalContext(ctx, a, rs, out, budget)
 	}
 	clues := request.clues
-	search := in
-	search.Task = request.code
-	matches, err := taskMatches(ctx, rs, search, clues)
-	if err != nil {
-		return out, err
+	if !searched {
+		matches, err = taskMatches(ctx, rs, search, clues)
+		if err != nil {
+			return out, err
+		}
 	}
 	request.candidate, err = request.suggestion(ctx, rs, matches)
 	if err != nil {
 		return out, err
 	}
-	more := len(matches) > taskSymbolLimit
+	plan := passagePlan{taskRequest: request, repos: rs, policy: policy, budget: budget}
 	if enabled && passageRequest(matches, clues) && (!policy.adaptive || request.needsSource(matches[0])) {
-		out.Truncated = more
-		plan := passagePlan{taskRequest: request, repos: rs, policy: policy, budget: budget}
+		out.Truncated = len(matches) > taskSymbolLimit
 		return plan.assemble(ctx, a, out, matches)
 	}
-	scope := matches
-	matches = matches[:min(len(matches), taskSymbolLimit)]
-	if !enabled || len(scope) == 0 || scope[0].source != namedTask {
+	return plan.assembleLocations(ctx, a, out, matches, enabled)
+}
+
+// Location responses keep memory scope separate from the visible matches.
+// A named subject can have additional definitions outside the first page.
+type locationPage struct {
+	matches, scope []taskMatch
+	symbols        []TaskSymbol
+	notes          []scopedResult
+	evidence       taskEvidence
+	includeSnippet bool
+	usage          graph.SnippetUsage
+}
+
+func (plan passagePlan) assembleLocations(ctx context.Context, a *app.App, out TaskContextOutput, matches []taskMatch, enabled bool) (TaskContextOutput, error) {
+	page := locationPage{matches: matches[:min(len(matches), taskSymbolLimit)], includeSnippet: plan.in.IncludeSnippet}
+	scope := page.matches
+	if enabled && len(matches) > 0 && matches[0].source == namedTask {
 		scope = matches
 	}
-	scope = locationSubjects(scope)
-	notes, incomplete, err := request.taskMemories(ctx, a, rs, scope)
+	page.scope = locationSubjects(scope)
+	notes, incomplete, err := plan.taskMemories(ctx, a, plan.repos, page.scope)
 	if err != nil {
 		return out, err
 	}
-	if enabled && len(matches) > 0 && policy.needsNarrowing(matches[0], clues) {
+	page.notes = notes
+	if enabled && len(page.matches) > 0 && plan.policy.needsNarrowing(page.matches[0], plan.clues) {
 		// Preserve the narrowing instructions and requested test evidence.
-		in.IncludeSnippet = true
+		page.includeSnippet = true
 	}
-	symbols, partial := taskLocations(ctx, a, matches)
-	var usage graph.SnippetUsage
-	var evidence taskEvidence
-	overview := hasOverview(matches)
-	process := !overview && len(matches) > 0 && matches[0].hit.BehaviorMatch()
-	if overview || process {
-		// A requested body can precede alternatives when no memory
-		// competes for space. Keep the usual interleaving otherwise.
-		bodyAfter := 0
-		if process && in.IncludeSnippet && len(notes) == 0 {
-			bodyAfter = processPrefix(matches)
-		}
-		usage = out.addRankedLocations(ctx, matches, symbols, bodyAfter, budget, tools)
-		if bodyAfter > 0 && len(out.Symbols) >= bodyAfter {
-			in.IncludeSnippet = false
-		}
-		matches = matches[:len(out.Symbols)]
-		symbols = nil
-		evidence = linkedEvidence(matches, clues, overview)
-		if process && !clues.ExcludeTests {
-			tests, incomplete := taskTests(ctx, matches)
-			evidence.tests = tests
-			evidence.more = evidence.more || incomplete
-		}
-	} else {
-		evidence, err = tools.relatedCode(ctx, matches, clues)
-		if err != nil {
-			return out, err
+	var partial bool
+	page.symbols, partial = taskLocations(ctx, a, page.matches)
+	if err := page.collectEvidence(ctx, plan, &out); err != nil {
+		return out, err
+	}
+	if plan.candidate == nil && (enabled || len(plan.clues.Files) != 0) && len(page.matches) == 0 &&
+		(plan.clues.Definition || len(notes) == 0) && page.evidence.note == "" {
+		page.evidence.note = "No supported match in the index."
+		if len(plan.clues.Files) > 0 {
+			page.evidence.note = "No matching definition in the named files."
 		}
 	}
-	if request.candidate == nil && (enabled || len(clues.Files) != 0) && len(matches) == 0 && (clues.Definition || len(notes) == 0) && evidence.note == "" {
-		evidence.note = "No supported match in the index."
-		if len(clues.Files) > 0 {
-			evidence.note = "No matching definition in the named files."
-		}
+	out.Truncated = out.Truncated || len(matches) > taskSymbolLimit || incomplete || partial || page.evidence.more || len(notes) > taskMemoryLimit
+	return page.finish(ctx, plan, out)
+}
+
+func (p *locationPage) collectEvidence(ctx context.Context, plan passagePlan, out *TaskContextOutput) error {
+	overview := hasOverview(p.matches)
+	process := !overview && len(p.matches) > 0 && p.matches[0].hit.BehaviorMatch()
+	if !overview && !process {
+		var err error
+		p.evidence, err = plan.tools.relatedCode(ctx, p.matches, plan.clues)
+		return err
 	}
-	out.Truncated = out.Truncated || more || incomplete || partial || evidence.more || len(notes) > taskMemoryLimit
+	// A requested body can precede alternatives when no memory
+	// competes for space. Keep the usual interleaving otherwise.
+	bodyAfter := 0
+	if process && p.includeSnippet && len(p.notes) == 0 {
+		bodyAfter = processPrefix(p.matches)
+	}
+	p.usage = out.addRankedLocations(ctx, p.matches, p.symbols, bodyAfter, plan.budget, plan.tools)
+	if bodyAfter > 0 && len(out.Symbols) >= bodyAfter {
+		p.includeSnippet = false
+	}
+	p.matches = p.matches[:len(out.Symbols)]
+	p.symbols = nil
+	p.evidence = linkedEvidence(p.matches, plan.clues, overview)
+	if process && !plan.clues.ExcludeTests {
+		tests, incomplete := taskTests(ctx, p.matches)
+		p.evidence.tests = tests
+		p.evidence.more = p.evidence.more || incomplete
+	}
+	return nil
+}
+
+// Interleave independent results and charge only the snippets that fit.
+func (p *locationPage) finish(ctx context.Context, plan passagePlan, out TaskContextOutput) (TaskContextOutput, error) {
+	budget := plan.budget
 	delivered := memoryPage{}
 	for i := 0; i < taskSymbolLimit; i++ {
-		if i < len(symbols) {
-			out.addTaskSymbol(symbols[i], budget)
+		if i < len(p.symbols) {
+			out.addTaskSymbol(p.symbols[i], budget)
 		}
-		out.addTaskCalls(evidence, i, budget)
-		if i < len(notes) && i < taskMemoryLimit {
-			out.addTaskMemory(notes[i], request, scope, budget, delivered)
+		out.addTaskCalls(p.evidence, i, budget)
+		if i < len(p.notes) && i < taskMemoryLimit {
+			out.addTaskMemory(p.notes[i], plan.taskRequest, p.scope, budget, delivered)
 		}
-		if i < len(evidence.tests) && !appendWithin(&out.Tests, evidence.tests[i], &out, &out.BudgetUsed, budget) {
+		if i < len(p.evidence.tests) && !appendWithin(&out.Tests, p.evidence.tests[i], &out, &out.BudgetUsed, budget) {
 			out.Truncated = true
 		}
-		if i == 0 && in.IncludeSnippet && len(out.Symbols) > 0 {
-			if evidence.note != "" && matches[0].ambiguous {
+		if i == 0 && p.includeSnippet && len(out.Symbols) > 0 {
+			if p.evidence.note != "" && p.matches[0].ambiguous {
 				out.Truncated = true
 			} else {
-				usage = out.addTaskSnippet(ctx, matches, budget, tools)
+				p.usage = out.addTaskSnippet(ctx, p.matches, budget, plan.tools)
 			}
 		}
 	}
 	var extra []graph.SnippetUsage
-	if policy.expand == callsOrMembers && len(matches) > 0 && matches[0].ambiguous &&
-		(!policy.adaptive || request.needsSource(matches[0])) {
-		extra, err = request.explainAlternatives(ctx, &out, matches, budget)
+	if plan.policy.expand == callsOrMembers && len(p.matches) > 0 && p.matches[0].ambiguous &&
+		(!plan.policy.adaptive || plan.needsSource(p.matches[0])) {
+		var err error
+		extra, err = plan.explainAlternatives(ctx, &out, p.matches, budget)
 		if err != nil {
 			return TaskContextOutput{}, err
 		}
 	}
-	request.addSuggestion(&out, budget)
-	return out.finish(ctx, budget, delivered, append(extra, usage)...)
+	plan.addSuggestion(&out, budget)
+	return out.finish(ctx, budget, delivered, append(extra, p.usage)...)
 }
 
 // Record only the evidence that survived the final wire budget.

@@ -22,6 +22,10 @@ TAGS := -tags netgo,osusergo
 
 all: linux windows darwin
 
+# Zig sees build.zig in some Go dependencies. Keep its temporary files out
+# of the module cache so that a cross-build still passes go mod verify.
+linux windows darwin: export ZIG_LOCAL_CACHE_DIR ?= $(shell go env GOCACHE)/zig-cc
+
 linux:
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=1 CC="zig cc -target x86_64-linux-musl" \
 		go build $(TAGS) $(LDFLAGS) -o releases/linux-amd64/$(BINARY_NAME) $(PKG)

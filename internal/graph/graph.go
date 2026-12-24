@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/ledger"
@@ -27,6 +28,7 @@ type Engine struct {
 
 	descriptions descriptionCache // bounded code embeddings for question reranking
 	goMethods    goMethodCache
+	searchAfter  atomic.Int64 // pause overlapping Git and search after a concurrent write
 
 	// Background-refresh singleflight (see EnsureFresh): at most one in-flight
 	// reconcile per worktree in this process; failed runs linger for a cooldown.

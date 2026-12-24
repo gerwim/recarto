@@ -1,4 +1,5 @@
 #include "counter.hpp"
+#include "gate.hpp"
 #include "limit.h"
 
 namespace sample { //# def namespace sample

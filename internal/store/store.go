@@ -32,9 +32,10 @@ type Conn interface {
 
 // Store wraps the SQLite connection pool plus an in-process write mutex.
 type Store struct {
-	DB   *sql.DB
-	wmu  sync.Mutex
-	path string
+	DB    *sql.DB
+	wmu   sync.Mutex
+	watch sync.Mutex
+	path  string
 }
 
 // openConfig holds Open's optional behaviour.
@@ -503,7 +504,7 @@ func bulkCacheKB() int {
 	return mb * 1024
 }
 
-// WriteTxBulk is WriteTx with a bulk-write connection profile: a large page cache
+// WriteTxBulk is WriteTxIndex with a bulk-write connection profile: a large page cache
 // (128 MiB, or RECARTO_BULK_CACHE_MB), an in-memory temp store, and foreign-key
 // enforcement OFF for the duration of the transaction. All three are applied to the
 // checked-out connection before BEGIN IMMEDIATE (foreign_keys and temp_store cannot be
@@ -519,22 +520,38 @@ func bulkCacheKB() int {
 // keys off, SQLite performs no such cascade and the store would be left with
 // dangling children.
 func (s *Store) WriteTxBulk(ctx context.Context, fn func(c Conn) error) error {
-	return s.writeTx(ctx, fn, applyBulkProfile)
+	return s.writeTx(ctx, fn, func(ctx context.Context, conn *sql.Conn) (func(), error) {
+		restoreCheckpoints, err := indexCheckpoints(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		restoreBulk, err := applyBulkProfile(ctx, conn)
+		if err != nil {
+			restoreCheckpoints()
+			return nil, err
+		}
+		return func() {
+			restoreBulk()
+			restoreCheckpoints()
+		}, nil
+	})
 }
 
-// WriteTxIndex groups passive WAL checkpoints when loading file batches
-// and rebuilding their indexes. The default 1000-page threshold can force two
+// WriteTxIndex groups passive WAL checkpoints across file batches, index
+// rebuilds, resolution and the final marks. The default threshold can force two
 // syncs on almost every batch, repeatedly copying the same pages back to disk.
 // Keep the usual transaction boundaries, foreign keys and synchronous mode.
 // Reconcile still explicitly checkpoints periodically and on completion.
 func (s *Store) WriteTxIndex(ctx context.Context, fn func(c Conn) error) error {
-	return s.writeTx(ctx, fn, func(ctx context.Context, conn *sql.Conn) (func(), error) {
-		var pageSize int64
-		if err := conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
-			return nil, err
-		}
-		return setConnectionPragma(ctx, conn, "wal_autocheckpoint", (64<<20)/pageSize)
-	})
+	return s.writeTx(ctx, fn, indexCheckpoints)
+}
+
+func indexCheckpoints(ctx context.Context, conn *sql.Conn) (func(), error) {
+	var pageSize int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return nil, err
+	}
+	return setConnectionPragma(ctx, conn, "wal_autocheckpoint", (64<<20)/pageSize)
 }
 
 type writeProfile func(context.Context, *sql.Conn) (restore func(), err error)
