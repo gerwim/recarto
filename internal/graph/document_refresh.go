@@ -101,6 +101,10 @@ func (s *writeStmts) refreshFile(ctx context.Context, c store.Conn, worktree str
 	// Updating source_rowid would also invalidate semantic documents.
 	q := `UPDATE files SET mtime=?,size=?,refresh_terms=0,reparse=0`
 	args := []any{pf.mtime, pf.size}
+	if pf.write&refreshGoMethods != 0 {
+		q += ",go_package=?"
+		args = append(args, pf.graph.module.goPackage)
+	}
 	if pf.write&refreshSource != 0 {
 		id, err := s.writeSource(ctx, pf.graph.source)
 		if err != nil {
@@ -128,7 +132,7 @@ func (s *writeStmts) refreshDeclarations(ctx context.Context, c store.Conn, work
 		worktree, pf.path, pf.hash).Scan(&fileID, &count); err != nil {
 		return err
 	}
-	if pf.write&(refreshSearch|refreshReceivers) != 0 || len(pf.graph.module.exports) > 0 {
+	if pf.write&(refreshSearch|refreshReceivers|refreshGoMethods) != 0 || (pf.write&refreshModules != 0 && len(pf.graph.module.exports) > 0) {
 		kept, err := reuseNodeIDs(ctx, c, fileID, pf.graph)
 		if err != nil {
 			return err
@@ -153,7 +157,15 @@ func (s *writeStmts) refreshDeclarations(ctx context.Context, c store.Conn, work
 		}
 	}
 	if pf.write&refreshModules != 0 {
-		return s.refreshModule(ctx, c, fileID, pf.graph)
+		if err := s.refreshModule(ctx, c, fileID, pf.graph); err != nil {
+			return err
+		}
+	}
+	if pf.write&refreshWebBases != 0 {
+		return s.refreshWebBases(ctx, c, fileID, pf)
+	}
+	if pf.write&refreshGoMethods != 0 {
+		return s.refreshGo(ctx, c, fileID, pf.graph)
 	}
 	return nil
 }
@@ -185,22 +197,37 @@ func (s *writeStmts) refreshDocuments(ctx context.Context, pf parsedFile, kept m
 type parserRefresh int
 
 const (
-	webAndSchemaRefresh parserRefresh = 1 // migration 48
-	loopMacroRefresh    parserRefresh = 2 // migration 51
-	moduleRefresh       parserRefresh = 3 // migrations 54–56
-	goValueRefresh      parserRefresh = 4 // migration 57
-	receiverRefresh     parserRefresh = 5 // migration 58
+	webAndSchemaRefresh parserRefresh = 1  // migration 48
+	loopMacroRefresh    parserRefresh = 2  // migration 51
+	moduleRefresh       parserRefresh = 3  // migrations 54–56 and 65
+	goValueRefresh      parserRefresh = 4  // migration 57
+	receiverRefresh     parserRefresh = 5  // migration 58
+	headerRefresh       parserRefresh = 6  // migration 59
+	reexportRefresh     parserRefresh = 7  // migration 60
+	goMethodRefresh     parserRefresh = 8  // migration 61
+	webBaseRefresh      parserRefresh = 9  // migration 62
+	pythonOrderRefresh  parserRefresh = 10 // migration 64
 )
 
 // An unchanged file can clear the migration flag without extraction,
 // rebuilding its graph or reporting edits if the old parse is unaffected.
 func (reason parserRefresh) needsParse(path string, content []byte) bool {
 	switch reason {
-	case 0:
+	case 0, pythonOrderRefresh:
 		return false
 	case goValueRefresh:
 		return grammar.NeedsGoValueRefresh(content)
+	case reexportRefresh:
+		return parse.MayReexport(content) || parse.MayHaveWebBases(content)
+	case webBaseRefresh:
+		return parse.MayHaveWebBases(content)
+	case headerRefresh:
+		return grammar.MayHaveTemplate(content)
 	case loopMacroRefresh:
+		// A store upgrading through v51 and v59 can need both.
+		if strings.HasSuffix(path, ".h") && grammar.MayHaveTemplate(content) {
+			return true
+		}
 		lang, _ := parse.LangForExt(path)
 		return grammar.NeedsLoopRefresh(lang, content)
 	default:
@@ -209,8 +236,17 @@ func (reason parserRefresh) needsParse(path string, content []byte) bool {
 }
 
 func (reason parserRefresh) affects(result parse.Result, content []byte) bool {
+	if reason == headerRefresh {
+		return result.Language != "c"
+	}
 	if reason == receiverRefresh {
 		return result.Language != "rust"
+	}
+	if reason == reexportRefresh || reason == webBaseRefresh {
+		return false // only binding metadata can change
+	}
+	if reason == goMethodRefresh {
+		return result.Language != "go"
 	}
 	if reason == moduleRefresh {
 		// Upgrading from before v56 can request both binding metadata

@@ -60,6 +60,7 @@ type behaviorEvidence struct {
 	ownerSupport     int         // consecutive query words in the receiver
 	nameSupport      float64     // matched name or fraction of consecutive query pairs in it
 	name, scope, doc topicWords  // name, name with containing scope, attached comment
+	expression       topicWords  // additional terms in a verified single-statement body
 	definition       *conceptHit // unique implementation of this logical symbol
 	bodySignal       int         // preference among peers matching the same subject and action
 	via              topicWords  // additional evidence from resolved calls

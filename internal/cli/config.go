@@ -14,7 +14,7 @@ import (
 
 // initHint asks for a re-run of recarto init, the only writer of the agent
 // instructions: config cannot find every file init wrote.
-const initHint = "Re-run recarto init (same --agent and --scope) to update the agent instructions."
+const initHint = "Re-run recarto init with the same agent, scope and tool options to update the agent instructions."
 
 // hintInit runs change, then prints initHint if it changed the agent
 // instructions that the features in the file at path give.

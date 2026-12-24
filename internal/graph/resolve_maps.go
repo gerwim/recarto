@@ -34,6 +34,7 @@ type callSite struct {
 	previous                string
 	syntax                  string
 	bound, rooted, imported bool
+	noGuess                 bool
 	source                  *resolveNode
 	winner                  *denormWinner
 }

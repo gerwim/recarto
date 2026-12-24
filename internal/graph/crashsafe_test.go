@@ -239,14 +239,18 @@ func TestReconcileIfStaleForce(t *testing.T) {
 // checkpoint, so without a final checkpoint every completed index leaves all
 // of that sitting in the WAL (821MB observed in production).
 func TestReconcileTruncatesWALAfterMutation(t *testing.T) {
-	e := newTestEngine(t)
-	src := crossFileCallSource()
-	if err := e.ReconcileIfStale(context.Background(), "/wt", src, "tok-1"); err != nil {
-		t.Fatal(err)
-	}
-	wal := e.st.Path() + "-wal"
-	if info, err := os.Stat(wal); err == nil && info.Size() != 0 {
-		t.Fatalf("WAL is %d bytes after reconcile, want 0 (truncated)", info.Size())
+	for _, token := range []string{"tok-1", ""} {
+		e := newTestEngine(t)
+		src := crossFileCallSource()
+		if err := e.ReconcileIfStale(t.Context(), "/wt", src, token); err != nil {
+			t.Fatal(err)
+		}
+		wal := e.st.Path() + "-wal"
+		if info, err := os.Stat(wal); err == nil && info.Size() != 0 {
+			t.Errorf("token %q: WAL is %d bytes after reconcile, want 0 (truncated)", token, info.Size())
+		} else if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
 	}
 }
 

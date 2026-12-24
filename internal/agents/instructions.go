@@ -72,7 +72,21 @@ func Instructions(s features.Set) string {
 // its parents if absent), preserving other content. Re-running rewrites only
 // the block.
 func WriteInstructionsBlock(path string, s features.Set) error {
-	block := recartoBlockBegin + "\n" + Instructions(s) + "\n" + recartoBlockEnd + "\n"
+	return writeInstructions(path, Instructions(s))
+}
+
+// WriteInstructions installs only guidance supported by the selected server.
+func (p Paths) WriteInstructions(path string, s features.Set) error {
+	if !p.TaskOnly {
+		return WriteInstructionsBlock(path, s)
+	}
+	return writeInstructions(path, "# Recarto\n\nFor missing repository facts, use the `recarto` MCP server's "+
+		"`get_task_context`. Pass the original question as `task` with `evidence=\"auto_v1\"`. "+
+		"Read or search files only for gaps. Verify claims against the returned evidence.")
+}
+
+func writeInstructions(path, text string) error {
+	block := recartoBlockBegin + "\n" + text + "\n" + recartoBlockEnd + "\n"
 
 	existing, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {

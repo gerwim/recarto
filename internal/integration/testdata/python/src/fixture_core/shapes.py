@@ -48,3 +48,22 @@ def is_large(shape: Shape) -> bool:  ## def function is_large; ref Shape
 
 def total_area(items: list[Shape]) -> float:  ## def function total_area; ref Shape
     return sum(item.area() for item in items)  ## ref area
+
+
+class LabelSource:  ## def class LabelSource
+    def shape_label(self) -> str:  ## def method LabelSource.shape_label
+        return "shape"
+
+
+class PrimaryLabel(LabelSource):  ## def class PrimaryLabel; ref LabelSource; impl PrimaryLabel of LabelSource
+    pass
+
+
+class DefaultLabel:  ## def class DefaultLabel
+    def shape_label(self) -> str:  ## def method DefaultLabel.shape_label
+        return "unnamed"
+
+
+class ShapeView(PrimaryLabel, DefaultLabel):  ## def class ShapeView; ref PrimaryLabel; ref DefaultLabel; impl ShapeView of PrimaryLabel; impl ShapeView of DefaultLabel
+    def title(self) -> str:  ## def method ShapeView.title
+        return self.shape_label()  ## ref shape_label; call ShapeView.title -> LabelSource.shape_label

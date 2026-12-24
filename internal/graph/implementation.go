@@ -88,6 +88,9 @@ func (s sourceRanking) score(h *conceptHit, src []byte, file float64) sourceMatc
 		return sourceMatch{}
 	}
 	h.behavior = b
+	if direct && h.result.form == parse.BodySimple {
+		b.expression = body.words &^ b.scope
+	}
 	if s.semantic != nil {
 		h.result.Score = s.semantic.implementationScore(h, body, file)
 		return sourceMatch{body.words, direct}

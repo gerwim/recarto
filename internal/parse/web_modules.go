@@ -13,15 +13,17 @@ import (
 // are independent pieces of evidence. Resolution checks the file path in
 // the current worktree. Neither stage loads modules or evaluates code.
 type webModule struct {
-	skipped   bindingRanges
-	imports   map[string]webImport
-	functions map[string]webFunction
-	exports   map[string]string
-	changed   map[string]bool
+	skipped     bindingRanges
+	typeExports []string
+	imports     map[string]webImport
+	functions   map[string]webFunction
+	exports     map[string]webExport
+	changed     map[string]bool
 }
 
 type webImport struct {
 	module, name string
+	typeOnly     bool
 	shadowed     bindingRanges
 	at           uint
 }
@@ -31,9 +33,37 @@ type webFunction struct {
 	index int
 }
 
+// An empty module refers to a local binding. An empty name marks an
+// unsupported or duplicate export, which cannot supply a call target.
+type webExport struct{ module, name string }
+
 // Keep a CommonJS value distinct from every ES export. The grammar
 // accepts only identifier names for the ES bindings recorded here.
 const commonJS = "module.exports"
+
+// The grammar accepts identifiers here, so * cannot be confused with a
+// named binding. Only explicit namespace exports supply this marker.
+const webNamespace = "*"
+
+// MayReexport screens unchanged files during the script binding upgrade.
+// Both supported forms have a 'from' clause and an 'export { ... }' or
+// 'export default ...' statement. A comment or non-ASCII separator after
+// the keyword warrants checking the syntax tree as well.
+func MayReexport(src []byte) bool {
+	if !bytes.Contains(src, []byte("from")) {
+		return false
+	}
+	for {
+		_, rest, found := bytes.Cut(src, []byte("export"))
+		if !found {
+			return false
+		}
+		src = bytes.TrimLeft(rest, " \t\r\n\v\f")
+		if len(src) > 0 && (src[0] == '{' || src[0] == '/' || src[0] >= 0x80 || bytes.HasPrefix(src, []byte("default"))) {
+			return true
+		}
+	}
+}
 
 func webImports(root *sitter.Node, src []byte) *webModule {
 	if root.Kind() != "program" || !bytes.Contains(src, []byte("import")) &&
@@ -43,7 +73,7 @@ func webImports(root *sitter.Node, src []byte) *webModule {
 	m := &webModule{
 		imports:   make(map[string]webImport),
 		functions: make(map[string]webFunction),
-		exports:   make(map[string]string),
+		exports:   make(map[string]webExport),
 		changed:   make(map[string]bool),
 	}
 	for i, count := uint(0), root.NamedChildCount(); i < count; i++ {
@@ -67,29 +97,43 @@ func webImports(root *sitter.Node, src []byte) *webModule {
 	return m
 }
 
-func (m *webModule) addImport(src []byte, local, source *sitter.Node, name string) {
-	if local == nil || local.Kind() != "identifier" || source == nil || source.Kind() != "string" {
+func relativeScript(src []byte, source *sitter.Node) string {
+	if source == nil || source.Kind() != "string" {
+		return ""
+	}
+	path := unquoteImport(source.Utf8Text(src))
+	if !(strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../")) || strings.ContainsAny(path, "\\?#%\x00") {
+		return ""
+	}
+	return path
+}
+
+func (m *webModule) addImport(src []byte, local, source *sitter.Node, name string, typeOnly bool) {
+	if local == nil || local.Kind() != "identifier" {
 		return
 	}
 	key := local.Utf8Text(src)
-	path := unquoteImport(source.Utf8Text(src))
+	path := relativeScript(src, source)
 	_, exists := m.imports[key]
-	relative := strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../")
-	if exists || !relative || strings.ContainsAny(path, "\\?#%\x00") {
+	if exists || path == "" {
 		m.changed[key] = true
 		return
 	}
-	m.imports[key] = webImport{module: path, name: name, at: local.StartByte()}
+	m.imports[key] = webImport{module: path, name: name, at: local.StartByte(), typeOnly: typeOnly}
 }
 
 func (m *webModule) importClause(n *sitter.Node, src []byte) {
 	clause := namedChildOfKind(n, "import_clause")
-	if clause == nil || hasChild(n, "type") {
+	if clause == nil {
 		return
 	}
 	source := n.ChildByFieldName("source")
+	typeOnly := hasChild(n, "type")
+	if ns := namedChildOfKind(clause, "namespace_import"); ns != nil {
+		m.addImport(src, namedChildOfKind(ns, "identifier"), source, webNamespace, typeOnly)
+	}
 	if local := namedChildOfKind(clause, "identifier"); local != nil {
-		m.addImport(src, local, source, "default")
+		m.addImport(src, local, source, "default", typeOnly)
 	}
 	names := namedChildOfKind(clause, "named_imports")
 	if names == nil {
@@ -99,41 +143,56 @@ func (m *webModule) importClause(n *sitter.Node, src []byte) {
 		spec := names.NamedChild(i)
 		name := spec.ChildByFieldName("name")
 		// The JavaScript grammar uses a keyword for default, TypeScript an identifier.
-		if name == nil || (name.Kind() != "identifier" && name.Kind() != "default") || hasChild(spec, "type") {
+		if name == nil || (name.Kind() != "identifier" && name.Kind() != "default") {
 			continue
 		}
 		local := spec.ChildByFieldName("alias")
 		if local == nil {
 			local = name
 		}
-		m.addImport(src, local, source, name.Utf8Text(src))
+		m.addImport(src, local, source, name.Utf8Text(src), typeOnly || hasChild(spec, "type"))
 	}
 }
 
 func (m *webModule) export(name, local string) {
+	m.publish(name, webExport{name: local})
+}
+
+func (m *webModule) publish(name string, binding webExport) {
 	if _, seen := m.exports[name]; seen {
-		local = ""
+		binding = webExport{}
 	}
-	m.exports[name] = local
+	m.exports[name] = binding
 }
 
 func (m *webModule) exportClause(n *sitter.Node, src []byte) {
-	if hasChild(n, "type") || n.ChildByFieldName("source") != nil {
+	if hasChild(n, "type") {
 		return
 	}
 	if d := n.ChildByFieldName("declaration"); d != nil {
 		m.declaration(d, src, n)
+		m.exportedType(n, src, "")
 		return
 	}
 	if v := n.ChildByFieldName("value"); v != nil && v.Kind() == "identifier" && hasChild(n, "default") {
 		m.export("default", v.Utf8Text(src))
 		return
 	}
+	if ns := namedChildOfKind(n, "namespace_export"); ns != nil {
+		name := namedChildOfKind(ns, "identifier")
+		module := relativeScript(src, n.ChildByFieldName("source"))
+		if name != nil && module != "" {
+			m.publish(name.Utf8Text(src), webExport{module: module, name: webNamespace})
+		}
+		return
+	}
 	if clause := namedChildOfKind(n, "export_clause"); clause != nil {
+		source := n.ChildByFieldName("source")
+		module := relativeScript(src, source)
 		for i, count := uint(0), clause.NamedChildCount(); i < count; i++ {
 			spec := clause.NamedChild(i)
 			name := spec.ChildByFieldName("name")
-			if name == nil || name.Kind() != "identifier" || hasChild(spec, "type") {
+			if name == nil || (name.Kind() != "identifier" && name.Kind() != "default") || hasChild(spec, "type") {
 				continue
 			}
 			alias := spec.ChildByFieldName("alias")
@@ -141,7 +200,11 @@ func (m *webModule) exportClause(n *sitter.Node, src []byte) {
 				alias = name
 			}
 			if alias.Kind() == "identifier" || alias.Kind() == "default" {
-				m.export(alias.Utf8Text(src), name.Utf8Text(src))
+				binding := webExport{module: module, name: name.Utf8Text(src)}
+				if source != nil && module == "" {
+					binding.name = ""
+				}
+				m.publish(alias.Utf8Text(src), binding)
 			}
 		}
 	}
@@ -186,7 +249,7 @@ func (m *webModule) declaration(n *sitter.Node, src []byte, export *sitter.Node)
 			case "call_expression":
 				callee, args := value.ChildByFieldName("function"), value.ChildByFieldName("arguments")
 				if callee != nil && callee.Kind() == "identifier" && callee.Utf8Text(src) == "require" && args != nil && args.NamedChildCount() == 1 {
-					m.addImport(src, name, args.NamedChild(0), commonJS)
+					m.addImport(src, name, args.NamedChild(0), commonJS, false)
 				}
 			}
 		}
@@ -275,6 +338,7 @@ func (m *webModule) commonJSExport(n *sitter.Node, src []byte) {
 }
 
 func (m *webModule) finish(r *Result) {
+	r.PackageNames = m.typeExports
 	for i, s := range r.Symbols {
 		switch s.Kind {
 		case "function", "class", "enum", "namespace", "binding":
@@ -297,21 +361,35 @@ func (m *webModule) finish(r *Result) {
 	_, moduleImport := m.imports["module"]
 	_, requireImport := m.imports["require"]
 	for _, name := range slices.Sorted(maps.Keys(m.exports)) {
-		local := m.exports[name]
+		binding := m.exports[name]
+		local := binding.name
+		if local == "" {
+			continue
+		}
+		if binding.module != "" {
+			r.Reexports = append(r.Reexports, Reexport{Name: name, Module: binding.module, Target: local})
+			continue
+		}
 		if m.changed[local] || name == commonJS && (m.changed["module"] || moduleImport || len(m.skipped) > 0) {
 			continue
 		}
 		if f, ok := m.functions[local]; ok && f.index >= 0 {
-			r.Exports = append(r.Exports, FunctionExport{Symbol: f.index, Name: name})
+			r.Exports = append(r.Exports, CallableExport{Symbol: f.index, Name: name})
+		} else if imp, ok := m.imports[local]; ok && !imp.typeOnly && name != commonJS && imp.name != commonJS && imp.name != webNamespace && len(m.skipped) == 0 {
+			r.Reexports = append(r.Reexports, Reexport{Name: name, Module: imp.module, Target: imp.name})
 		}
 	}
 	for i := range r.Edges {
 		call := &r.Edges[i]
+		if call.Syntax == "qualified_type" {
+			m.base(r, i)
+			continue
+		}
 		if call.Kind != "calls" || call.Recv != "" || call.Syntax != "" || m.changed[call.DstName] {
 			continue
 		}
 		imp, ok := m.imports[call.DstName]
-		if !ok || imp.name == commonJS && (len(m.skipped) > 0 || requireImport || m.changed["require"] || call.StartByte < imp.at) {
+		if !ok || imp.typeOnly || imp.name == webNamespace || imp.name == commonJS && (len(m.skipped) > 0 || requireImport || m.changed["require"] || call.StartByte < imp.at) {
 			continue
 		}
 		if m.skipped.covers(call.StartByte) || imp.shadowed.covers(call.StartByte) {

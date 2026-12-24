@@ -41,6 +41,10 @@ var (
 	excludeRE      = regexp.MustCompile(`(?i)\b(except|excluding|without|avoid|exclude|instead|ignore|skip|never|not)\b`)
 )
 
+// IsKey recognizes a compound name with the conventional spelling of
+// an environment key. It does not imply a declaration exists.
+func IsKey(name string) bool { return keyRE.MatchString(name) }
+
 // Plan recognizes repository settings independently of code identifiers.
 // A package name or a configuration path can also look like a method.
 func Plan(text string) (Query, bool) {
@@ -66,7 +70,7 @@ func Plan(text string) (Query, bool) {
 			}
 			return " "
 		}
-		if keyRE.MatchString(token) || len(token) > 2 && strings.ContainsAny(strings.TrimPrefix(token, "."), "._-/") {
+		if IsKey(token) || len(token) > 2 && strings.ContainsAny(strings.TrimPrefix(token, "."), "._-/") {
 			names = append(names, token)
 		}
 		return raw
@@ -85,7 +89,7 @@ func Plan(text string) (Query, bool) {
 
 	q.wantVersion = versionRE.MatchString(shape)
 	pin := pinRE.MatchString(shape)
-	key := slices.ContainsFunc(names, keyRE.MatchString)
+	key := slices.ContainsFunc(names, IsKey)
 	location := locationRE.MatchString(shape)
 	config := configRE.MatchString(shape)
 	if !explicit && !key && codeRE.MatchString(shape) && !pin {
@@ -96,11 +100,15 @@ func Plan(text string) (Query, bool) {
 	// Keep ordinary retrieval available on a miss, just as for package
 	// names and CI actions with a possible tag after the name.
 	packageHint := q.wantVersion && (len(names) != 0 || dependencyRE.MatchString(shape))
-	if !q.Required && !(location && (config || pin || packageHint) || key && config) {
+	// A reader question can name a key without mentioning its declaration.
+	// Keep this tentative so an undeclared constant still gets code search.
+	reader := readRE.MatchString(shape)
+	keyHint := key && (config || location && reader)
+	if !q.Required && !keyHint && !(location && (config || pin || packageHint)) {
 		return Query{}, false
 	}
 	q.wantVersion = q.wantVersion || pin && !key
-	q.Tests, q.Readers = testRE.MatchString(shape), readRE.MatchString(shape)
+	q.Tests, q.Readers = testRE.MatchString(shape), reader
 	for _, name := range names {
 		q.exact = append(q.exact, identity(name))
 	}

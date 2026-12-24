@@ -94,29 +94,50 @@ func (c *descriptionCache) remember(item *encodedDescription) {
 }
 
 func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prompt string, hits []*conceptHit, document func(*conceptHit) string) ([]float32, [][]float32) {
+	batch := make([]rankingText, len(hits)+1)
+	batch[0].text = prompt
+	for i, h := range hits {
+		batch[i+1] = rankingText{text: document(h), declaration: true}
+	}
+	v := c.encodeBatch(ctx, model, batch)
+	return v[0], v[1:]
+}
+
+// By default, text is local to this request. Only declaration
+// descriptions are reusable across searches.
+type rankingText struct {
+	text        string
+	declaration bool
+}
+
+// Batch misses together with the question and any live excerpts,
+// preserving input order even if only some descriptions are cached.
+func (c *descriptionCache) encodeBatch(ctx context.Context, model *minilm.Model, batch []rankingText) [][]float32 {
 	type missing struct {
 		index int
 		key   [sha256.Size]byte
 	}
-	docs := make([][]float32, len(hits))
-	inputs := []string{prompt}
-	var pending []missing
-	for i, h := range hits {
-		text := document(h)
-		key := sha256.Sum256([]byte(text))
-		if v := c.lookup(key); v != nil {
-			docs[i] = v
-			continue
+	result := make([][]float32, len(batch))
+	inputs := make([]string, 0, len(batch))
+	pending := make([]missing, 0, len(batch))
+	for i, item := range batch {
+		m := missing{index: i}
+		if item.declaration && c != nil {
+			m.key = sha256.Sum256([]byte(item.text))
+			if v := c.lookup(m.key); v != nil {
+				result[i] = v
+				continue
+			}
 		}
-		inputs = append(inputs, text)
-		pending = append(pending, missing{i, key})
+		inputs = append(inputs, item.text)
+		pending = append(pending, m)
 	}
-	v := model.EmbedBatch(ctx, inputs)
-	for i, item := range pending {
-		if vec := v[i+1]; vec != nil {
-			docs[item.index] = vec
-			c.remember(&encodedDescription{item.key, vec})
+	for i, v := range model.EmbedBatch(ctx, inputs) {
+		m := pending[i]
+		result[m.index] = v
+		if v != nil && c != nil && batch[m.index].declaration {
+			c.remember(&encodedDescription{m.key, v})
 		}
 	}
-	return v[0], docs
+	return result
 }

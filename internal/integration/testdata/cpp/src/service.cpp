@@ -1,4 +1,5 @@
 #include "counter.hpp"
+#include "limit.h"
 
 namespace sample { //# def namespace sample
 int total(const Counter<int>& counter) { //# def function sample.total; ref Counter
@@ -8,5 +9,6 @@ int total(const Counter<int>& counter) { //# def function sample.total; ref Coun
 
 int main() { //# def function main
     sample::Count counter; //# ref sample; ref Count
-    return sample::total(counter) == 3 ? 0 : 1; //# ref sample; ref total; call main -> sample.total
+    int count = sample::total(counter); //# ref sample; ref total; call main -> sample.total
+    return lower_bound_value(count) == 3 ? 0 : 1; //# ref lower_bound_value; call main -> lower_bound_value
 }

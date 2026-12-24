@@ -12,7 +12,7 @@ import (
 
 // Body matches are useful for locating an implementation. Usage questions
 // ("How do I ...?") and explicit navigation retain the API ranking.
-var implementationLead = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:where|what|when)\s+`)
+var implementationLead = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:where|what|when|why)\s+`)
 
 type sourcePolicy uint8
 
@@ -120,6 +120,9 @@ func (e *Engine) expandConcept(ctx context.Context, wt, lang string, r *conceptR
 		}
 	}
 	docs := recall.selected
+	if plan.documents {
+		traceSearch(ctx, "confirmed", docs)
+	}
 	// A confirmed description already answers a fallback lookup.
 	// Retain the source comparison for implementation questions.
 	if plan.policy == confirmedLocations && !plan.calls && len(docs) > 0 {
@@ -139,6 +142,7 @@ func (e *Engine) expandConcept(ctx context.Context, wt, lang string, r *conceptR
 		return nil, err
 	}
 	ranked = addSemantic(ranked, docs)
+	traceSearch(ctx, "merged", ranked)
 	if plan.calls {
 		ranked, err = e.reviewNeighbors(ctx, &checkout, r, ranked)
 		if err != nil {
@@ -159,13 +163,14 @@ func (e *Engine) addSourceEvidence(ctx context.Context, checkout *sourceCheckout
 	ranking := r.sourceRanking(policy, len(ranked) > 0)
 	if plan.passages && ranking.semantic != nil {
 		if model := minilm.Default(); model != nil {
-			ranking.passages = &passageWindow{model: model, unanchored: len(ranked) == 0}
+			ranking.passages = &passageWindow{model: model, descriptions: &e.descriptions, unanchored: len(ranked) == 0}
 		}
 	}
 	if policy == confirmedLocations && ranking.passages == nil {
 		return ranked, nil
 	}
 	extra, err := e.sourceHits(ctx, checkout, lang, ranking)
+	traceSearch(ctx, "source", extra)
 	if err != nil || len(extra) == 0 {
 		return ranked, err
 	}
@@ -270,6 +275,7 @@ func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion)
 		known[navigationKey(h.result)] = h
 		h.result.Score = 1 / (order.offset + float64(i))
 	}
+	var implementation *conceptHit
 	for i := range source {
 		h := &source[i]
 		boost := order.weight / (order.offset + float64(i))
@@ -277,6 +283,12 @@ func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion)
 		if present := known[key]; present != nil {
 			if sameSource(present, h) {
 				present.result.Score += boost
+				if present.behavior != nil && h.behavior != nil {
+					present.behavior.expression = h.behavior.expression
+				}
+				if i == 0 && present.priority == 0 {
+					implementation = present
+				}
 			}
 			continue
 		}
@@ -299,6 +311,16 @@ func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion)
 		slices.SortStableFunc(lexical[2:head], compareConcepts)
 	}
 	slices.SortStableFunc(lexical[head:], compareConcepts)
+	// A full page of near ties can hide even the best verified body.
+	// Allow one place for an independently ranked declaration in a
+	// leading file if its fused score beats the last visible result.
+	if head >= questionPage && implementation != nil &&
+		implementation.result.Score > lexical[questionPage-1].result.Score &&
+		(implementation.result.Path == lexical[0].result.Path || implementation.result.Path == lexical[1].result.Path) {
+		if at := slices.Index(lexical, implementation); at >= questionPage {
+			moveHit(lexical, at, questionPage-1)
+		}
+	}
 	if head > 0 {
 		scoreByPosition(lexical)
 	}

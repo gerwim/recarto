@@ -22,6 +22,18 @@ func (r taskRequest) needsSource(lead taskMatch) bool {
 	if r.clues.Definition {
 		return sourceCommand.MatchString(r.code)
 	}
+	if lead.source == namedTask {
+		// A concrete edit needs the existing implementation. Keep generic
+		// change descriptions and navigation requests on the location path.
+		if edit := editCommand.FindStringSubmatch(r.code); edit != nil && lead.hit.MatchesName(edit[1]) {
+			return true
+		}
+		// "Where does X go if ...?" asks for the result of a branch.
+		// Preserve simple locations, caller lookups and definitions.
+		if r.clues.Direction == "" && destinationQuestion.MatchString(r.code) {
+			return true
+		}
+	}
 	if lead.hit.BehaviorMatch() || r.history || sourceQuestion.MatchString(r.code) || sourceCommand.MatchString(r.code) {
 		return true
 	}
@@ -29,8 +41,10 @@ func (r taskRequest) needsSource(lead taskMatch) bool {
 	return strings.Contains(r.code, "?") && !locationQuestion.MatchString(r.code)
 }
 
+var editCommand = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:change|update|modify|fix|refactor)\s+\x60?([\pL\pN_]+(?:(?:\.|::)[\pL\pN_]+)*)`)
 var sourceCommand = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:show|print|give|read)(?: me)? (?:the )?(?:source|code|implementation|body|definition)\b`)
 var locationQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:where|who|locate|find|list)\b`)
+var destinationQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `where (?:does|do|will|would)\b.*\b(?:when|if|and (?:what|how))\b`)
 
 // Ranked alternatives are navigation aids. Only a call in the
 // delivered source can turn one of them into a connected step.

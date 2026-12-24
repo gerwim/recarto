@@ -53,12 +53,12 @@ def wrapped():
 	}
 	var exported []string
 	for _, x := range got.Exports {
-		if s := got.Symbols[x.Symbol]; s.Kind != "function" || s.Name != x.Name {
-			t.Fatalf("non-function export %v", s)
+		if s := got.Symbols[x.Symbol]; (s.Kind != "function" && s.Kind != "class") || s.Name != x.Name {
+			t.Fatalf("non-callable export %v", s)
 		}
 		exported = append(exported, x.Name)
 	}
-	if !slices.Equal(exported, []string{"start", "param", "assign", "attempt"}) {
+	if !slices.Equal(exported, []string{"start", "param", "assign", "Tool", "attempt"}) {
 		t.Errorf("exports %v", exported)
 	}
 }
@@ -122,5 +122,82 @@ func TestPythonModuleRequiresUnconditionalImports(t *testing.T) {
 				t.Errorf("%q: exported rebound function", src)
 			}
 		}
+	}
+}
+
+func TestPythonTypeImports(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	const direct = "from .cache import Session as Client\n"
+	const call = "def run():\n    client = Client()\n    return client.send()\n"
+	for _, tt := range []struct {
+		src string
+		ok  bool
+	}{
+		{direct + call, true},
+		{direct + "def apply(c: Client): return c.send()\n" + call, true},
+		{call + direct, false},
+		{direct + "def run(Client):\n    client = Client()\n", false},
+		{direct + "def f():\n    client = other.Client()\n" + call, false},
+		{direct + "def f(c: other.Client): return c.send()\n" + call, false},
+		{direct + "Client = other.Session\n" + call, false},
+		{direct + "from other import *\n" + call, false},
+		{"if ready:\n    " + direct + call, false},
+		{direct + "class Client: pass\n" + call, false},
+		{direct + "from other import Client\n" + call, false},
+	} {
+		got, err := r.ParseFile("python", "pkg/main.py", []byte(tt.src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []ImportedType
+		if tt.ok {
+			want = []ImportedType{{Local: "Client", Module: "pkg.cache", Name: "Session"}}
+		}
+		if !slices.Equal(got.ImportedTypes, want) {
+			t.Errorf("%q: types %v, want %v", tt.src, got.ImportedTypes, want)
+		}
+	}
+}
+
+func TestPythonModuleLocalClass(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	const src = `from lib import Session
+
+def run():
+    return Session()
+
+def local():
+    class Session: pass
+    return Session()
+`
+	got, err := r.ParseFile("python", "app.py", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Imported) != 1 || got.Imported[0].Name != "Session" || got.Edges[got.Imported[0].Edge].Line != 4 {
+		t.Errorf("wrong class import: %+v", got.Imported)
+	}
+}
+
+func TestPythonImportedReceiverBody(t *testing.T) {
+	parse := pythonParser(t)
+	var hashes []string
+	for _, body := range []string{"item.read()", "item.read()  # current value", "item.write()"} {
+		result := parse("from store import Item\ndef run():\n    item = Item()\n    return " + body + "\n")
+		if len(result.Symbols) != 1 || len(result.ImportedTypes) != 1 || result.ImportedTypes[0].Name != "Item" {
+			t.Fatalf("missing method or type: %+v", result)
+		}
+		hashes = append(hashes, result.Symbols[0].BodyHash)
+	}
+	if hashes[0] != hashes[1] || hashes[1] == hashes[2] {
+		t.Errorf("comment and call hashes %v", hashes)
 	}
 }

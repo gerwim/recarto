@@ -14,9 +14,10 @@ import (
 const maxPassages = 16
 
 type passageWindow struct {
-	model      *minilm.Model
-	unanchored bool
-	top        []passage
+	model        *minilm.Model
+	descriptions *descriptionCache
+	unanchored   bool
+	top          []passage
 }
 
 type passage struct {
@@ -64,8 +65,10 @@ func (w *passageWindow) rank(ctx context.Context, r *conceptRanker, direct []con
 	if len(w.top) == 0 || w.strongLead() {
 		return direct, nil
 	}
+	traceSearch(ctx, "compared", w.top)
 	query := r.centroid()
-	texts := []string{strings.Join(r.query.words, " ")}
+	batch := make([]rankingText, 1, 1+2*len(w.top))
+	batch[0].text = strings.Join(r.query.words, " ")
 	for i := range w.top {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -73,11 +76,13 @@ func (w *passageWindow) rank(ctx context.Context, r *conceptRanker, direct []con
 		p := &w.top[i]
 		name := strings.Join(searchWords(p.hit.result.QualifiedName, 16), " ")
 		segment := r.bestSegment(query, p.body)
-		texts = append(texts, passageText(name, p.hit.documentation), passageText(name, segment))
+		batch = append(batch,
+			rankingText{text: passageText(name, p.hit.documentation), declaration: true},
+			rankingText{text: passageText(name, segment)})
 	}
-	// Unlike declaration vectors, these excerpts of live source are
-	// never cached beyond this request.
-	vec := w.model.EmbedBatch(ctx, texts)
+	// The name and its preceding comment are query-independent. Body
+	// segments and the prompt are never cached beyond this request.
+	vec := w.descriptions.encodeBatch(ctx, w.model, batch)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

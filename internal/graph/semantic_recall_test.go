@@ -2,6 +2,8 @@ package graph
 
 import (
 	"testing"
+
+	"github.com/gerwim/recarto/internal/parse"
 )
 
 func TestSemanticRecallFindsParaphrasedOperations(t *testing.T) {
@@ -73,6 +75,45 @@ func TestSemanticPlacementPreservesGraphEvidence(t *testing.T) {
 	got := addSemantic([]*conceptHit{a, b, c, d}, []conceptHit{stale, *hit("d"), *a})
 	if len(got) != 4 || got[0] != a || got[1] != b || got[2] != d || got[2].behavior.scope != 3 || got[3] != c {
 		t.Fatalf("lost or moved a definition: %v", got)
+	}
+}
+
+func TestSemanticPlacementKeepsAnImplementationOverARepeatedDeclaration(t *testing.T) {
+	method := func(owner, name string) *conceptHit {
+		id := owner + "." + name
+		return &conceptHit{result: SearchResult{Path: "wire.ts", Kind: "method", Name: name,
+			QualifiedName: id, NodeID: id, fileHash: "v1", form: parse.BodyCompound}}
+	}
+	first := method("Reader", "decode")
+	other := method("Archive", "decode")
+	other.result.Path = "archive.ts"
+	last := method("Reply", "unpack")
+	page := []*conceptHit{first, other, method("Parser", "parse"), method("Codec", "finish"), last}
+	for _, tc := range []struct {
+		name string
+		edit func(*SearchResult)
+		keep bool
+	}{
+		{"declaration", func(*SearchResult) {}, true},
+		{"concrete", func(r *SearchResult) { r.form = parse.BodySimple }, false},
+		{"other file", func(r *SearchResult) { r.Path = "input.ts" }, false},
+		{"other revision", func(r *SearchResult) { r.fileHash = "v2" }, false},
+		{"other kind", func(r *SearchResult) { r.Kind = "function" }, false},
+		{"other method", func(r *SearchResult) { r.Name = "consume" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contract := method("Decoder", "decode")
+			contract.result.form = parse.BodyUnknown
+			tc.edit(&contract.result)
+			got := addSemantic(append([]*conceptHit(nil), page...), []conceptHit{*first, *other, *contract})
+			if len(got) != 6 || got[0] != first || got[1] != other {
+				t.Fatal("lost a candidate or moved a leading method")
+			}
+			if tc.keep && (got[4] != last || got[5].result.NodeID != contract.result.NodeID) ||
+				!tc.keep && got[2].result.NodeID != contract.result.NodeID {
+				t.Fatalf("unexpected placement of %s, last visible is %s", tc.name, got[4].result.NodeID)
+			}
+		})
 	}
 }
 

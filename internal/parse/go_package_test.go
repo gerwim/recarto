@@ -135,3 +135,60 @@ func after(){ first() }
 		t.Errorf("bindings %+v", got.Bindings)
 	}
 }
+
+func TestGoReceiverMetadata(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	src := `package p
+type Local struct{}
+type Part struct { *Local; Alias, ID int; Fetch func() }
+type Public interface {Reader; Name() string}
+type Conflict struct { Local; Other }
+type Unknown struct { ext.Local }
+func Open() (a, b *Local, c ext.Local) { panic(0) }
+func Lookup[T any](t T) T { return t }
+type Holder[T any] struct{ box T }
+func (h *Holder[T]) Get() T {return h.box}
+func Read(x *ext.Local) {
+	first, _, last := Open()
+	first.Fetch()
+	last.Fetch()
+	x.Fetch()
+}
+`
+	res, err := r.ParseFile("go", "client.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatch := map[string]string{"Part": "embed,Local,Alias,ID,Fetch,", "Public": "embed,Reader,", "Unknown": "", "Conflict": ""}
+	results := map[string]string{"Open": "Local,Local,", "Lookup": "", "Get": ""}
+	for _, s := range res.Symbols {
+		if want, ok := dispatch[s.Name]; ok {
+			if s.Dispatch != want {
+				t.Errorf("%s dispatch %q, want %q", s.Name, s.Dispatch, want)
+			}
+			delete(dispatch, s.Name)
+		}
+		if want, ok := results[s.Name]; ok {
+			if s.ResultType.Name != want {
+				t.Errorf("%s result %q, want %q", s.Name, s.ResultType.Name, want)
+			}
+			delete(results, s.Name)
+		}
+	}
+	if len(dispatch)+len(results) != 0 {
+		t.Errorf("missing symbols: %v, %v", dispatch, results)
+	}
+	if len(res.Results) != 3 || res.Results[0].Index != 0 || res.Results[2].Index != 2 || res.Results[2].Count != 3 {
+		t.Errorf("result uses: %v", res.Results)
+	}
+	if !slices.ContainsFunc(res.Bindings, func(b TypeBinding) bool { return b.Name == "x" && b.TypeName == "ext.Local" }) {
+		t.Errorf("lost qualifier: %v", res.Bindings)
+	}
+	if slices.ContainsFunc(res.Bindings, func(b TypeBinding) bool { return b.Name == "t" && b.TypeName == "T" }) {
+		t.Errorf("named generic parameter became a package type: %v", res.Bindings)
+	}
+}

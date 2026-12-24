@@ -7,25 +7,6 @@ import (
 	"math"
 )
 
-func (n *norm) apply(x []float32, residual []float32) {
-	for i, v := range residual {
-		x[i] += v
-	}
-	for i := 0; i < len(x); i += Dim {
-		row := x[i : i+Dim]
-		var sum, square float64
-		for _, v := range row {
-			sum += float64(v)
-			square += float64(v) * float64(v)
-		}
-		mean := sum / Dim
-		inv := float32(1 / math.Sqrt(square/Dim-mean*mean+1e-12))
-		for j, v := range row {
-			row[j] = (v-float32(mean))*inv*n.scale[j] + n.bias[j]
-		}
-	}
-}
-
 type workspace struct {
 	hidden, temp [limit * Dim]float32
 	expanded     [limit * inner]float32
@@ -45,18 +26,6 @@ var geluTable = func() [12*geluResolution + 1]float32 {
 	}
 	return t
 }()
-
-func gelu(v []float32) {
-	for i, x := range v {
-		p := x*geluResolution + 6*geluResolution
-		j := int(p)
-		if uint(j) < uint(len(geluTable)-1) {
-			v[i] = geluTable[j] + (p-float32(j))*(geluTable[j+1]-geluTable[j])
-		} else {
-			v[i] = max(x, 0)
-		}
-	}
-}
 
 func (m *Model) encode(ctx context.Context, w *workspace, ids []int32) []float32 {
 	n := len(ids)

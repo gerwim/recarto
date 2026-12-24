@@ -113,7 +113,9 @@ func resolveStatic(ctx context.Context, c store.Conn, m *resolveMaps) error {
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, e := range m.calls {
-		if e.imported || e.syntax == "new" || e.syntax == "member" || e.dstRecv == "" {
+		// In Go a selector on an identifier is commonly a package or
+		// value, even if a type elsewhere happens to share its spelling.
+		if e.imported || e.syntax == "new" || e.syntax == "member" || e.dstRecv == "" || m.files[e.fileID].lang == "go" {
 			continue
 		}
 		parent := e.dstRecv[strings.LastIndexByte(e.dstRecv, '.')+1:]

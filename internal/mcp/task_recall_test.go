@@ -138,7 +138,7 @@ func TestTaskMemoryTransfer(t *testing.T) {
 func TestTaskMemoryImplementationPairs(t *testing.T) {
 	a, cases := memoryTaskFixture(t, "agent_memory_implementations.tsv")
 	got := evaluateTaskMemories(t, a, cases)
-	if got.positive != 28 || got.nearby != 28 || got.first < 22 || got.found < 23 || got.withheld < 4 {
+	if got.positive != 28 || got.nearby != 28 || got.first < 23 || got.found != got.positive || got.withheld < 18 {
 		t.Errorf("implementation note quality regressed: %+v", got)
 	}
 }
@@ -149,8 +149,38 @@ func TestTaskMemoryImplementationPairs(t *testing.T) {
 func TestTaskMemoryNeighbors(t *testing.T) {
 	a, cases := memoryTaskFixture(t, "agent_memory_neighbors.tsv")
 	got := evaluateTaskMemories(t, a, cases)
-	if got.positive != 24 || got.nearby != 24 || got.found != got.positive {
-		t.Fatalf("a recorded fact was lost from the memory pairs: %+v", got)
+	if got.positive != 24 || got.nearby != 24 || got.found != got.positive || got.withheld < 11 {
+		t.Fatalf("policy note quality regressed: %+v", got)
+	}
+}
+
+// Short answers may give a value without naming the field. A duration
+// can end at an event, a limit can be absent, and a count can be relative.
+func TestTaskMemoryDetail(t *testing.T) {
+	a, cases := memoryTaskFixture(t, "agent_memory_detail.tsv")
+	got := evaluateTaskMemories(t, a, cases)
+	if got.positive != 20 || got.nearby != 20 || got.found != got.positive || got.withheld < 8 {
+		t.Fatalf("detail note quality regressed: %+v", got)
+	}
+}
+
+// These are regression checks after the first independent run. The two
+// fixtures mix implicit field values and closely related technical notes.
+func TestTaskMemoryMorePairs(t *testing.T) {
+	for _, tc := range []struct {
+		file               string
+		pairs, hits, empty int
+	}{
+		{"agent_memory_fields.tsv", 24, 24, 11},
+		{"agent_memory_technical.tsv", 20, 19, 9},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			a, cases := memoryTaskFixture(t, tc.file)
+			got := evaluateTaskMemories(t, a, cases)
+			if got.positive != tc.pairs || got.nearby != tc.pairs || got.found < tc.hits || got.withheld < tc.empty {
+				t.Errorf("paired task memory quality regressed: %+v", got)
+			}
+		})
 	}
 }
 
@@ -268,6 +298,50 @@ func TestTaskMemoryEvidence(t *testing.T) {
 	got := focusTaskMemories(ranked)
 	if len(got) != 3 || got[0].Record.ID != "1" || got[1].Record.ID != "2" || got[2].Record.ID != "4" {
 		t.Fatalf("unexpected focused results: %+v", got)
+	}
+}
+
+func TestTaskMemoryIndependentDetail(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "1")
+	t.Setenv("RECARTO_RECALL_FLOOR", "1")
+	e := newTestApp(t, "main").Engine
+	other := newTestApp(t, "other").Engine
+	const question = "What happens to cached images when a user changes their password?"
+	for _, tc := range []struct {
+		name   string
+		modify func(*scopedResult)
+	}{
+		{"complementary", nil},
+		{"different repository", func(r *scopedResult) { r.engine = other }},
+		{"different scope", func(r *scopedResult) { r.scope = scopeWorkspace }},
+		{"different branch", func(r *scopedResult) { r.Record.Branch = "elsewhere" }},
+		{"disputed", func(r *scopedResult) { r.Record.ActiveDisputeCount = 1 }},
+		{"pinned", func(r *scopedResult) { r.Record.Pinned = true }},
+		{"too weak", func(r *scopedResult) { r.Signals["semantic"] = .1 }},
+		{"same information", func(r *scopedResult) {
+			r.Record.Title = "Cached images"
+			r.Record.Body = "Keep cached images in a private folder."
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			note := func(title, body string, score float64) scopedResult {
+				return scopedResult{engine: e, RecallResult: memory.RecallResult{
+					Record:  &memory.Record{Kind: memory.KindLearning, Title: title, Body: body},
+					Signals: map[string]float64{"semantic": score},
+				}}
+			}
+			first := note("Cached images", "Keep cached images in a private folder.", .6)
+			second := note("Password changes", "When a user changes their password, purge all local data.", .36)
+			want := 2
+			if tc.modify != nil {
+				tc.modify(&second)
+				want = 1
+			}
+			got := focusTaskQuestion([]scopedResult{first, second}, question)
+			if len(got) != want || got[0].Record != first.Record {
+				t.Errorf("got %d notes, want %d with the original match first", len(got), want)
+			}
+		})
 	}
 }
 

@@ -354,3 +354,37 @@ func TestParsePythonModules(t *testing.T) {
 		}
 	}
 }
+
+func TestPythonBaseOrder(t *testing.T) {
+	parse := pythonParser(t)
+	var hashes []string
+	for i, src := range []string{
+		"class Entry(Primary, cache.Backup): pass",
+		"class Entry(Primary,\n    # fallback\n    cache.Backup): pass",
+		"class Entry(cache.Backup, Primary): pass",
+	} {
+		result := parse(src)
+		var names []string
+		var previous uint
+		for _, e := range result.Edges {
+			if e.Kind == "extends" {
+				if e.StartByte <= previous {
+					t.Fatalf("base order lost: %v", result.Edges)
+				}
+				previous = e.StartByte
+				names = append(names, e.DstName)
+			}
+		}
+		want := []string{"Primary", "Backup"}
+		if i == 2 {
+			slices.Reverse(want)
+		}
+		if !slices.Equal(names, want) || len(result.Symbols) != 1 {
+			t.Fatalf("%q: got %v, want %v", src, names, want)
+		}
+		hashes = append(hashes, result.Symbols[0].BodyHash)
+	}
+	if hashes[0] != hashes[1] || hashes[0] == hashes[2] {
+		t.Errorf("only changing base order should affect body hashes: %v", hashes)
+	}
+}

@@ -64,7 +64,7 @@ func TestGraphWipeRollsBackWithItsMigration(t *testing.T) {
 	schema := SchemaSnapshot(t, st.DB)
 
 	errBoom := errors.New("force migration rollback")
-	list := append(slices.Clone(migrations), migration{run: func(ctx context.Context, c Conn) error {
+	list := append(slices.Clone(migrations[:]), migration{run: func(ctx context.Context, c Conn) error {
 		if err := wipeCodeGraph(ctx, c); err != nil {
 			t.Errorf("wipeCodeGraph: %v", err)
 			return err

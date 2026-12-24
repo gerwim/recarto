@@ -14,11 +14,11 @@ import (
 func (r taskRequest) literalContext(ctx context.Context, a *app.App, repos []repoState, out TaskContextOutput, budget int) (TaskContextOutput, error) {
 	var hint string
 	if len(repos) != 1 {
-		hint = "Select a repo or use search_content for all repositories."
+		hint = r.tools.hint("Select a repo or use search_content for all repositories.", "Select a repo or search the files.")
 		out.Truncated = true
 	} else if repos[0].fresh.State != graph.Fresh {
 		out.Truncated = true
-		hint = "Index incomplete. Try search_content."
+		hint = r.tools.hint("Index incomplete. Try search_content.", "Index incomplete. Search the files.")
 	} else {
 		repo := repos[0]
 		scan, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
@@ -45,9 +45,9 @@ func (r taskRequest) literalContext(ctx context.Context, a *app.App, repos []rep
 		}
 		switch {
 		case out.Truncated:
-			hint = "Partial result. Use search_content for a wider search."
+			hint = r.tools.hint("Partial result. Use search_content for a wider search.", "Partial result. Search the files.")
 		case len(out.Matches) == 0:
-			hint = "No exact line in indexed scope. Try search_content."
+			hint = r.tools.hint("No exact line in indexed scope. Try search_content.", "No exact line in indexed scope. Search the files.")
 		}
 	}
 	if hint != "" && !appendWithin(&out.Notes, hint, &out, &out.BudgetUsed, budget) {
@@ -55,7 +55,7 @@ func (r taskRequest) literalContext(ctx context.Context, a *app.App, repos []rep
 	}
 	// Search history with the original wording and explicit scope. A
 	// coincidental string in a test shouldn't promote its file's notes.
-	notes, partial, err := taskMemories(ctx, a, repos, nil, r.in, r.clues)
+	notes, partial, err := r.taskMemories(ctx, a, repos, nil)
 	if err != nil {
 		return TaskContextOutput{}, err
 	}

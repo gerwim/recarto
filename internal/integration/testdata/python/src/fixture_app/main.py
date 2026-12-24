@@ -4,6 +4,7 @@ from collections.abc import Callable
 import fixture_core.geometry as geo
 from fixture_core import Circle, core_version, shapes  ## ref Circle; ref core_version
 from fixture_core.shapes import Shape, Square, is_large, total_area  ## ref Shape; ref Square; ref is_large; ref total_area
+from fixture_core.shapes import Circle as Round  ## ref Circle
 from fixture_core.storage import InMemoryRepository, Repository, first  ## ref InMemoryRepository; ref Repository; ref first
 
 REGISTRY: list[str] = []
@@ -57,7 +58,13 @@ def report(inventory: Inventory) -> str:  ## def function report; ref Inventory
     return line(biggest) if biggest else "-"  ## ref line; call report -> report.line
 
 
+def round_label() -> str:  ## def function round_label
+    shape = Round(1.0)  ## call round_label -> Circle
+    return shape.describe()  ## ref describe; call round_label -> Shape.describe
+
+
 def main() -> None:  ## def function main
+    assert round_label().startswith("circle")  ## ref round_label; call main -> round_label
     inventory = Inventory(InMemoryRepository())  ## ref Inventory; ref InMemoryRepository; call main -> Inventory; call main -> InMemoryRepository
     inventory.add(Circle(2.0))  ## ref add; ref Circle; call main -> Inventory.add; call main -> Circle
     inventory.add(Square(12.0))  ## ref add; ref Square; call main -> Square

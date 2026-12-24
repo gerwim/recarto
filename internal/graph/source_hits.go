@@ -46,10 +46,13 @@ func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang 
 			h.result.fileHash = file.hash
 			fileScore := file.score / files[0].score
 			match := ranking.score(h, src[h.start:h.end], fileScore)
+			traceSearch(ctx, "scanned", h)
 			if match.direct {
 				hits = append(hits, *h)
+				traceSearch(ctx, "direct", h)
 			}
 			if ranking.passages != nil && match.words != 0 {
+				traceSearch(ctx, "provisional", h)
 				ranking.passages.consider(*h, src, fileScore, match)
 			}
 		}
@@ -64,6 +67,7 @@ func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang 
 		}
 	}
 	slices.SortStableFunc(hits, func(a, b conceptHit) int { return compareConcepts(&a, &b) })
+	traceSearch(ctx, "bodies", hits)
 	// Overloads must not fill the short window before different
 	// locations have a chance to enter rank fusion.
 	seen := make(map[string]bool)

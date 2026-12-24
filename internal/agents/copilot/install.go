@@ -68,7 +68,7 @@ func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + 
 // it creates the entry when absent and refreshes the command/args in place when
 // a shipped update drifts them, preserving any unrelated keys the user added. It
 // reports whether it changed doc.
-func ensureMCPServer(doc map[string]any, binary string) bool {
+func ensureMCPServer(doc map[string]any, binary string, args []any) bool {
 	servers, ok := doc["mcpServers"].(map[string]any)
 	if !ok {
 		servers = map[string]any{}
@@ -79,7 +79,7 @@ func ensureMCPServer(doc map[string]any, binary string) bool {
 		servers["recarto"] = map[string]any{
 			"type":    "local",
 			"command": binary,
-			"args":    []any{"serve"},
+			"args":    args,
 			"tools":   []any{"*"},
 		}
 		return true
@@ -89,8 +89,8 @@ func ensureMCPServer(doc map[string]any, binary string) bool {
 		existing["command"] = binary
 		changed = true
 	}
-	if !reflect.DeepEqual(existing["args"], []any{"serve"}) {
-		existing["args"] = []any{"serve"}
+	if !reflect.DeepEqual(existing["args"], args) {
+		existing["args"] = args
 		changed = true
 	}
 	return changed
@@ -118,7 +118,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	if ensureMCPServer(doc, binary) {
+	if ensureMCPServer(doc, binary, p.ServeArgs()) {
 		res.MCP = "configured"
 	} else {
 		res.MCP = "already present"
@@ -135,7 +135,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	}
 	res.Hooks = "written"
 
-	if err := agents.WriteInstructionsBlock(docPath, features.Load()); err != nil {
+	if err := p.WriteInstructions(docPath, features.Load()); err != nil {
 		return res, err
 	}
 	res.Docs = "written"

@@ -11,3 +11,10 @@ export class Counter implements Size { //# def class Counter; ref Size; impl Cou
     return 3;
   }
 }
+
+export namespace Display { //# def namespace Display
+  export class View {} //# def class Display.View
+  export interface Label {} //# def interface Display.Label
+}
+
+export class Badge extends Display.View implements Display.Label {} //# def class Badge; ref Display; ref View; ref Label; impl Badge of Display.View; impl Badge of Display.Label

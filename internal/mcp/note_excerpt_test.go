@@ -64,3 +64,42 @@ func TestNoteExcerptUTF8(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestNoteExcerptChange(t *testing.T) {
+	const symptom = "Checkout dropped pending reservations. "
+	padding := strings.Repeat("Only some accounts were affected. ", 5)
+	const cause = "Cause: the cache was reset. "
+	const remedy = "Fix: store reservations in the database."
+	for _, tc := range []struct{ task, body, want string }{
+		{"Checkout dropped reservations", "Added a durable reservation log.", "Added a durable reservation log."},
+		{"Checkout dropped reservations", "Now orders expire at midnight.", "Now orders expire at midnight."},
+		{"Checkout dropped reservations", "Short answer: retry the reservation.", "Short answer: retry the reservation."},
+		{"Checkout dropped reservations", "Final verdict: never retry.", "Final verdict: never retry."},
+		{"Checkout dropped reservations", cause + strings.Repeat("The cache emptied. ", 10) + remedy, remedy},
+		{"Why did checkout drop reservations?", cause + strings.Repeat("The cache emptied. ", 10) + remedy, cause},
+		{"Fix checkout reservations", "Added more logging. " + remedy, remedy},
+		{"Checkout dropped reservations", "Now we have more data. " + remedy, remedy},
+	} {
+		r := planTask(TaskContextInput{Task: tc.task}, true)
+		if got := r.noteExcerpt(symptom + padding + tc.body); !strings.HasPrefix(got, excerptMarker+tc.want) {
+			t.Errorf("%s: got %q, want prefix %q", tc.task, got, tc.want)
+		}
+	}
+}
+
+func TestNoteExcerptListHeading(t *testing.T) {
+	padding := strings.Repeat("Background on scheduling. ", 12)
+	for _, tc := range []struct{ heading, want string }{
+		{"Never schedule these jobs:\n- ", "Never schedule these jobs:\n- "},
+		{"Never schedule these jobs:\r\n  * ", "Never schedule these jobs:\r\n  * "},
+		{"Earlier work:\n\n- ", "- "},
+		{"Earlier work:\n- different job\n- ", "- "},
+		{"Never " + strings.Repeat("schedule ", 28) + "these jobs:\n- ", "- "},
+	} {
+		body := padding + tc.heading + "refresh account balance. " + padding
+		got := planTask(TaskContextInput{Task: "Refresh account balance"}, true).noteExcerpt(body)
+		if !strings.HasPrefix(got, excerptMarker+tc.want+"refresh account balance") {
+			t.Errorf("heading %q: got %q", tc.heading, got)
+		}
+	}
+}

@@ -11,16 +11,16 @@
 (module name: (_) @name) @definition.namespace
 
 (class_heritage (extends_clause value: (identifier) @name)) @reference.extends
-(class_heritage (extends_clause value: (member_expression property: (property_identifier) @name))) @reference.extends
+(class_heritage (extends_clause value: (member_expression object: (_) @recv property: (property_identifier) @name))) @reference.extends
 (implements_clause [
   (type_identifier) @name
-  (nested_type_identifier name: (type_identifier) @name)
-  (generic_type name: [(type_identifier) @name (nested_type_identifier name: (type_identifier) @name)])
+  (nested_type_identifier module: (_) @recv name: (type_identifier) @name)
+  (generic_type name: [(type_identifier) @name (nested_type_identifier module: (_) @recv name: (type_identifier) @name)])
 ]) @reference.implements
 (extends_type_clause type: [
   (type_identifier) @name
-  (nested_type_identifier name: (type_identifier) @name)
-  (generic_type name: [(type_identifier) @name (nested_type_identifier name: (type_identifier) @name)])
+  (nested_type_identifier module: (_) @recv name: (type_identifier) @name)
+  (generic_type name: [(type_identifier) @name (nested_type_identifier module: (_) @recv name: (type_identifier) @name)])
 ]) @reference.extends
 
 ; Do not infer more from a generic than the outer type. A method of

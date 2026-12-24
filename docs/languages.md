@@ -77,8 +77,10 @@ as do Java, Kotlin and Scala. Other languages resolve within their own ID.
 Language filters stay exact even when a call crosses one of these boundaries.
 
 - A plain `.h` starts with C. Recarto retries ambiguous headers with the C++
-  and Objective-C grammars and keeps C if neither parses cleanly. The file's
-  filter ID follows the selected grammar. A `.m` file is treated as Objective-C.
+  and Objective-C grammars. If neither parses cleanly, a C++ parse with
+  fewer syntax errors can win when it contains a complete template
+  declaration outside a `__cplusplus` guard. The file's filter ID follows
+  the selected grammar. A `.m` file is treated as Objective-C.
 - C# lookups account for partial types, scoped aliases, argument counts,
   private methods, local functions, attribute shorthand and target-typed
   `new()`. A unique strong match can supply the declared return type for
@@ -88,13 +90,44 @@ Language filters stay exact even when a call crosses one of these boundaries.
   require compiler context.
 - For unqualified Go calls, `package` identifies a unique function in
   the same package and directory. A local binding, another declaration
-  or a different package can prevent that link.
+  or a different package can prevent that link. For typed calls, Recarto
+  checks the receiver's package, lexical scope, type assertions and
+  single-type switch cases. It can follow a local factory result,
+  including a position in a multiple assignment, or a method promoted
+  by one embedded local type. An interface call identifies its declared
+  contract. Imported type names give weaker evidence because aliases
+  and module roots can differ.
 - For JavaScript, TypeScript and Python, `import` can identify a direct
   call through an explicit import, including an alias. Recarto checks
   local bindings and requires an unambiguous module and export. It can
-  follow relative script imports and local Python modules. Re-exports,
-  dynamic imports, dependencies and custom loaders can leave calls
-  unresolved.
+  follow local Python modules and relative script imports. For JavaScript,
+  TypeScript and TSX this includes up to four explicit ES re-exports,
+  such as `export {send as publish} from "./wire"`. Each step must have
+  a unique path in the current worktree. Wildcard exports, type-only
+  imports, dynamic imports, dependencies and custom loaders can leave
+  calls unresolved.
+- Python constructors can identify a class under an imported alias.
+  A direct annotation or constructor assignment can also narrow a method
+  call to the class in that module. Recarto requires a unique class and
+  consistent use of the local name. A hidden or conflicting import can
+  prevent this. Constructors remain low-confidence leads.
+- For multiple Python bases, Recarto uses C3 method resolution order when
+  the indexed class headers and links establish the hierarchy. A call to
+  `super()` starts after the enclosing class. Unresolved bases, dynamic
+  headers, inconsistent parent lists and hierarchies beyond eight levels
+  or 64 classes retain the nearest candidate lookup. Runtime subclasses
+  can change the order.
+- A qualified JavaScript or TypeScript base such as `UI.View` keeps its
+  prefix. Recarto checks local qualified names and relative module imports,
+  including an explicit namespace export such as `export * as UI from "./ui"`.
+  Class inheritance needs a runtime value. An interface or an `implements`
+  clause can also use a type-only import. Dynamic and external qualifiers
+  may still be visible as references without a verified destination.
+- When selecting source excerpts, Recarto can parse a JavaScript,
+  TypeScript or TSX method in a temporary class body. This keeps the
+  original statement offsets and avoids parsing a large enclosing file
+  for a method that cannot stand alone. The extra syntax never appears
+  in snippets, files or the index.
 - Go type questions use an offline method-set check on indexed source
   with the host's default build constraints. The checkout must be available.
   The check excludes `_test.go`, generic roots, aliases as separate results,
@@ -112,6 +145,9 @@ Language filters stay exact even when a call crosses one of these boundaries.
   struct or enum, task context can show a method from an inherent `impl`
   with a direct receiver in the same file and qualified scope. This
   lookup skips trait implementations, external paths and duplicate types.
+  For `self.read()` and `Self::new()`, a unique compatible method in
+  the caller's own inherent block can exclude unrelated implementations.
+  A method on a borrowed receiver can still have a trait alternative.
   A file named `tests.rs` counts as test code.
 - For C# and Rust, capitalization can rule out a weak match to an unrelated
   function. For example, `Arc::new()` needs stronger evidence than a free
@@ -135,14 +171,25 @@ Schema 39 invalidates the derived code graph once, including worktrees with
 unchanged source files. The next index discovers newly supported files and
 rebuilds the graph. Memories, bugs and todos remain in the store.
 
-From schema 49 through 58, Recarto queues incremental refreshes on
+From schema 49 through 64, Recarto queues incremental refreshes on
 existing graphs. The next index builds compact semantic descriptions,
 updates numbered words, checks C and C++ loop macros, changes Rust test
 classification and refreshes module information for JavaScript, TypeScript,
 Python and Go. A Go parser refresh covers `new(value)`. Schema 58 adds
-receiver metadata for Rust files with `impl` blocks. The normal refresh
-preserves the graph change history and memories. Run `recarto index` in
-each checkout before an agent session to pay this cost up front.
+receiver metadata for Rust files with `impl` blocks. Schema 59 checks
+previously indexed C headers with a `.h` extension for C++ templates.
+It replaces the graph only if the selected language changes. Schema 60
+checks JavaScript, TypeScript and TSX files for re-exports and revisits
+their callers without rebuilding unchanged definitions. Schema 61
+updates Go package keys, receiver scopes and return types. Schema 62
+checks qualified base types in scripts, including those in Vue and Svelte
+files. For unchanged files it updates existing references and refreshes
+affected method calls. Schema 63 revisits competing targets for Rust
+calls on `self` or `Self`. Schema 64 checks Python classes with multiple
+bases and the calls affected by method order. Schema 65 adds Python
+class exports and imported receiver types. The normal refresh preserves
+the graph change history and memories. Run `recarto index` in each checkout before an
+agent session to pay this cost up front.
 
 The parser accepts incomplete source during edits. It limits repeated
 reads and time spent in native error recovery. If it cannot recover within

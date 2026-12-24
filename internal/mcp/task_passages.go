@@ -14,6 +14,10 @@ import (
 
 const sourceOversize = "Source exceeds budget. Use ref with get_code_snippet."
 
+func (tools Catalogue) oversizeNote() string {
+	return tools.hint(sourceOversize, "Source exceeds budget. Read the listed file and line.")
+}
+
 type passagePolicy struct {
 	adaptive       bool
 	expand         expansion
@@ -73,7 +77,7 @@ type passagePlan struct {
 }
 
 func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContextOutput, matches []taskMatch) (TaskContextOutput, error) {
-	in, clues, policy, budget := plan.in, plan.clues, plan.policy, plan.budget
+	clues, policy, budget := plan.clues, plan.policy, plan.budget
 	var resolved []string
 	if matches[0].source == namedTask {
 		resolved = clues.Names
@@ -98,7 +102,7 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 	location := query.Companion(pool.sources, chosen)
 	planned := len(chosen)
 	scope := pool.memorySubjects(matches, chosen)
-	notes, incomplete, err := taskMemories(ctx, a, plan.repos, scope, in, clues)
+	notes, incomplete, err := plan.taskMemories(ctx, a, plan.repos, scope)
 	if err != nil {
 		return TaskContextOutput{}, err
 	}
@@ -126,7 +130,7 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 		policy.expand != locationsOnly && !clues.Definition && !plan.history && plan.needsSource(matches[0]) {
 		chosen = view.support(ctx, a, &out, chosen, budget)
 	}
-	usage := view.addSource(&out, chosen, topIndex, budget)
+	usage := view.addSource(&out, chosen, topIndex, budget, plan.tools)
 	for _, note := range notes {
 		addNote(note)
 	}
@@ -196,7 +200,7 @@ func (v passageView) refit(chosen []retrieval.Passage, capacity int) []retrieval
 	return v.policy.selectPassages(v.query, reduced, capacity, v.cost)
 }
 
-func (v passageView) addSource(out *TaskContextOutput, chosen []retrieval.Passage, topIndex, budget int) []graph.SnippetUsage {
+func (v passageView) addSource(out *TaskContextOutput, chosen []retrieval.Passage, topIndex, budget int, tools Catalogue) []graph.SnippetUsage {
 	var usage []graph.SnippetUsage
 	out.Truncated = out.Truncated || len(chosen) < len(v.pool.matches)
 	if len(chosen) == 0 {
@@ -206,7 +210,7 @@ func (v passageView) addSource(out *TaskContextOutput, chosen []retrieval.Passag
 		if !appendWithin(&out.Symbols, top, out, &out.BudgetUsed, budget) {
 			out.addTaskSymbol(v.symbols[topIndex], budget)
 		}
-		reason := sourceOversize
+		reason := tools.oversizeNote()
 		if v.pool.sources[topIndex].Definition.Text == "" {
 			reason = "No verified source available for the leading match."
 		}

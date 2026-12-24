@@ -243,14 +243,15 @@ func fragmentSpans(src []byte, d SnippetCandidate, firstLine int) []StatementSpa
 	for start > 0 && (src[start-1] == ' ' || src[start-1] == '\t') {
 		start--
 	}
-	tree := grammar.ParseSourceRange(d.language, src, src[start:d.endByte])
+	fragment, prefix := grammar.DeclarationSource(d.language, d.Kind, src[start:d.endByte])
+	tree := grammar.ParseSourceRange(d.language, src, fragment)
 	if tree == nil {
 		return nil
 	}
 	defer tree.Close()
-	d.startByte -= start
-	d.endByte -= start
-	return statementSpans(tree.RootNode(), src[start:], d, firstLine)
+	d.startByte += prefix - start
+	d.endByte += prefix - start
+	return statementSpans(tree.RootNode(), fragment, d, firstLine)
 }
 
 // Use only declarations with a recognizable statement list. In particular

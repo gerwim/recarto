@@ -433,6 +433,53 @@ func TestNoteUsedTakesNoWriteLockForARecentMark(t *testing.T) {
 	}
 }
 
+func TestCurrentReconcileUsesRecentMarkAndProtectsReturningWorktree(t *testing.T) {
+	for _, mode := range []string{"index", "warm"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newTestEngine(t)
+			ctx := t.Context()
+			const wt = "/wt"
+			src := crossFileCallSource()
+			index := func() error {
+				if mode == "warm" {
+					return e.ReconcileIfIdle(ctx, wt, src, func(string) string { return "tok" })
+				}
+				return e.ReconcileIfStale(ctx, wt, src, "tok")
+			}
+			if err := index(); err != nil {
+				t.Fatal(err)
+			}
+			fc := e.clk.(*clock.Fake)
+			start := e.clk.Now()
+			fc.Advance(30 * time.Minute)
+			if err := index(); err != nil {
+				t.Fatal(err)
+			}
+			if got := usedMark(t, e, wt); got != start.UnixMilli() {
+				t.Fatalf("unchanged worktree rewrote the recent mark: got %d, want %d", got, start.UnixMilli())
+			}
+			release := holdWriteLock(t, e)
+			if err := index(); err != nil {
+				t.Fatalf("unchanged worktree contended with another writer: %v", err)
+			}
+			release()
+
+			// A sweep selected this worktree before it became active again.
+			fc.Advance(48 * time.Hour)
+			cutoff := e.clk.Now().Add(-24 * time.Hour)
+			if err := index(); err != nil {
+				t.Fatal(err)
+			}
+			if removed, err := e.PruneWorktree(ctx, wt, cutoff); err != nil || removed {
+				t.Fatalf("pruning a returning worktree: removed=%v err=%v", removed, err)
+			}
+			if !e.graphFresh(ctx, wt, "tok") {
+				t.Error("returning worktree lost its index")
+			}
+		})
+	}
+}
+
 // TestNoteUsedKeepsAMarkRefreshedSinceItsRead: a second process that read the
 // old mark before the first one rewrote it must not rewrite it again.
 func TestNoteUsedKeepsAMarkRefreshedSinceItsRead(t *testing.T) {

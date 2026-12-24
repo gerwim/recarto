@@ -600,3 +600,32 @@ func TestRustInherentImplDispatch(t *testing.T) {
 		}
 	}
 }
+
+func TestRustSelfCallSyntax(t *testing.T) {
+	parse := rustParser(t)
+	var hashes []string
+	for _, tc := range []struct{ body, recv, syntax string }{
+		{"self.read()", "self", "member"},
+		{"self /* same */ .read( )", "self", "member"},
+		{"other.read()", "other", "member"},
+		{"Self::read(self)", "Self", "type_hint"},
+	} {
+		res := parse("impl Frame { fn decode(&self, other: &Frame) -> u8 { " + tc.body + " } }")
+		if len(res.Symbols) != 2 || res.Symbols[0].Dispatch != "inherent" || res.Symbols[1].Name != "decode" {
+			t.Fatalf("%s: symbols %v", tc.body, res.Symbols)
+		}
+		hashes = append(hashes, res.Symbols[1].BodyHash)
+		var calls []string
+		for _, e := range res.Edges {
+			if e.Kind == "calls" {
+				calls = append(calls, e.Syntax+":"+e.Recv+":"+e.DstName)
+			}
+		}
+		if !slices.Equal(calls, []string{tc.syntax + ":" + tc.recv + ":read"}) {
+			t.Errorf("%s: calls %v", tc.body, calls)
+		}
+	}
+	if hashes[0] != hashes[1] || hashes[0] == hashes[2] || hashes[0] == hashes[3] {
+		t.Errorf("receiver and syntax changes should affect body hashes, spacing should not: %v", hashes)
+	}
+}

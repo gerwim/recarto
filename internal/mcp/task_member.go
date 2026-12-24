@@ -63,7 +63,7 @@ func (r taskRequest) addTypeMember(ctx context.Context, out *TaskContextOutput, 
 	// A member fills the gap left by an oversized type. Drop that
 	// fallback notice only if the new row actually fits.
 	planned := *out
-	if n := len(out.Notes); n > 0 && out.Notes[n-1] == sourceOversize {
+	if n := len(out.Notes); n > 0 && out.Notes[n-1] == r.tools.oversizeNote() {
 		planned.Notes = planned.Notes[:n-1]
 	}
 	capacity := planned.passageCapacity(budget)

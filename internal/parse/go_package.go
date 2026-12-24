@@ -1,6 +1,7 @@
 package parse
 
 import (
+	"cmp"
 	"path"
 	"slices"
 	"strings"
@@ -14,7 +15,15 @@ import (
 type goPackage struct {
 	declarations map[string]int
 	hidden       map[string]bindingRanges
+	parameters   map[string]bindingRanges
 	dotImport    bool
+}
+
+func (g *goPackage) parameter(name string, scope bindingRange) {
+	if g.parameters == nil {
+		g.parameters = make(map[string]bindingRanges)
+	}
+	g.parameters[name] = append(g.parameters[name], scope)
 }
 
 func (g *goPackage) binding(n *sitter.Node, src []byte) {
@@ -34,9 +43,18 @@ func (g *goPackage) binding(n *sitter.Node, src []byte) {
 	case "parameter_declaration", "variadic_parameter_declaration", "type_parameter_declaration":
 		// Includes receivers, named results, closures and type parameters.
 		scope = bindingRangeOf(decl.Parent().Parent())
+		if decl.Kind() == "type_parameter_declaration" {
+			g.parameter(name, scope)
+		}
 	case "expression_list":
 		decl = decl.Parent()
 		if decl.Kind() == "type_switch_statement" {
+			// In the default or a multi-type case of v := v.(type)
+			// v keeps its original type. Single-type cases add a
+			// narrower binding separately.
+			if value := decl.ChildByFieldName("value"); value != nil && value.Utf8Text(src) == name {
+				return
+			}
 			scope = bindingRangeOf(decl)
 		} else if block := goLocalScope(decl); block != nil {
 			scope = bindingRange{decl.EndByte(), block.EndByte()}
@@ -69,6 +87,7 @@ func (g *goPackage) receiver(typ, method *sitter.Node, src []byte) {
 			}
 			for i, n := uint(0), args.NamedChildCount(); i < n; i++ {
 				name := args.NamedChild(i).Utf8Text(src)
+				g.parameter(name, bindingRangeOf(method))
 				g.hidden[name] = append(g.hidden[name], bindingRangeOf(method))
 			}
 			return
@@ -79,6 +98,10 @@ func (g *goPackage) receiver(typ, method *sitter.Node, src []byte) {
 }
 
 func (g *goPackage) finish(file string, root *sitter.Node, res *Result) {
+	if len(g.parameters) != 0 {
+		g.excludeTypeParameters(res)
+	}
+	g.receiverShadows(res)
 	base := path.Base(file)
 	if res.Package == "" || res.Package == "_" || strings.HasPrefix(base, "_") || strings.HasPrefix(base, ".") {
 		res.Package = ""
@@ -108,7 +131,7 @@ func (g *goPackage) finish(file string, root *sitter.Node, res *Result) {
 	}
 	for i, s := range res.Symbols {
 		if s.Kind == "function" && s.BodyForm != BodyUnknown && g.declarations[s.Name] == 1 && !skipped.covers(s.NameByte) {
-			res.Exports = append(res.Exports, FunctionExport{Symbol: i, Name: s.Name})
+			res.Exports = append(res.Exports, CallableExport{Symbol: i, Name: s.Name})
 		}
 	}
 	for i, e := range res.Edges {
@@ -121,4 +144,67 @@ func (g *goPackage) finish(file string, root *sitter.Node, res *Result) {
 		}
 		res.Imported = append(res.Imported, ImportedCall{Edge: i, Module: res.Package, Name: e.DstName})
 	}
+}
+
+// A method on a type parameter cannot be bound to a concrete type
+// with the same spelling. Its return type also stays unknown.
+func (g *goPackage) excludeTypeParameters(res *Result) {
+	for i := range res.Bindings {
+		b := &res.Bindings[i]
+		if g.parameters[b.TypeName].covers(b.StartByte) {
+			b.TypeName = ""
+		}
+	}
+	for i := range res.Symbols {
+		s := &res.Symbols[i]
+		if s.ResultType.Name == "" {
+			continue
+		}
+		slots := strings.Split(s.ResultType.Name, ",")
+		for j, name := range slots {
+			if g.parameters[name].covers(s.NameByte) {
+				slots[j] = ""
+			}
+		}
+		s.ResultType.Name = strings.Join(slots, ",")
+	}
+}
+
+// An inner range variable, anonymous parameter or inferred local may
+// hide a typed receiver even when we don't know the new type. An empty
+// binding masks the outer scope for direct and factory-derived lookups.
+func (g *goPackage) receiverShadows(res *Result) {
+	type local struct {
+		name string
+		bindingRange
+	}
+	known := make(map[local]bool)
+	for _, b := range res.Bindings {
+		if len(g.hidden[b.Name]) > 1 {
+			known[local{b.Name, bindingRange{b.StartByte, b.ScopeEnd}}] = true
+		}
+	}
+	for _, r := range res.Results {
+		if len(g.hidden[r.Name]) > 1 {
+			known[local{r.Name, bindingRange{r.StartByte, r.ScopeEnd}}] = true
+		}
+	}
+	first := len(res.Bindings)
+	for name, scopes := range g.hidden {
+		if len(scopes) < 2 {
+			continue
+		}
+		slices.SortFunc(scopes, func(a, b bindingRange) int { return cmp.Compare(a.start, b.start) })
+		var end uint
+		for _, scope := range scopes {
+			if known[local{name, scope}] {
+				end = max(end, scope.end)
+			} else if scope.start < end && scope.end > scope.start {
+				res.Bindings = append(res.Bindings, TypeBinding{Name: name, StartByte: scope.start, ScopeEnd: scope.end})
+			}
+		}
+	}
+	slices.SortFunc(res.Bindings[first:], func(a, b TypeBinding) int {
+		return cmp.Or(cmp.Compare(a.StartByte, b.StartByte), cmp.Compare(a.Name, b.Name))
+	})
 }

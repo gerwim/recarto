@@ -30,7 +30,7 @@ type taskEvidence struct {
 
 // For an explicit call question, spend the graph budget on direct edges.
 // Never walk a guess or substitute the first of several matching overloads.
-func relatedCode(ctx context.Context, matches []taskMatch, hints graph.TaskHints) (taskEvidence, error) {
+func (tools Catalogue) relatedCode(ctx context.Context, matches []taskMatch, hints graph.TaskHints) (taskEvidence, error) {
 	if hints.TypeQuestion() {
 		if len(matches) == 0 {
 			return taskEvidence{note: "No direct type relationships matched in the index."}, nil
@@ -53,7 +53,8 @@ func relatedCode(ctx context.Context, matches []taskMatch, hints graph.TaskHints
 	}
 	m := matches[0]
 	if m.ambiguous {
-		return taskEvidence{note: "Multiple definitions match. Pass one ref as symbol to trace_call_path."}, nil
+		return taskEvidence{note: tools.hint("Multiple definitions match. Pass one ref as symbol to trace_call_path.",
+			"Multiple definitions match. Specify the file and symbol.")}, nil
 	}
 	rc := m.repo.rc
 	nodes, more, err := rc.Graph.DirectCalls(ctx, rc.Git.Worktree, m.hit, hints, taskCallLimit)
@@ -62,9 +63,11 @@ func relatedCode(ctx context.Context, matches []taskMatch, hints graph.TaskHints
 	}
 	out := taskEvidence{more: more}
 	if len(nodes) == 0 {
-		out.note = "No direct " + hints.Direction + " at medium or high confidence. Check find_references for other uses."
+		out.note = "No direct " + hints.Direction + " at medium or high confidence. " +
+			tools.hint("Check find_references for other uses.", "Search for other uses by name.")
 		if hints.WantsTests {
-			out.note = "No direct test callers at medium or high confidence. Try analyze_impact for indirect tests."
+			out.note = "No direct test callers at medium or high confidence. " +
+				tools.hint("Try analyze_impact for indirect tests.", "Search the tests by name.")
 		}
 	}
 	for _, n := range nodes {

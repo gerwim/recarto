@@ -200,13 +200,13 @@ func TestLeadingDocumentationCanExplainAnOpaqueName(t *testing.T) {
 }
 
 func TestImplementationQuestionRequiresDeclarationEvidence(t *testing.T) {
-	for _, text := range []string{"What writes the canvas pixels?", "Where are canvas pixels written?", "When are canvas pixels flushed?"} {
+	for _, text := range []string{"What writes the canvas pixels?", "Where are canvas pixels written?", "When are canvas pixels flushed?", "Why are canvas pixels blank?"} {
 		q := parseConcept(text)
 		if q.sourcePolicy(nil) != declarationsOnly || q.sourcePolicy([]*conceptHit{{}}) != additionalLocation {
 			t.Errorf("%q must only extend existing results", text)
 		}
 	}
-	for _, text := range []string{"Which API writes canvas pixels?", "How can I write canvas pixels?", "Where is Paint defined?", "Where are canvas pixels written in main.rs?"} {
+	for _, text := range []string{"Which API writes canvas pixels?", "How can I write canvas pixels?", "Where is Paint defined?", "Where are canvas pixels written in main.rs?", "Why are canvas pixels blank in main.rs?"} {
 		q := parseConcept(text)
 		if q.sourcePolicy([]*conceptHit{{}}) != declarationsOnly {
 			t.Errorf("%q should keep the declared scope", text)
@@ -247,5 +247,31 @@ func TestSupplementOnlyPromotesOneVerifiedDefinition(t *testing.T) {
 				t.Errorf("changed result %d", i+1)
 			}
 		}
+	}
+}
+
+func TestCausalQuestionFindsBodyBeyondNamedDeclaration(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "1")
+	const task = "Why does the image cache drop expired frames?"
+	for path, src := range map[string]string{
+		"cache.go": "package p\nfunc ImageCache(){}\nfunc prune(){for _, frame:=range frames { if frame.Expired(){ imageCache.Drop(frame) } }}",
+		"cache.rs": "fn image_cache() {}\nfn prune() { for frame in frames { if frame.expired() { image_cache.drop(frame); } } }",
+	} {
+		t.Run(path, func(t *testing.T) {
+			e, wt := indexedWorktree(t, map[string][]byte{path: []byte(src)})
+			hits, err := e.Search(t.Context(), wt, task, "", "", 5)
+			if err != nil || len(hits) < 2 || hits[1].Name != "prune" {
+				t.Fatalf("missing implementation: %v, %v", qualNames(hits), err)
+			}
+			scoped, err := e.SearchInFiles(t.Context(), wt, task, []string{"other.go"}, 5)
+			if err != nil || len(scoped) != 0 {
+				t.Fatalf("widened file scope: %v, %v", qualNames(scoped), err)
+			}
+			writeFile(t, wt, path, src+" ")
+			hits, err = e.Search(t.Context(), wt, task, "", "", 5)
+			if err != nil || len(hits) != 1 || hits[0].Name == "prune" {
+				t.Fatalf("used stale source: %v, %v", qualNames(hits), err)
+			}
+		})
 	}
 }

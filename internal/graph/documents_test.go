@@ -297,3 +297,54 @@ func TestLoopRefreshRestoresMissingDefinitions(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderRefreshRestoresTemplateAndCaller(t *testing.T) {
+	for _, reason := range []int{2, 6} {
+		e := newTestEngine(t)
+		wt := t.TempDir()
+		src := memSource{files: map[string]string{
+			"range.h":  "/* earlier parse lost the template */",
+			"call.cpp": "#include \"range.h\"\nint load() { return clamp(3); }",
+			"other.h":  "/* template reference */\nint stay(void);",
+		}}
+		reconcile := func() {
+			t.Helper()
+			if err := e.Reconcile(t.Context(), wt, src); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reconcile()
+		// A store awaiting loop recovery must pick up the newer header
+		// fix too, even though its source contains no loop macros.
+		const header = "#define SDK_API\nSDK_API void init();\n" +
+			"template <typename T> T clamp(T x) { return x; }\n"
+		src.files["range.h"] = header
+		_, err := e.st.DB.Exec(`UPDATE files SET reparse=?,content_hash=?,size=? WHERE path='range.h';
+			UPDATE files SET reparse=6 WHERE path='other.h';
+			CREATE TRIGGER keep_control BEFORE UPDATE OF source_rowid ON files WHEN old.path='other.h'
+			BEGIN SELECT RAISE(ABORT,'rewriting an unchanged C header'); END;`,
+			reason, sha256hex([]byte(header)), len(header))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reconcile()
+		check := func(q string, want int) {
+			t.Helper()
+			var n int
+			if err := e.st.DB.QueryRow(q).Scan(&n); err != nil || n != want {
+				t.Errorf("reason %d: %s: %d, want %d (%v)", reason, q, n, want, err)
+			}
+		}
+		const links = "SELECT count(*) FROM edges e JOIN nodes n ON n.id=e.dst_node_id WHERE e.kind='calls' AND n.name='clamp'"
+		check("SELECT count(*) FROM files WHERE reparse<>0", 0)
+		check("SELECT count(*) FROM files WHERE path='range.h' AND language='cpp'", 1)
+		check("SELECT count(*) FROM graph_deltas", 0)
+		check(links, 1)
+		src.files["range.h"] = strings.Replace(header, "clamp", "clamp_long", 1)
+		reconcile()
+		check(links, 0)
+		src.files["range.h"] = header
+		reconcile()
+		check(links, 1)
+	}
+}

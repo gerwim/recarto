@@ -64,6 +64,14 @@ func passage(text, hint string, width int) string {
 	return matchingPassage(text, width, lo, hi)
 }
 
+func lastSentenceBreak(before string) int {
+	last := strings.LastIndexAny(before, "\r\n")
+	for _, end := range []string{". ", "! ", "? "} {
+		last = max(last, strings.LastIndex(before, end))
+	}
+	return last
+}
+
 func matchingPassage(text string, width, lo, hi int) string {
 	if hi <= width/2 {
 		return text
@@ -73,10 +81,7 @@ func matchingPassage(text string, width, lo, hi int) string {
 	// qualifiers such as "Never" immediately before the matching words.
 	first := max(0, hi-width)
 	before := text[first:lo]
-	last := strings.LastIndexAny(before, "\r\n")
-	for _, end := range []string{". ", "! ", "? "} {
-		last = max(last, strings.LastIndex(before, end))
-	}
+	last := lastSentenceBreak(before)
 	if last >= 0 {
 		return strings.TrimLeftFunc(text[first+last+1:], unicode.IsSpace)
 	}

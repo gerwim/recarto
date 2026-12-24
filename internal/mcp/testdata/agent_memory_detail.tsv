@@ -1,0 +1,41 @@
+title	body	task
+Event archive	Write archived events as newline-delimited JSON for offline replay.	Which format does the event archive use?
+?	?	How often is the event archive uploaded?
+Batch size	Limit each shipment manifest to 75 items so handheld readers can open it.	How many items fit in one shipment manifest?
+?	?	What is the font size for the shipment manifest?
+Cart reservations	Hold the cart reservation until the checkout tab closes or the payment clears.	How long do we keep a cart reservation?
+?	?	How many carts can reserve the same product?
+Print server	The print queue listens on 127.0.0.1:9710 inside the worker.	What port does the print queue use?
+?	?	What protocol does the print queue use to contact the printer?
+Payroll access	Only finance admins may approve payroll corrections.	Who can approve a payroll correction?
+?	?	Who can view pending payroll corrections?
+Report dates	Group report rows by the start of the day in UTC.	Which time zone do reports use?
+?	?	How many report rows can I export?
+Backup uploads	The sync job ships an encrypted backup every Friday at noon.	How often does the job upload a backup?
+?	?	Which encryption algorithm does the backup job use?
+Email provider	Send registration mail via Postmark. If delivery fails, enqueue a retry.	Which provider does registration email use?
+?	?	What domain does the registration email come from?
+Download quota	There is no cap on downloads for paid subscribers.	How many downloads can a paid subscriber make?
+?	?	How much does a paid subscription cost?
+Guest sessions	Guest sessions last half an hour, even on a shared device.	How long is a guest session?
+?	?	What cookie name does a guest session use?
+Image storage	Persist user uploads under /srv/assets and keep the original file name.	Where do we store image uploads?
+?	?	Which image formats do we accept for uploads?
+Record lock	The editor releases the record lock when the user leaves the page.	How long does the editor keep the record locked?
+?	?	How often is the record lock renewed?
+Delivery fees	The carrier determines the fee from parcel weight and destination.	How much does parcel delivery cost?
+?	?	What discount does the carrier give for local delivery?
+Service refresh	Refresh the service credentials on every deployment.	When are service credentials refreshed?
+?	?	How many service credentials can be active at the same time?
+Dashboard polling	The dashboard reads alerts twice a minute while the tab is visible.	How often does the dashboard fetch alerts?
+?	?	What transport does the dashboard use for alerts?
+Rebuild workers	Use a separate rebuild worker for each available processor.	How many rebuild workers run at once?
+?	?	Which queue does the rebuild worker listen on?
+Receipt language	Render the receipt in the customer's preferred language.	Which language does the receipt use?
+?	?	Can buyers request a second receipt in another language?
+Priority matching	Sort candidates by score. Break ties with the earlier registration time.	What happens when two candidates have identical scores?
+?	?	What range does the candidate score have?
+Search requests	The public search endpoint uses GET to support bookmarkable queries.	Which HTTP method does the search endpoint use?
+?	?	How many results does a single search return?
+Retention policy	Purge upload logs after fourteen days.	How long should upload logs stay on disk?
+?	?	Which directory do we use for upload logs?

@@ -2,8 +2,8 @@ package parse
 
 import sitter "github.com/tree-sitter/go-tree-sitter"
 
-// goType returns the declaring type used in method qualified names.
-// A package qualifier or type arguments are not part of Box.Get.
+// goType strips type arguments and pointer wrappers. Keep the
+// qualifier in bindings so an imported Box can't become the local Box.
 func goType(n *sitter.Node, src []byte) string {
 	for n != nil {
 		switch n.Kind() {
@@ -14,7 +14,11 @@ func goType(n *sitter.Node, src []byte) string {
 		case "generic_type":
 			n = n.ChildByFieldName("type")
 		case "qualified_type":
-			n = n.ChildByFieldName("name")
+			pkg, name := n.ChildByFieldName("package"), n.ChildByFieldName("name")
+			if pkg == nil || name == nil {
+				return ""
+			}
+			return pkg.Utf8Text(src) + "." + name.Utf8Text(src)
 		default:
 			return ""
 		}
@@ -46,6 +50,10 @@ func goValues(decl *sitter.Node, src []byte) []TypeBinding {
 		}
 		value := right.NamedChild(j)
 		if value == nil {
+			// A successful type assertion can also bind an ok flag.
+			if i == 1 && j == 1 && right.NamedChild(0).Kind() == "type_assertion_expression" {
+				continue
+			}
 			return nil
 		}
 		j++
@@ -79,7 +87,7 @@ func goValueType(value *sitter.Node, src []byte) string {
 			value = value.ChildByFieldName("operand")
 		case "parenthesized_expression":
 			value = value.NamedChild(0)
-		case "composite_literal":
+		case "composite_literal", "type_assertion_expression":
 			return goType(value.ChildByFieldName("type"), src)
 		case "call_expression":
 			fn, args := value.ChildByFieldName("function"), value.ChildByFieldName("arguments")
@@ -92,6 +100,53 @@ func goValueType(value *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// A parameter in an anonymous function is only in scope in that
+// function. Names inside function types don't declare local values.
+func goParameterScope(name *sitter.Node, b *TypeBinding) bool {
+	if decl := name.Parent(); decl != nil && decl.Kind() == "parameter_declaration" {
+		p := decl.Parent().Parent()
+		switch p.Kind() {
+		case "function_type", "method_elem":
+			return false
+		case "func_literal", "function_declaration", "method_declaration":
+			b.StartByte, b.ScopeEnd = p.StartByte(), p.EndByte()
+		}
+	}
+	return true
+}
+
+// In a type switch the alias has a more specific type only inside
+// a case that names exactly one type.
+func (f *extraction) goTypeSwitch(name *sitter.Node) {
+	list := name.Parent()
+	if list == nil || list.Kind() != "expression_list" {
+		return
+	}
+	stmt := list.Parent()
+	if stmt == nil || stmt.Kind() != "type_switch_statement" || f.text(name) == "_" {
+		return
+	}
+	for i, count := uint(0), stmt.NamedChildCount(); i < count; i++ {
+		c := stmt.NamedChild(i)
+		if c.Kind() != "type_case" || c.HasError() {
+			continue
+		}
+		var typ *sitter.Node
+		for j, n := uint(0), c.ChildCount(); j < n; j++ {
+			if c.FieldNameForChild(uint32(j)) == "type" {
+				if typ != nil {
+					typ = nil
+					break
+				}
+				typ = c.Child(j)
+			}
+		}
+		if t := goType(typ, f.src); t != "" && t != "nil" {
+			f.Bindings = append(f.Bindings, TypeBinding{Name: f.text(name), TypeName: t, StartByte: c.StartByte(), ScopeEnd: c.EndByte()})
+		}
+	}
 }
 
 // Go's type_spec starts after the type keyword. Include that keyword in

@@ -22,6 +22,7 @@ func (e *Engine) reviewNeighbors(ctx context.Context, checkout *sourceCheckout, 
 		return ranked, nil
 	}
 	ops, err := e.localOperations(ctx, checkout.worktree, top)
+	traceSearch(ctx, "neighbors", ops)
 	if err != nil || len(ops) <= questionPage {
 		return ranked, err
 	}
@@ -58,6 +59,7 @@ func (e *Engine) reviewNeighbors(ctx context.Context, checkout *sourceCheckout, 
 		op.result.Score += op.semantic
 	}
 	at, replacement := page.selectNeighbor(extra)
+	traceSearch(ctx, "contenders", shortlist)
 	if replacement == nil {
 		return ranked, nil
 	}

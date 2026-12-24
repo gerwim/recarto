@@ -43,8 +43,8 @@ func TestInstallRepoScope(t *testing.T) {
 
 func TestEnsureMCPServerRefreshesOnBinaryDrift(t *testing.T) {
 	doc := map[string]any{}
-	ensureMCPServer(doc, "/old/recarto")
-	if !ensureMCPServer(doc, "/new/recarto") {
+	ensureMCPServer(doc, "/old/recarto", []any{"serve"})
+	if !ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Fatal("ensureMCPServer should report a change when the binary path drifts")
 	}
 	rc := doc["mcp"].(map[string]any)["recarto"].(map[string]any)
@@ -52,7 +52,7 @@ func TestEnsureMCPServerRefreshesOnBinaryDrift(t *testing.T) {
 	if cmd[0] != "/new/recarto" {
 		t.Errorf("command[0] = %v, want /new/recarto", cmd[0])
 	}
-	if ensureMCPServer(doc, "/new/recarto") {
+	if ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Error("ensureMCPServer should be a no-op when nothing drifts")
 	}
 }
@@ -63,7 +63,7 @@ func TestEnsureMCPServerPreservesEnabledFlag(t *testing.T) {
 		"command": []any{"/old/recarto", "serve"},
 		"enabled": false,
 	}}}
-	if !ensureMCPServer(doc, "/new/recarto") {
+	if !ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Fatal("expected a change for drifted command")
 	}
 	rc := doc["mcp"].(map[string]any)["recarto"].(map[string]any)
@@ -120,10 +120,10 @@ func TestEnsureMCPServerFormats(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := map[string]any{"mcp": tc.mcp}
-			if !ensureMCPServer(doc, "/new") {
+			if !ensureMCPServer(doc, "/new", []any{"serve"}) {
 				t.Fatal("expected a change")
 			}
-			if ensureMCPServer(doc, "/new") {
+			if ensureMCPServer(doc, "/new", []any{"serve"}) {
 				t.Error("second run should be a no-op")
 			}
 			mcp := doc["mcp"].(map[string]any)

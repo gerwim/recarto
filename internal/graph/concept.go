@@ -90,9 +90,11 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 	// Release it before encoding the question and descriptions.
 	var hits []conceptHit
 	var missing bool
+	traceSearch(ctx, "query", q)
 	err := e.st.ReadTx(ctx, func(c store.Conn) error {
 		var err error
 		hits, err = q.conceptHits(ctx, c, worktree, kind, lang, limit)
+		traceSearch(ctx, "lexical", hits)
 		if err == nil && kind == "" && lang == "" {
 			missing, err = q.missingScope(ctx, c, worktree, hits)
 		}
@@ -100,6 +102,7 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 			return err
 		}
 		hits, err = expandBehavior(ctx, c, worktree, q, hits, kind, lang)
+		traceSearch(ctx, "expanded", hits)
 		return err
 	})
 	expand := kind == "" && len(q.words) >= 3 && len(q.files) == 0 && len(q.hints.Files) == 0
@@ -133,10 +136,19 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 	}
 	// A partial match can help explain a strong one. A page made up
 	// entirely of weak guesses wastes the agent's context.
+	traceSearch(ctx, "eligible", ranked)
 	if !convincing {
+		weak := ranked
 		ranked = nil
+		if expand && lang == "" && len(weak) != 0 {
+			ranked, err = e.verifiedKeyReaders(ctx, worktree, q, weak)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	slices.SortStableFunc(ranked, compareConcepts)
+	traceSearch(ctx, "scored", ranked)
 	if behavior {
 		ranked = shortlistBehavior(ranked)
 		coverBehavior(ranked)
@@ -150,6 +162,7 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 		coverBehavior(ranked[:min(questionWindow, len(ranked))])
 	}
 	if expand {
+		traceSearch(ctx, "declarations", ranked)
 		ranked, err = e.expandConcept(ctx, worktree, lang, ranker, ranked, hits, mode)
 		if err != nil {
 			return nil, err
@@ -174,5 +187,6 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 	if !behavior && kind == "" && q.question && q.hints.unscoped(q.intent) && len(q.hints.Names) == 0 && len(q.files) == 0 {
 		preferLocalBodies(hits, out)
 	}
+	traceSearch(ctx, "final", out)
 	return out, nil
 }

@@ -127,26 +127,29 @@ func (e *Engine) reindexFile(ctx context.Context, worktree, path string, src []b
 // + VALUES coroutine, with no per-call round trip to amortize in an embedded
 // driver) — don't reintroduce it.
 type writeStmts struct {
-	id           int64
-	semantic     semanticWriter
-	node         *sql.Stmt
-	nodeUpd      *sql.Stmt
-	formUpd      *sql.Stmt
-	source       *sql.Stmt
-	ftsRow       *sql.Stmt
-	fts          *sql.Stmt
-	ftsStem      *sql.Stmt
-	ftsTri       *sql.Stmt
-	edge         *sql.Stmt
-	argument     *sql.Stmt
-	result       *sql.Stmt
-	member       *sql.Stmt
-	modulePath   *sql.Stmt
-	moduleCall   *sql.Stmt
-	moduleExport *sql.Stmt
-	packageName  *sql.Stmt
-	binding      *sql.Stmt
-	contains     *sql.Stmt
+	id             int64
+	semantic       semanticWriter
+	node           *sql.Stmt
+	nodeUpd        *sql.Stmt
+	formUpd        *sql.Stmt
+	source         *sql.Stmt
+	ftsRow         *sql.Stmt
+	fts            *sql.Stmt
+	ftsStem        *sql.Stmt
+	ftsTri         *sql.Stmt
+	edge           *sql.Stmt
+	argument       *sql.Stmt
+	result         *sql.Stmt
+	member         *sql.Stmt
+	moduleType     *sql.Stmt
+	moduleBase     *sql.Stmt
+	modulePath     *sql.Stmt
+	moduleCall     *sql.Stmt
+	moduleExport   *sql.Stmt
+	moduleReexport *sql.Stmt
+	packageName    *sql.Stmt
+	binding        *sql.Stmt
+	contains       *sql.Stmt
 }
 
 // Files, references and bindings have no identity outside this database.
@@ -206,11 +209,14 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 	s.edge = prep(`INSERT INTO edges(id,src_node_id,dst_name,dst_recv,kind,file_id,line,syntax,start_byte,rooted,arg_count)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
 	s.packageName = prep(`INSERT OR IGNORE INTO module_members(file_id,name) VALUES (?,?)`)
+	s.moduleType = prep(`INSERT OR REPLACE INTO module_types(file_id,local_name,specifier,name) VALUES (?,?,?,?)`)
+	s.moduleBase = prep(`INSERT OR REPLACE INTO module_bases(edge_id,specifier,namespace) VALUES (?,?,?)`)
 	s.modulePath = prep(`INSERT OR IGNORE INTO module_paths(file_id,specifier) VALUES (?,?)`)
+	s.moduleReexport = prep(`INSERT OR REPLACE INTO module_reexports(file_id,name,specifier,target) VALUES (?,?,?,?)`)
 	s.moduleExport = prep(`INSERT OR REPLACE INTO module_exports(file_id,name,node_id,uncertain) VALUES (?,?,?,?)`)
 	s.moduleCall = prep(`INSERT OR REPLACE INTO module_calls(edge_id,specifier,name,package_key) VALUES (?,?,?,?)`)
 	s.member = prep(`INSERT INTO member_receivers(edge_id,receiver,member) VALUES (?,?,?)`)
-	s.result = prep(`INSERT INTO call_results(edge_id,producer_id,awaited) VALUES (?,?,?)`)
+	s.result = prep(`INSERT INTO call_results(edge_id,producer_id,awaited,result_index,result_count) VALUES (?,?,?,?,?)`)
 	s.argument = prep(`INSERT INTO call_arguments(edge_id,parent_id,position,name,elements) VALUES (?,?,?,?,?)`)
 	s.binding = prep(`INSERT INTO type_bindings(id,file_id,name,type_name,scope_start_byte,scope_end_byte,rooted,member_owner)
 		 VALUES (?,?,?,?,?,?,?,?)`)
@@ -227,7 +233,7 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 func (s *writeStmts) Close() {
 	for _, st := range []*sql.Stmt{
 		s.node, s.nodeUpd, s.formUpd, s.source, s.semantic.stmt, s.ftsRow, s.fts, s.ftsStem, s.ftsTri,
-		s.edge, s.argument, s.result, s.member, s.binding, s.contains, s.modulePath, s.moduleCall, s.moduleExport, s.packageName,
+		s.edge, s.argument, s.result, s.member, s.binding, s.contains, s.moduleType, s.moduleBase, s.modulePath, s.moduleCall, s.moduleExport, s.moduleReexport, s.packageName,
 	} {
 		if st != nil {
 			_ = st.Close()
@@ -547,9 +553,9 @@ func (st *writeStmts) upsertFile(ctx context.Context, c store.Conn, worktree str
 	case errors.Is(err, sql.ErrNoRows):
 		fileID = st.nextID()
 		if _, err := c.ExecContext(ctx,
-			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,last_indexed_at,source_rowid)
-			 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			fileID, worktree, path, lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID); err != nil {
+			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,last_indexed_at,source_rowid,go_package)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			fileID, worktree, path, lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID, g.module.goPackage); err != nil {
 			return err
 		}
 		// A first index normally journals nothing (fresh-clone flood guard), but
@@ -598,14 +604,24 @@ func (st *writeStmts) upsertFile(ctx context.Context, c store.Conn, worktree str
 			}
 		}
 		// Surviving node IDs may lose or change their exported names.
-		if lang == "python" || lang == "go" {
+		if len(g.module.paths) > 0 || lang == "python" || lang == "go" {
 			if _, err := c.ExecContext(ctx, `DELETE FROM module_members WHERE file_id=?`, fileID); err != nil {
+				return err
+			}
+		}
+		if lang == "python" {
+			if _, err := c.ExecContext(ctx, `DELETE FROM module_types WHERE file_id=?`, fileID); err != nil {
 				return err
 			}
 		}
 		// Go package keys depend on declarations, not just the file path.
 		if lang == "go" {
 			if _, err := c.ExecContext(ctx, `DELETE FROM module_paths WHERE file_id=?`, fileID); err != nil {
+				return err
+			}
+		}
+		if len(g.module.paths) > 0 && moduleFamily(lang) == scriptModules {
+			if _, err := c.ExecContext(ctx, `DELETE FROM module_reexports WHERE file_id=?`, fileID); err != nil {
 				return err
 			}
 		}
@@ -623,8 +639,8 @@ func (st *writeStmts) upsertFile(ctx context.Context, c store.Conn, worktree str
 			}
 		}
 		if _, err := c.ExecContext(ctx,
-			`UPDATE files SET refresh_terms=0,reparse=0,language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,last_indexed_at=?,source_rowid=? WHERE id=?`,
-			lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID, fileID); err != nil {
+			`UPDATE files SET refresh_terms=0,reparse=0,language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,last_indexed_at=?,source_rowid=?,go_package=? WHERE id=?`,
+			lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID, g.module.goPackage, fileID); err != nil {
 			return err
 		}
 	}
@@ -674,13 +690,20 @@ func (st *writeStmts) writeDeclarations(ctx context.Context, worktree string, w 
 	return nil
 }
 
-func (st *writeStmts) writeRelations(ctx context.Context, fileID string, g fileGraph) error {
+func (st *writeStmts) writeBindings(ctx context.Context, fileID string, g fileGraph) error {
 	for i := range g.bindings {
 		b := &g.bindings[i]
 		if _, err := st.binding.ExecContext(ctx,
 			st.nextID(), fileID, b.name, b.typeName, b.scopeStart, b.scopeEnd, b.rooted, b.memberOwner); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (st *writeStmts) writeRelations(ctx context.Context, fileID string, g fileGraph) error {
+	if err := st.writeBindings(ctx, fileID, g); err != nil {
+		return err
 	}
 	if err := st.writeEdges(ctx, fileID, g); err != nil {
 		return err
@@ -716,8 +739,11 @@ func (s *writeStmts) writeEdges(ctx context.Context, fileID string, g fileGraph)
 	if err := s.writeModule(ctx, fileID, g, edgeID); err != nil {
 		return err
 	}
+	if err := s.writeModuleBases(ctx, g, edgeID); err != nil {
+		return err
+	}
 	for _, r := range g.results {
-		if _, err := s.result.ExecContext(ctx, edgeID(r.edge), edgeID(r.producer), r.awaited); err != nil {
+		if _, err := s.result.ExecContext(ctx, edgeID(r.edge), edgeID(r.producer), r.awaited, r.index, r.count); err != nil {
 			return err
 		}
 	}

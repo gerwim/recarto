@@ -72,6 +72,111 @@ func (*Ready) DrainQueue() int { return 20 }
 	}
 }
 
+func TestTypeMemberCompletePhrase(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	e, wt := indexedWorktree(t, map[string][]byte{"sensor.py": []byte(`class Sensor:
+    def is_active(self):
+        return self.n > 0
+    def is_connected_to(self, remote):
+        return self.connected_to(remote) != 0
+    def connected_to(self, remote):
+        """Check the connection to a remote host and return its port."""
+        return remote.port
+    def poll_status(self):
+        return self.is_active()
+    def is_active_now(self):
+        return self.n == 1
+`)})
+	ctx := t.Context()
+	owners, err := e.SymbolsNamed(ctx, wt, []string{"Sensor"}, 2)
+	if err != nil || len(owners) != 1 {
+		t.Fatalf("owners: %v %v", owners, err)
+	}
+	for _, tc := range []struct{ query, want string }{
+		{"How do I check whether it is active?", "is_active"},
+		{"Check whether it is connected to a remote host", "is_connected_to"},
+		{"How do I poll status while it is active?", "poll_status"},
+		{"How do I check active?", ""},
+		{"How do I check whether it is never active?", ""},
+		{"Is a disconnected receiver active?", ""},
+	} {
+		hit, _, err := e.TypeMember(ctx, wt, owners, tc.query, MaxEvidenceBytes)
+		if err != nil || hit.Name != tc.want {
+			t.Errorf("%s: got %q, %v, want %q", tc.query, hit.Name, err, tc.want)
+		}
+	}
+}
+
+func TestTypeMemberLinkedBodies(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	const code = `package queue
+type Queue struct{}
+func (q Queue) extendTimeout(t int) int { return 2*t }
+func (q Queue) timeout(t int) int {
+	if t > 0 { return q.extendTimeout(t) }
+	return -1
+}
+func (q Queue) writePendingMessage() { println("pending message") }
+func (q Queue) runBatch() { q.writePendingMessage() }
+func (q Queue) runTask() { println("running a task") }
+func (q Queue) acquireLock() { println("lock") }
+func (q Queue) lock(n int) { if n > 0 { println("lock acquired") } }
+`
+	e, wt := indexedWorktree(t, map[string][]byte{"queue.go": []byte(code)})
+	ctx := t.Context()
+	owners, err := e.SymbolsNamed(ctx, wt, []string{"Queue"}, 2)
+	if err != nil || len(owners) != 1 {
+		t.Fatalf("owners: %v %v", owners, err)
+	}
+	for _, tc := range []struct{ query, want string }{
+		{"What happens with a negative timeout when extending it?", "timeout"},
+		{"How do I extend timeout?", "extendTimeout"},
+		{"What happens to the pending message when running a batch?", "runBatch"},
+		{"What happens to the pending message when running a task?", "writePendingMessage"},
+		{"When acquiring a lock, who keeps it?", "acquireLock"},
+	} {
+		hit, _, err := e.TypeMember(ctx, wt, owners, tc.query, MaxEvidenceBytes)
+		if err != nil || hit.Name != tc.want {
+			t.Errorf("%s: got %q, %v, want %q", tc.query, hit.Name, err, tc.want)
+		}
+	}
+}
+
+func TestTypeMemberWrapper(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	const code = `class Manifest
+  # Compact the entries, removing blank names and duplicate rows.
+  def compact
+    copy = dup
+    copy.compact!
+    copy
+  end
+  def compact!
+    @rows.reject! { |row| row.name.blank? }
+    @rows.uniq!
+  end
+end`
+	e, wt := indexedWorktree(t, map[string][]byte{"list.rb": []byte(code)})
+	ctx := t.Context()
+	owners, err := e.SymbolsNamed(ctx, wt, []string{"Manifest"}, 2)
+	if err != nil || len(owners) != 1 {
+		t.Fatalf("owners: %v %v", owners, err)
+	}
+	query := "How does it compact blank names and duplicate rows?"
+	check := func(want string) {
+		t.Helper()
+		hit, _, err := e.TypeMember(ctx, wt, owners, query, MaxEvidenceBytes)
+		if err != nil || hit.Name != want {
+			t.Errorf("got %q, %v, want %q", hit.Name, err, want)
+		}
+	}
+	check("compact!")
+	if _, err := e.st.DB.Exec("DELETE FROM edge_candidates"); err != nil {
+		t.Fatal(err)
+	}
+	check("compact")
+}
+
 func TestTypeMemberAbstainsWhenUnsafeOrIncomplete(t *testing.T) {
 	t.Setenv("RECARTO_SEMANTIC", "0")
 	var many strings.Builder

@@ -10,7 +10,7 @@ import (
 // bulkLoadMinFiles is the worklist size above which a fresh index drops and
 // rebuilds the secondary indexes rather than maintaining them inline. Below it the
 // one-pass rebuild would not pay for itself.
-const bulkLoadMinFiles = 2000
+const bulkLoadMinFiles = 2 * indexBatchSize
 
 // graphSecondaryIndexes is the canonical set of non-PK, non-FTS indexes on the
 // bulk-written graph tables. During a large first index the writer otherwise
@@ -43,6 +43,7 @@ var graphSecondaryIndexes = []struct{ name, create string }{
 	{"idx_module_call_package", `CREATE INDEX IF NOT EXISTS idx_module_call_package ON module_calls(package_key) WHERE package_key<>''`},
 	{"idx_module_specifier", `CREATE INDEX IF NOT EXISTS idx_module_specifier ON module_paths(specifier)`},
 	{"idx_module_export_node", `CREATE INDEX IF NOT EXISTS idx_module_export_node ON module_exports(node_id)`},
+	{"idx_module_reexport_source", `CREATE INDEX IF NOT EXISTS idx_module_reexport_source ON module_reexports(specifier)`},
 	{"idx_module_call_specifier", `CREATE INDEX IF NOT EXISTS idx_module_call_specifier ON module_calls(specifier)`},
 	{"idx_receiver_member", `CREATE INDEX IF NOT EXISTS idx_receiver_member ON member_receivers(member)`},
 	{"idx_results_producer", `CREATE INDEX IF NOT EXISTS idx_results_producer ON call_results(producer_id)`},
@@ -95,7 +96,7 @@ var createIndexHook func(name string)
 // from wherever the last attempt stopped.
 func (e *Engine) createGraphSecondaryIndexes(ctx context.Context) error {
 	for _, ix := range graphSecondaryIndexes {
-		err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		err := e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 			_, err := c.ExecContext(ctx, ix.create)
 			return err
 		})

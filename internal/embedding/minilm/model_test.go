@@ -17,8 +17,11 @@ import (
 	"time"
 )
 
+// Capture the original asset before any test loads and packs it.
+var assetDigest = sha256.Sum256(weights)
+
 func TestAssetIntegrity(t *testing.T) {
-	if got := fmt.Sprintf("%x", sha256.Sum256(weights)); got != "c45ef5ba13b70bbe80041ae282e8b39a3b8635685468d1017aca6c7e17bdf978" {
+	if got := fmt.Sprintf("%x", assetDigest); got != "c45ef5ba13b70bbe80041ae282e8b39a3b8635685468d1017aca6c7e17bdf978" {
 		t.Errorf("unexpected model digest %s", got)
 	}
 	if got := fmt.Sprintf("%x", sha256.Sum256(vocab)); got != "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3" {
@@ -125,16 +128,22 @@ func TestSkipInference(t *testing.T) {
 func TestQuantizedMultiply(t *testing.T) {
 	t.Logf("kernel %d", fastKernel)
 	rng := rand.New(rand.NewPCG(4, 11))
-	const outputs = 8
+	const outputs = 64
 	w := &workspace{}
 	for _, k := range []int{Dim, inner} {
-		l := linear{matrix{make([]float32, outputs), make([]byte, outputs*k)}, make([]float32, outputs)}
+		l := linear{matrix: matrix{make([]float32, outputs), make([]byte, outputs*k)}, bias: make([]float32, outputs)}
 		for j := range outputs {
 			l.scales[j] = 1
 			for i := range k {
 				v := int8(rng.IntN(255) - 127)
-				if j == 0 {
+				switch j {
+				case 0:
 					v = -127
+				case 1:
+					v = 127
+				case 2:
+					// Cancellation crosses the 128-bit lanes in the wide kernel.
+					v = int8(127 * (2*(i/16%2) - 1))
 				}
 				l.data[j*k+i] = byte(v)
 			}
@@ -145,13 +154,18 @@ func TestQuantizedMultiply(t *testing.T) {
 				w.quant[i*k+j] = int8(rng.IntN(255) - 127)
 				if i < 3 {
 					w.quant[i*k+j] = int8(127 * (i - 1))
+				} else if i == 3 {
+					w.quant[i*k+j] = int8(127 * (2*(j/16%2) - 1))
 				}
 			}
 		}
+		fast := l
+		fast.data = slices.Clone(l.data)
+		fast.prepare()
 		for n := 1; n <= 8; n++ {
 			out := make([]float32, (n+4)*outputs)
 			ref := make([]float32, len(out))
-			l.mul(w, n, out)
+			fast.mul(w, n, out)
 			l.multiply(w, n, ref, 0)
 			if !slices.Equal(out, ref) {
 				t.Fatalf("kernel differs from portable implementation, n=%d k=%d", n, k)
@@ -171,6 +185,51 @@ func TestQuantizedMultiply(t *testing.T) {
 	}
 }
 
+// The wide kernel scales its output in vector registers. Exercise
+// nonunit scales, bias, many token rows sharing one correction and
+// a partial final tile with sentinel values just past the output.
+func TestScaledMultiply(t *testing.T) {
+	rng := rand.New(rand.NewPCG(12, 31))
+	w := &workspace{}
+	const outputs = 64
+	for _, cols := range []int{Dim, inner} {
+		l := linear{matrix: matrix{make([]float32, outputs), make([]byte, outputs*cols)}, bias: make([]float32, outputs)}
+		for i := range l.data {
+			l.data[i] = byte(rng.IntN(255) - 127)
+		}
+		for j := range outputs {
+			l.scales[j] = rng.Float32() * .01
+			l.bias[j] = rng.Float32() - .5
+		}
+		for j := range w.quant[:limit*cols] {
+			w.quant[j] = int8(rng.IntN(255) - 127)
+		}
+		for i := range w.scales {
+			w.scales[i] = rng.Float32() * .03
+		}
+		fast := l
+		fast.data = slices.Clone(l.data)
+		fast.prepare()
+		for _, n := range []int{1, 6, 17, limit - 1, limit} {
+			got := make([]float32, (n+4)*outputs)
+			for i := range got {
+				got[i] = -12345
+			}
+			want := slices.Clone(got)
+			fast.mul(w, n, got)
+			l.multiply(w, n, want, 0)
+			for i, v := range got {
+				if i >= n*outputs && v != -12345 {
+					t.Fatalf("wrote past the last token at %d", i)
+				}
+				if v != want[i] {
+					t.Fatalf("n=%d cols=%d output[%d] = %v, want %v", n, cols, i, v, want[i])
+				}
+			}
+		}
+	}
+}
+
 func TestGELU(t *testing.T) {
 	for i := -10000; i <= 10000; i++ {
 		x := float32(i) / 1000
@@ -179,6 +238,69 @@ func TestGELU(t *testing.T) {
 		want := 0.5 * float64(x) * (1 + math.Erf(float64(x)/math.Sqrt2))
 		if math.Abs(float64(value[0])-want) > 0.000003 {
 			t.Fatalf("GELU(%v) = %.8f, want %.8f", x, value[0], want)
+		}
+	}
+}
+
+func TestGELUInterpolation(t *testing.T) {
+	// Cover exact table points, intermediate values and both endpoints.
+	// Put out-of-range values in the same vector as interior values.
+	values := make([]float32, inner*8)
+	for i := range values {
+		values[i] = float32(i-6*geluResolution*4) / (geluResolution * 4)
+	}
+	copy(values, []float32{23, -8, 0, -6.001, -6, 6, 6.001, 4, -4})
+	for _, length := range []int{1, 15, 16, 17, inner, len(values)} {
+		got := slices.Clone(values[:length])
+		gelu(got)
+		for i, x := range values[:length] {
+			p := x*geluResolution + 6*geluResolution
+			j := int(p)
+			want := max(x, 0)
+			if uint(j) < uint(len(geluTable)-1) {
+				want = geluTable[j] + (p-float32(j))*(geluTable[j+1]-geluTable[j])
+			}
+			if got[i] != want {
+				t.Fatalf("interpolation at %v: got %v, want %v", x, got[i], want)
+			}
+		}
+	}
+}
+
+func TestResidualNorm(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1234, 33))
+	floats := func(size int) []float32 {
+		v := make([]float32, size)
+		for i := range v {
+			v[i] = rng.Float32()*4 - 2
+		}
+		return v
+	}
+	n := norm{scale: floats(Dim), bias: floats(Dim)}
+	src := floats(7 * Dim)
+	clear(src[:Dim])
+	for _, residual := range [][]float32{nil, floats(len(src))} {
+		got := slices.Clone(src)
+		n.apply(got, residual)
+		want := slices.Clone(src)
+		for i, v := range residual {
+			want[i] += v
+		}
+		for i := 0; i < len(want); i += Dim {
+			row := want[i : i+Dim]
+			var sum, square float64
+			for _, v := range row {
+				sum += float64(v)
+				square += float64(v) * float64(v)
+			}
+			mean := sum / Dim
+			inv := float32(1 / math.Sqrt(square/Dim-mean*mean+1e-12))
+			for j, v := range row {
+				want := (v-float32(mean))*inv*n.scale[j] + n.bias[j]
+				if got[i+j] != want {
+					t.Fatalf("normalization at %d: got %v, want %v", i+j, got[i+j], want)
+				}
+			}
 		}
 	}
 }

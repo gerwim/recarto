@@ -82,14 +82,20 @@ func (e *Engine) Resolve(ctx context.Context, worktree string, prog Progress) er
 			return err
 		}
 		prog.Phase("resolving references (1/8: module calls)")
-		if err := markModuleReceivers(ctx, c, worktree, m); err != nil {
+		if err := markModuleBindings(ctx, c, worktree, m); err != nil {
 			return err
 		}
 		if err := foldStrategy(ctx, c, m, allImportedCalls+returningCandidates, worktree); err != nil {
 			return err
 		}
+		if err := foldStrategy(ctx, c, m, allReexportedCalls+returningCandidates, worktree); err != nil {
+			return err
+		}
 		prog.Phase("resolving references (2/8: typed receivers)")
 		if err := foldStrategy(ctx, c, m, stratTypedReceiver+returningCandidates, worktree); err != nil {
+			return err
+		}
+		if err := foldStrategy(ctx, c, m, stratGoPromoted+returningCandidates, worktree); err != nil {
 			return err
 		}
 		if err := foldStrategy(ctx, c, m, stratInherited+returningCandidates, worktree); err != nil {
@@ -158,8 +164,10 @@ DELETE FROM edge_candidates WHERE edge_id IN (
 	return err
 }
 
-const dropReceiverTypes = `DROP TABLE IF EXISTS recv_types;`
-const receiverTypes = `CREATE TEMP TABLE recv_types (
+const dropReceiverTypes = `DROP TABLE IF EXISTS recv_types; DROP TABLE IF EXISTS python_mro;`
+const receiverTypes = `CREATE TEMP TABLE python_mro(
+  root_id TEXT, node_id TEXT, position INTEGER, PRIMARY KEY(root_id,node_id)) WITHOUT ROWID;
+CREATE TEMP TABLE recv_types (
   edge_id     TEXT,
   dst_name    TEXT,
   ef_language TEXT,
@@ -168,6 +176,8 @@ const receiverTypes = `CREATE TEMP TABLE recv_types (
   file_id     TEXT,
   local_class INTEGER,
   rooted INTEGER,
+  rust_method TEXT,
+  python_class TEXT,
   arg_count INTEGER);`
 
 // buildReceiverTypes materializes the distinct types of each receiver
@@ -218,6 +228,7 @@ SELECT tb.file_id, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
 	}
 	defer func() { _ = stmt.Close() }() // a statement close frees memory only; the transaction reports write errors
 
+	var pythonReceivers bool
 	seen := map[receiverType]struct{}{} // DISTINCT type per edge; reused across edges
 	for _, e := range m.calls {
 		if e.dstRecv == "" || e.syntax == "new" || e.syntax == "result" || e.rooted {
@@ -240,6 +251,7 @@ SELECT tb.file_id, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
 			continue
 		}
 		lang := m.files[e.fileID].lang
+		pythonReceivers = pythonReceivers || lang == "python"
 		clear(seen)
 		for _, b := range bs {
 			if b.start == lo && b.end == hi {
@@ -255,6 +267,31 @@ SELECT tb.file_id, tb.name, tb.type_name, tb.scope_start_byte, tb.scope_end_byte
 					return err
 				}
 			}
+		}
+	}
+	if _, err := c.ExecContext(ctx, rustSelfMethods); err != nil {
+		return err
+	}
+	if pythonReceivers {
+		if err := bindPythonTypes(ctx, c, worktree); err != nil {
+			return err
+		}
+		if err := scan(ctx, c, `SELECT rt.edge_id,`+noPythonParent+` FROM recv_types rt WHERE rt.python_class IS NOT NULL`, func(r *sql.Rows) error {
+			var id string
+			var noParent bool
+			if err := r.Scan(&id, &noParent); err != nil {
+				return err
+			}
+			m.edges[id].imported = true
+			m.edges[id].noGuess = noParent
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if len(m.pyClasses) != 0 {
+		if err := pythonMethodOrder(ctx, c, worktree); err != nil {
+			return err
 		}
 	}
 	return bindDerivedReceivers(ctx, c, worktree, m)
@@ -297,7 +334,7 @@ func resolveNameFallback(ctx context.Context, c store.Conn, m *resolveMaps) erro
 	var cand []denormWinner
 	for _, e := range m.calls {
 		// Explicit base calls can bind only through the class hierarchy.
-		if e.winner != nil || e.dstName == "" || e.dstRecv == "super()" || e.rooted && e.syntax != "new" ||
+		if e.winner != nil || e.dstName == "" || e.noGuess || e.imported && e.dstRecv == "" || e.dstRecv == "super()" || e.rooted && e.syntax != "new" ||
 			(e.dstRecv == "base" && files[e.fileID].lang == "csharp") {
 			continue
 		}
@@ -401,7 +438,7 @@ func resolveImplicitConstructors(ctx context.Context, c store.Conn, m *resolveMa
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, e := range m.calls {
-		if e.winner != nil || len(m.types[e.dstName]) == 0 || e.dstName == "" {
+		if e.winner != nil || e.noGuess || e.imported && e.dstRecv == "" || len(m.types[e.dstName]) == 0 || e.dstName == "" {
 			continue
 		}
 		lang := m.files[e.fileID].lang

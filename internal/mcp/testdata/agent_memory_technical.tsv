@@ -1,0 +1,41 @@
+title	body	task
+Audio seek table	FindPreviousKeyframe walks backwards from the requested sample. Playback resumes at that frame and discards samples until the target position.	Why does seeking into a recording read audio before the chosen position?
+?	?	How often is a keyframe added to a recording?
+Audio export	WriteWaveHeader leaves room for the chunk length. FinishExport seeks back and fills it from the actual byte count.	When do we know the final length to put in the WAV header?
+?	?	Which sample rate does the WAV exporter use?
+Build log truncation	KeepLogTail retains the final 64 KiB of a failed build. Store the complete compiler output as an artifact.	Where can I see the first error if it has vanished from the failed build log?
+?	?	Who can download a build log artifact after the project is archived?
+Local compiler cache	CacheKeyForBuild includes the exact compiler version and target triple, even when the source tree is unchanged.	Why did a compiler upgrade cause a cache miss on an unchanged project?
+?	?	How long does the build cache keep old compiler results?
+Page orientation	Before computing a crop box, apply the rotation recorded in the PDF page dictionary. Use the resulting width and height in CropToPage.	Which dimensions should I use when cropping a sideways page?
+?	?	What is the default paper size for a PDF page without dimensions?
+Document preview	The preview uses RenderPageAtScale at half resolution on battery power. Printing always uses the source document.	Why does the PDF preview look blurry when I unplug my laptop?
+?	?	Which image format does the thumbnail cache store?
+Connection cleanup	When the server closes an idle database connection, discard it. Retry the first read on a new connection only if no rows were delivered.	Can we restart a query after we already gave a row to the caller?
+?	?	How often does the database client ping idle connections?
+Read replicas	Use the primary for all reads inside a transaction. PickReadReplica runs only outside a transaction.	Why does a read-only SQL transaction still reach the primary?
+?	?	How many read replicas does each database shard have?
+Markdown heading links	MakeSectionSlug strips punctuation, then appends a counter to disambiguate duplicate headings within one article.	What happens to the URL fragment for a repeated heading?
+?	?	What encoding does the heading slug use for accented letters?
+Markdown table layout	The HTML renderer reads the alignment markers in the delimiter row. A colon on each side means centered text.	How can I center one column of a table without writing CSS?
+?	?	Which CSS class does the renderer add to a table with a header?
+Mail attachments	DecodeAttachmentName prefers the extended filename parameter over the plain one so non-ASCII names survive.	Why does the attachment use a different name from the plain filename field?
+?	?	What file size limit does the mail server enforce on attachments?
+Mail deduplication	DedupKey uses the source mailbox and the remote UID. Moving a message to another mailbox creates a new key.	Can a message show up twice after it moves to another folder?
+?	?	How long do we keep old message identifiers in the duplicate filter?
+Mobile map download	ResumeRegion verifies the stored tile manifest against the remote revision before reusing a partial download. Restart when they differ.	Why did the offline map download start over after the server published an update?
+?	?	Can users resume map downloads over a cellular connection?
+Map labels	Hide labels that overlap an icon. SuppressLabel checks the icon bounds after applying the current zoom.	Why can zooming in make a street name visible next to a marker?
+?	?	Which font does the map use for street names?
+Archive extraction	UnpackEntry compares the CRC with the value in the directory after streaming the final block. A mismatch removes the output file.	Why did a file disappear after the last block of a ZIP entry was written?
+?	?	How much temporary storage does a ZIP extraction require?
+Archive creation	SortEntryNames orders ZIP entries by their encoded name bytes so repeated builds produce the same archive order.	What keeps the order of paths stable between archive builds?
+?	?	Which compression level does the ZIP writer choose for large files?
+Terminal input	During a bracketed paste the terminal collects line breaks as text until the end marker. A pasted newline must never submit a command.	Why does pasting a command with a final newline leave it sitting at the prompt?
+?	?	What is the maximum length of a paste into the terminal?
+Terminal history	HistoryAppend drops a line if it matches the last entry exactly. Consecutive commands that differ only by whitespace both survive.	Does entering the same command twice with an extra space create a second history entry?
+?	?	How many commands survive between terminal sessions?
+Report dates	Use the configured business time zone to compute the report date. Convert the start and end of that day to UTC separately.	How do we choose the UTC boundaries for a daily report when the clocks change?
+?	?	When does the scheduler begin generating a daily report?
+Report recipients	ExpandRecipientGroups takes a snapshot when the report is queued. A retry reuses that list even if membership changes.	Why did someone who just left the group receive a retried report?
+?	?	Can administrators add individual recipients to an already queued report?

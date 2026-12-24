@@ -12,7 +12,8 @@ import (
 
 // Parse returns the tree and the grammar that accepted it. The caller owns
 // the tree. Plain .h is ambiguous. Prefer C, retry ambiguous headers as
-// C++ or Objective-C, and keep the original tree if neither parses cleanly.
+// C++ or Objective-C. A complete template can identify a C++ header
+// even if unexpanded macros elsewhere prevent a clean parse.
 func Parse(id, path string, src []byte, ranges ...sitter.Range) (*sitter.Tree, string, error) {
 	flow := len(ranges) == 0 && flowFile(id, src)
 	if flow {
@@ -90,6 +91,12 @@ func parseSource(id, path string, src []byte, ranges []sitter.Range) (*sitter.Tr
 			tree.Close()
 			return header, alternate, nil
 		}
+		if alternate == "cpp" && preferTemplateHeader(tree, header, src) {
+			// A later clean Objective-C parse still takes precedence.
+			tree.Close()
+			tree, id = header, alternate
+			continue
+		}
 		header.Close()
 	}
 	return tree, id, nil
@@ -157,6 +164,22 @@ func parse(id string, src []byte, ranges []sitter.Range) (*sitter.Tree, error) {
 	// callback. Use its native timeout until the binding releases that handle.
 	budget := min(uint64(30_000_000), 1_000_000+8*uint64(len(src)))
 	return parseLimited(id, src, ranges, budget)
+}
+
+// DeclarationSource provides the syntax needed to parse a declaration
+// alone. The prefix has no line breaks. Subtract its byte length when
+// mapping a range back to the original fragment.
+func DeclarationSource(id, kind string, fragment []byte) ([]byte, int) {
+	if kind == "method" && (id == "javascript" || id == "typescript" || id == "tsx") {
+		// A method at the top level is a syntax error. Both object and
+		// class methods can be read in a class body.
+		const prefix = "class C {"
+		src := make([]byte, 0, len(prefix)+len(fragment)+2)
+		src = append(src, prefix...)
+		src = append(src, fragment...)
+		return append(src, '\n', '}'), len(prefix)
+	}
+	return fragment, 0
 }
 
 // ParseSourceRange picks a fragment's grammar from the whole file.

@@ -16,10 +16,19 @@ import (
 	"github.com/gerwim/recarto/internal/version"
 )
 
+// Catalogue controls which tools a single stdio session offers. A smaller
+// catalogue cannot turn on a feature that the user disabled.
+type Catalogue bool
+
+const (
+	AllTools Catalogue = false
+	TaskOnly Catalogue = true
+)
+
 // NewServer builds the Recarto MCP server with every tool a's features leave on
 // registered against a.
 func NewServer(a *app.App) *sdk.Server {
-	return newServer(a.Served(), func(context.Context) (*app.App, error) { return a, nil })
+	return AllTools.newServer(a.Served(), func(context.Context) (*app.App, error) { return a, nil })
 }
 
 // newServer builds the server sv describes; each tool call runs against the App
@@ -27,8 +36,14 @@ func NewServer(a *app.App) *sdk.Server {
 // logic lives in SDK-free handlers (handlers.go), so an SDK upgrade or breaking
 // change touches this file alone (the same isolation principle as the swappable
 // Lexical backend).
-func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.Server {
-	s := sdk.NewServer(&sdk.Implementation{Name: "recarto", Version: version.Version}, &sdk.ServerOptions{Instructions: serverInstructions(sv.Features)})
+func (tools Catalogue) newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.Server {
+	s := sdk.NewServer(&sdk.Implementation{Name: "recarto", Version: version.Version}, &sdk.ServerOptions{Instructions: tools.serverInstructions(sv.Features)})
+	if tools == TaskOnly {
+		if sv.Features.On(features.GraphTools) {
+			tools.addTask(s, sv, get)
+		}
+		return s
+	}
 	sessionID := "mcp:" + ids.New()
 	f := sv.Features
 	if f.On(features.MemoryTools) {
@@ -70,11 +85,7 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 			})
 	}
 	if f.On(features.GraphTools) {
-		taskDesc := "Find code, settings, literals, tests, changes and links"
-		if f.On(features.MemoryTools) {
-			taskDesc += ", plus related memories and fixes"
-		}
-		addTool(s, sv, get, "get_task_context", taskDesc+". Default 550 tokens.", GetTaskContext)
+		tools.addTask(s, sv, get)
 		addTool(s, sv, get, "analyze_impact",
 			"Find likely affected callers, uses and tests. Static evidence with path confidence. Default 800 tokens.",
 			AnalyzeImpact)
@@ -120,6 +131,14 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 	return s
 }
 
+func (tools Catalogue) addTask(s *sdk.Server, sv app.Served, get func(context.Context) (*app.App, error)) {
+	desc := "Find code, settings, literals, tests, changes and links"
+	if sv.Features.On(features.MemoryTools) {
+		desc += ", plus related memories and fixes"
+	}
+	addTool(s, sv, get, "get_task_context", desc+". Default 550 tokens.", tools.getTaskContext)
+}
+
 // Keep the canonical-identifier explanation identical across list tools.
 const omittedName = " Missing name means the last segment of qualified_name."
 
@@ -156,12 +175,12 @@ func addToolSchema[In, Out any](s *sdk.Server, get func(context.Context) (*app.A
 
 // Serve runs the MCP server over stdio until the client disconnects. It is the
 // body of `recarto serve`: the handshake is answered before any store opens.
-func Serve(ctx context.Context, cfg app.Config) error {
+func (tools Catalogue) Serve(ctx context.Context, cfg app.Config) error {
 	sv, cfg, err := prepareServe(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	return serve(ctx, sv, func(ctx context.Context) (*app.App, error) { return app.OpenContext(ctx, cfg) },
+	return tools.serve(ctx, sv, func(ctx context.Context) (*app.App, error) { return app.OpenContext(ctx, cfg) },
 		&sdk.StdioTransport{})
 }
 
@@ -186,7 +205,15 @@ func prepareServe(ctx context.Context, cfg app.Config) (app.Served, app.Config, 
 // serve is Serve with the opener and transport injected, so tests can drive the
 // full serve path — including the background open and sync goroutine — over an
 // in-memory transport. It owns, and closes, the App open returns.
-func serve(ctx context.Context, sv app.Served, open func(context.Context) (*app.App, error), t sdk.Transport) error {
+func (tools Catalogue) serve(ctx context.Context, sv app.Served, open func(context.Context) (*app.App, error), t sdk.Transport) error {
+	if tools == TaskOnly {
+		if !sv.Features.On(features.GraphTools) {
+			return errors.New("serve --task-only requires graph-tools")
+		}
+		// A single-tool session cannot satisfy general hook suggestions.
+		// Leave any full server's independent markers alone.
+		sv.RepoIDs = nil
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Hooks point at the MCP tools only while a server marks their repo
@@ -202,7 +229,7 @@ func serve(ctx context.Context, sv app.Served, open func(context.Context) (*app.
 		defer release()
 	}
 	o := startOpen(ctx, open)
-	err := newServer(sv, o.get).Run(ctx, t)
+	err := tools.newServer(sv, o.get).Run(ctx, t)
 	// The cancel interrupts a running check, but an open in progress may be
 	// repairing: leaving mid-repair risks the quarantine/install window, so wait.
 	cancel()

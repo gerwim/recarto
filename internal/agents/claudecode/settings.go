@@ -15,7 +15,7 @@ import (
 // entry when absent and refreshes the command/args in place when a shipped
 // update drifts them (e.g. the binary moved), preserving any unrelated keys the
 // user added. It reports whether it changed doc.
-func ensureMCPServer(doc map[string]any, binary string) bool {
+func ensureMCPServer(doc map[string]any, binary string, args []any) bool {
 	servers, ok := doc["mcpServers"].(map[string]any)
 	if !ok {
 		servers = map[string]any{}
@@ -25,7 +25,7 @@ func ensureMCPServer(doc map[string]any, binary string) bool {
 	if !ok {
 		servers["recarto"] = map[string]any{
 			"command": binary,
-			"args":    []any{"serve"},
+			"args":    args,
 		}
 		return true
 	}
@@ -34,8 +34,8 @@ func ensureMCPServer(doc map[string]any, binary string) bool {
 		existing["command"] = binary
 		changed = true
 	}
-	if !reflect.DeepEqual(existing["args"], []any{"serve"}) {
-		existing["args"] = []any{"serve"}
+	if !reflect.DeepEqual(existing["args"], args) {
+		existing["args"] = args
 		changed = true
 	}
 	return changed

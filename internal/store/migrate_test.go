@@ -441,14 +441,11 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 
 // ExpectedSchemaVersion pins the on-disk contract for both fresh stores
 // and upgrade tests in the external test package.
-const ExpectedSchemaVersion = 58
+const ExpectedSchemaVersion = 65
 
 func TestSchemaVersion(t *testing.T) {
 	if schemaVersion != ExpectedSchemaVersion {
 		t.Fatalf("schemaVersion = %d, want %d", schemaVersion, ExpectedSchemaVersion)
-	}
-	if len(migrations) != schemaVersion {
-		t.Fatalf("len(migrations) = %d, want %d", len(migrations), schemaVersion)
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -1379,6 +1376,271 @@ func TestRustReceiverMigration(t *testing.T) {
 	} {
 		if got := scalar(t, db, q); got != 1 {
 			t.Errorf("%s matched %d, want 1", q, got)
+		}
+	}
+}
+
+func TestRustSelfMigrationOnlyRevisitsCompetingCalls(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:62]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('a','/lib','lib.rs','rust','h',1,1,1,2,0), ('b','/lib','build.rs','rust','h',1,1,1,0,0),
+ ('one','/app','one.rs','rust','h',1,1,1,0,0), ('other','/app','other.rs','rust','h',1,1,1,0,0),
+ ('py','/app','lib.py','python','h',1,1,1,0,0), ('older','/app','old.rs','rust','h',1,1,1,0,1);
+ INSERT INTO nodes(id, file_id,kind,name,start_byte,end_byte,start_line,end_line)
+ VALUES ('x','a','method','run',0,10,1,1),('y','b','method','run',0,10,1,1);
+ INSERT INTO edges(id,file_id,kind,dst_recv,line)
+ SELECT id,id,'calls',CASE id WHEN 'b' THEN 'Self' WHEN 'other' THEN 'x' ELSE 'self' END,1 FROM files;
+ INSERT INTO edge_candidates(edge_id,dst_node_id,method)
+ SELECT e.id,n.id,'typed' FROM edges e CROSS JOIN nodes n WHERE e.id<>'one' OR n.id='x';
+ INSERT INTO meta VALUES('graph_token:/lib','current'),('graph_token:/app','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:63]); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE reparse=5 AND id IN ('a','b')`:                 2,
+		`SELECT count(*) FROM files WHERE reparse=0`:                                     3,
+		`SELECT count(*) FROM files WHERE id='older' AND reparse=1`:                      1,
+		`SELECT count(*) FROM files WHERE id='a' AND refresh_terms=2`:                    1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v62:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/app' AND value='ok'`:          1,
+	} {
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
+		}
+	}
+}
+
+func TestTemplateHeaderMigration(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:58]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('header','/lib','src/defs.h','c','h',1,1,1,2,0),
+ ('old','/lib','old.h','c','h',1,1,1,0,2),
+ ('cpp','/other','box.h','cpp','h',1,1,1,0,0),
+ ('objc','/other','main.h','objc','h',1,1,1,0,0),
+ ('c','/other','impl.c','c','h',1,1,1,0,0);
+ INSERT INTO meta VALUES('graph_token:/lib','current'),('graph_token:/other','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:59]); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE id='header' AND reparse=6 AND refresh_terms=2`: 1,
+		`SELECT count(*) FROM files WHERE id='old' AND reparse=2`:                        1,
+		`SELECT count(*) FROM files WHERE worktree='/other' AND reparse=0`:               3,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v58:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:        1,
+	} {
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
+		}
+	}
+}
+
+func TestScriptForwardingMigration(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:59]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('tsx','/web','src/view.tsx','tsx','h',1,1,1,2,0),
+ ('js','/web','src/index.js','javascript','h',1,1,1,0,0),
+ ('ts','/lib','src/api.ts','typescript','h',1,1,1,0,0),
+ ('old','/lib','client.ts','typescript','h',1,1,1,0,3),
+ ('header','/other','box.h','c','h',1,1,1,0,6),
+ ('py','/other','main.py','python','h',1,1,1,0,0);
+ INSERT INTO meta VALUES('graph_token:/web','a'),('graph_token:/lib','b'),('graph_token:/other','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:60]); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE reparse=7`:                                      3,
+		`SELECT count(*) FROM files WHERE id='tsx' AND refresh_terms=2`:                   1,
+		`SELECT count(*) FROM files WHERE id='old' AND reparse=3`:                         1,
+		`SELECT count(*) FROM files WHERE id='header' AND reparse=6`:                      1,
+		`SELECT count(*) FROM meta WHERE key GLOB 'graph_token:*' AND value GLOB 'v59:*'`: 2,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:         1,
+		`SELECT count(*) FROM module_reexports`:                                           0,
+	} {
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
+		}
+	}
+}
+
+func TestGoMethodMigration(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:60]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('go','/a','lib.go','go','h',1,1,1,2,0),
+ ('old','/b','lib.go','go','h',1,1,1,0,3),
+ ('older','/b','test.go','go','h',1,1,1,0,4),
+ ('script','/a','lib.js','javascript','h',1,1,1,0,7),
+ ('other','/c','lib.py','python','h',1,1,1,0,0);
+ INSERT INTO meta VALUES('graph_token:/a','old'),('graph_token:/b','pending'),('graph_token:/c','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:61]); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE id='go' AND go_package='' AND reparse=8 AND refresh_terms=2`:         1,
+		`SELECT count(*) FROM files WHERE reparse=3 AND language='go'`:                                         2,
+		`SELECT count(*) FROM files WHERE id='script' AND reparse=7`:                                           1,
+		`SELECT count(*) FROM meta WHERE key GLOB 'graph_token:*' AND value GLOB 'v60:*'`:                      2,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/c' AND value='ok'`:                                  1,
+		`SELECT count(*) FROM pragma_table_info('call_results') WHERE name IN ('result_index','result_count')`: 2,
+	} {
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
+		}
+	}
+}
+
+func TestWebBaseMigration(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:61]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('js','/a','main.js','javascript','h',1,1,1,0,7),
+ ('tsx','/a','ui.tsx','tsx','h',1,1,1,2,3),
+ ('plain','/a','api.ts','typescript','h',1,1,1,0,7),
+ ('embedded','/b','app.vue','vue','h',1,1,1,0,0),
+ ('other','/c','core.py','python','h',1,1,1,0,0);
+ INSERT INTO edges(id,kind,file_id,line) VALUES
+ ('1','extends','js',1),('2','implements','tsx',1),('3','calls','plain',1),
+ ('4','extends','embedded',2),('5','extends','other',2);
+ INSERT INTO meta VALUES('graph_token:/a','old'),('graph_token:/b','previous'),('graph_token:/c','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:62]); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE id='embedded' AND reparse=9`:                    1,
+		`SELECT count(*) FROM files WHERE id='js' AND reparse=7`:                          1,
+		`SELECT count(*) FROM files WHERE id='tsx' AND reparse=3 AND refresh_terms=2`:     1,
+		`SELECT count(*) FROM files WHERE id='plain' AND reparse=7`:                       1,
+		`SELECT count(*) FROM files WHERE id='other' AND reparse=0`:                       1,
+		`SELECT count(*) FROM meta WHERE key GLOB 'graph_token:*' AND value GLOB 'v61:*'`: 2,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/c' AND value='ok'`:             1,
+	} {
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
+		}
+	}
+}
+
+func TestPythonOrderMigration(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:63]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('a','/lib','views.py','python','h',1,1,1,2,0), ('pending','/lib','other.py','python','h',1,1,1,0,3),
+ ('one','/app','one.py','python','h',1,1,1,0,0), ('notpy','/app','other.rs','rust','h',1,1,1,0,0);
+ INSERT INTO nodes(id, file_id,kind,name,start_byte,end_byte,start_line,end_line)
+ SELECT id,id,'class','View',0,10,1,1 FROM files;
+ INSERT INTO nodes(id, file_id,kind,name,start_byte,end_byte,start_line,end_line)
+ VALUES ('second','one','class','Other',12,20,2,2);
+ INSERT INTO edges(id,file_id,src_node_id,kind,line,dst_name)
+ SELECT id,id,id,'extends',1,'First' FROM files;
+ INSERT INTO edges(id,file_id,src_node_id,kind,line,dst_name)
+ SELECT id||'b',id,CASE id WHEN 'one' THEN 'second' ELSE id END,'extends',1,'Second' FROM files;
+ INSERT INTO meta VALUES('graph_token:/lib','current'),('graph_token:/app','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:64]); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE reparse=10 AND id='a' AND refresh_terms=2`:     1,
+		`SELECT count(*) FROM files WHERE reparse=0`:                                     2,
+		`SELECT count(*) FROM files WHERE id='pending' AND reparse=3`:                    1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v63:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/app' AND value='ok'`:          1,
+	} {
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
+		}
+	}
+}
+
+func TestPythonTypesMigration(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:64]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('provider','/lib','cache.py','python','h',1,1,1,2,10),
+ ('reader','/lib','read.py','python','h',1,1,1,0,0),
+ ('alias','/lib','use.py','python','h',1,1,1,0,0),
+ ('pending','/lib','old.py','python','h',1,1,1,0,3),
+ ('plain','/other','app.py','python','h',1,1,1,0,0),
+ ('other','/other','app.ts','typescript','h',1,1,1,0,0);
+ INSERT INTO nodes(id,file_id,kind,name,start_byte,end_byte,start_line,end_line)
+ SELECT id,id,'class','Store',0,10,1,1 FROM files WHERE id IN ('provider','other');
+ INSERT INTO edges(id,file_id,kind,line,dst_name) VALUES
+ ('i','reader','imports',1,'Store'),('a','alias','calls',1,'Client');
+ INSERT INTO module_calls(edge_id,specifier,name) VALUES ('a','/python.cache','Store');
+ INSERT INTO type_bindings(id,file_id,name,type_name,scope_start_byte,scope_end_byte)
+ SELECT id,id,'client','Store',0,20 FROM files WHERE id IN ('reader','plain');
+ INSERT INTO meta VALUES('graph_token:/lib','current'),('graph_token:/other','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:65]); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE reparse=3 AND id IN ('provider','reader','alias','pending')`: 4,
+		`SELECT count(*) FROM files WHERE reparse=0 AND worktree='/other'`:                             2,
+		`SELECT count(*) FROM files WHERE refresh_terms=2 AND id='provider'`:                           1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v64:current'`:               1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:                      1,
+	} {
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
 		}
 	}
 }

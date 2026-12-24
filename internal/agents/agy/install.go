@@ -51,7 +51,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	if ensureMCPServer(mcpDoc, binary, f) {
+	if ensureMCPServer(mcpDoc, binary, f, p) {
 		if err := agents.WriteJSONObject(mcpPath, mcpDoc); err != nil {
 			return res, err
 		}
@@ -72,7 +72,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	}
 	res.Hooks = hookStatus
 
-	if err := agents.WriteInstructionsBlock(docPath, f); err != nil {
+	if err := p.WriteInstructions(docPath, f); err != nil {
 		return res, err
 	}
 	res.Docs = "written"
@@ -81,7 +81,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 
 // ensureMCPServer keeps mcpServers.recarto current with binary, args, and the
 // eager flags for enabled core tools while preserving unrelated keys.
-func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
+func ensureMCPServer(doc map[string]any, binary string, f features.Set, p agents.Paths) bool {
 	servers, ok := doc["mcpServers"].(map[string]any)
 	if !ok {
 		servers = map[string]any{}
@@ -91,10 +91,10 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
 	if !ok {
 		rec = map[string]any{
 			"command": binary,
-			"args":    []any{"serve"},
+			"args":    p.ServeArgs(),
 		}
 		servers["recarto"] = rec
-		syncCoreTools(rec, f)
+		syncCoreTools(rec, f, p.TaskOnly)
 		return true
 	}
 
@@ -103,11 +103,11 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
 		rec["command"] = binary
 		changed = true
 	}
-	if !reflect.DeepEqual(rec["args"], []any{"serve"}) {
-		rec["args"] = []any{"serve"}
+	if !reflect.DeepEqual(rec["args"], p.ServeArgs()) {
+		rec["args"] = p.ServeArgs()
 		changed = true
 	}
-	if syncCoreTools(rec, f) {
+	if syncCoreTools(rec, f, p.TaskOnly) {
 		changed = true
 	}
 	return changed
@@ -115,7 +115,7 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
 
 // syncCoreTools updates rec["tools"] for the core tools according to f,
 // preserving any custom user entries or extra per-tool keys.
-func syncCoreTools(rec map[string]any, f features.Set) bool {
+func syncCoreTools(rec map[string]any, f features.Set, taskOnly bool) bool {
 	rawTools, hasTools := rec["tools"]
 	tools, ok := rawTools.(map[string]any)
 	hadWrongType := hasTools && !ok
@@ -125,7 +125,7 @@ func syncCoreTools(rec map[string]any, f features.Set) bool {
 
 	changed := hadWrongType
 	for _, ct := range coreTools {
-		if f.On(ct.feature) {
+		if f.On(ct.feature) && (!taskOnly || ct.name == "get_task_context") {
 			entry, ok := tools[ct.name].(map[string]any)
 			if !ok {
 				tools[ct.name] = map[string]any{"eager": true}

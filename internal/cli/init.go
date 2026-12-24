@@ -11,6 +11,7 @@ import (
 	"github.com/gerwim/recarto/internal/agents/claudecode"
 	"github.com/gerwim/recarto/internal/agents/copilot"
 	"github.com/gerwim/recarto/internal/agents/opencode"
+	"github.com/gerwim/recarto/internal/features"
 )
 
 // Init configures Recarto integration for one or more agents. With no --agent it
@@ -20,6 +21,7 @@ func Init(out io.Writer, dir, binary string, args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	agentList := fs.String("agent", "", "comma list: claude,opencode,copilot,agy (default: auto-detect)")
 	scopeStr := fs.String("scope", "", "user|repo (default: repo)")
+	taskOnly := fs.Bool("task-only", false, "offer just get_task_context for clients with native file tools")
 	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
 	}
@@ -46,7 +48,10 @@ func Init(out io.Writer, dir, binary string, args []string) error {
 	if err != nil {
 		return err
 	}
-	p := agents.Paths{Scope: scope, Dir: dir, Home: home}
+	if *taskOnly && !features.Load().On(features.GraphTools) {
+		return fmt.Errorf("init --task-only requires graph-tools")
+	}
+	p := agents.Paths{Scope: scope, Dir: dir, Home: home, TaskOnly: *taskOnly}
 
 	fmt.Fprintf(out, "recarto init (scope=%s, agents=%s)\n", scope, strings.Join(selected, ","))
 	for _, name := range selected {

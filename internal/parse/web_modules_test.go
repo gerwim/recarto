@@ -211,3 +211,75 @@ export function clean() { send() }`
 		t.Fatalf("unrelated syntax error changed call evidence: %v, %v", result.Exports, result.Imported)
 	}
 }
+
+func TestWebModuleReexportScreen(t *testing.T) {
+	for _, src := range []string{
+		"export { run } from './other'",
+		"export function get(){};export{send}from'./port'",
+		"import x from './main'; export\ndefault x",
+		"export /* docs */ {close} from './wire'",
+		"import {foo} from './foo';export\u00a0{foo}",
+	} {
+		if !MayReexport([]byte(src)) {
+			t.Errorf("missed %s", src)
+		}
+	}
+	for _, src := range []string{"import x from './main'; export class C{}", "export const x = 1", "export {x}", "from; export "} {
+		if MayReexport([]byte(src)) {
+			t.Errorf("unnecessary refresh for %s", src)
+		}
+	}
+}
+
+func TestWebModuleExplicitReexports(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, path := range []string{"api.js", "api.ts", "api.tsx"} {
+		lang, _ := LangForExt(path)
+		src := `
+import {encode as local} from './impl.js'
+export {local as send}
+export {read, close as stop, default as start} from './port'
+export {factory as default} from '../shared'
+export * from './unknown'
+export * as tools from './helpers'
+export {unused} from 'external'
+export {remote as bad} from './a'
+export {remote as bad} from './b'
+export {missing as invalid} from './data?raw'
+`
+		if lang != "javascript" {
+			src += "export type {Ignored} from './a'; export {type Hidden} from './b'"
+		}
+		res, err := r.ParseFile(lang, path, []byte(src))
+		want := []Reexport{
+			{"default", "../shared", "factory"},
+			{"read", "./port", "read"},
+			{"send", "./impl.js", "encode"},
+			{"start", "./port", "default"},
+			{"stop", "./port", "close"},
+			{"tools", "./helpers", "*"},
+		}
+		if err != nil || !slices.Equal(res.Reexports, want) || len(res.Exports) > 0 {
+			t.Errorf("%s: reexports=%v, exports=%v, err=%v", path, res.Reexports, res.Exports, err)
+		}
+	}
+	for _, src := range []string{
+		"import {run} from './a'; export {run}; run = other",
+		"import type {run} from './a'; export {run}",
+		"import * as ns from './a'; export {ns}",
+		"const run = require('./a'); export {run}",
+		"export {run} from './a'; export function run(){}",
+		"export {run} from './a'; export {run} from 'pkg'",
+		"import {run} from './a'; import {run} from './b'; export {run}",
+		"export {run} from './a#ref'",
+	} {
+		res, err := r.ParseFile("typescript", "api.ts", []byte(src))
+		if err != nil || len(res.Reexports) > 0 || len(res.Exports) > 0 {
+			t.Errorf("%s: reexports=%v, exports=%v, err=%v", src, res.Reexports, res.Exports, err)
+		}
+	}
+}

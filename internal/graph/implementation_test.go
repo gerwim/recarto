@@ -30,6 +30,9 @@ func TestImplementationRankingRequiresIndependentWordEvidence(t *testing.T) {
 			if got := rank.score(&h, []byte(tc.code), 1).direct; got != tc.want {
 				t.Errorf("model=%t %s %q anchored=%t got %t", model != nil, tc.name, tc.code, tc.anchored, got)
 			}
+			if tc.form == parse.BodyCompound && h.behavior != nil && h.behavior.expression != 0 {
+				t.Error("overrode a more specific implementation using a multi-statement body")
+			}
 		}
 	}
 }
@@ -164,6 +167,78 @@ func TestFusionPromotesASpecificOperationWithIndependentSupport(t *testing.T) {
 			}
 			if !slices.Equal(got, want) {
 				t.Fatalf("got %s, %s, %s", got[0].result.NodeID, got[1].result.NodeID, got[2].result.NodeID)
+			}
+		})
+	}
+}
+
+func TestImplementationCanReachPastAFullPageOfNearTies(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, path string
+		priority            int
+		want                string
+	}{
+		{"same definition", "v1", "settings.rs", 0, "apply"},
+		{"unrelated file", "v1", "sample.rs", 0, "optionE"},
+		{"changed definition", "v2", "settings.rs", 0, "optionE"},
+		{"test helper", "v1", "settings.rs", 1, "optionE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lexical []*conceptHit
+			for i, name := range []string{"optionA", "optionB", "optionC", "optionD", "optionE", "optionF", "apply"} {
+				lexical = append(lexical, &conceptHit{result: SearchResult{
+					NodeID: name, Name: name, Path: "settings.rs", fileHash: "v1", Score: 1 - .01*float64(i),
+				}})
+			}
+			target := lexical[len(lexical)-1]
+			target.result.Path = tc.path
+			target.result.Score = .5
+			target.priority = tc.priority
+			source := *target
+			source.result.fileHash = tc.version
+			order := sourceFusion{preserve: leadingDeclarations(lexical), offset: 2, weight: 1}
+			got := fuseSources(lexical, []conceptHit{source}, order)
+			for i, want := range []string{"optionA", "optionB", "optionC", "optionD", tc.want} {
+				if got[i].result.Name != want {
+					t.Errorf("at rank %d wanted %s, got %s", i+1, want, got[i].result.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestCoverImplementationsKeepsMatchedExpression(t *testing.T) {
+	// One expression can make the requested decision itself, even when
+	// a longer method with the same name is ranked first.
+	query := parseConcept("How does the server validate a token before expiration?")
+	ranking := newConceptRanker(query, nil).sourceRanking(combineRankings, true)
+	for _, tc := range []struct {
+		name, version, body string
+		keep                bool
+	}{
+		{"decision", "v1", "return token.expiration > now()", true},
+		{"different revision", "v0", "return token.expiration > now()", false},
+		{"forwarder", "v1", "return other.validate(token)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			method := func(id, name string, form parse.BodyForm) conceptHit {
+				r := SearchResult{NodeID: id, Path: id + ".rs", Name: name, QualifiedName: "Token." + name, Language: "rust", Kind: "method", form: form, fileHash: "v1"}
+				h := conceptHit{result: r}
+				h.behavior = ranking.lexical.describe(&h)
+				return h
+			}
+			primary := method("primary", "validate", parse.BodyCompound)
+			short := method("short", "validate", parse.BodySimple)
+			other := method("other", "check", parse.BodyCompound)
+			p := method("short", "validate", parse.BodySimple)
+			p.result.fileHash = tc.version
+			if !ranking.score(&p, []byte(tc.body), 1).direct {
+				t.Fatal("expected a direct body match")
+			}
+			hits := fuseSources([]*conceptHit{&primary, &short, &other}, []conceptHit{primary, p}, sourceFusion{offset: 1, weight: 1})
+			coverImplementations(hits)
+			if (hits[1] == &short) != tc.keep {
+				t.Errorf("wrong order after combining declarations and implementations: %s, %s, %s", hits[0].result.NodeID, hits[1].result.NodeID, hits[2].result.NodeID)
 			}
 		})
 	}

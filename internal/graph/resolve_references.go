@@ -18,7 +18,8 @@ func resolveNonCallEdges(ctx context.Context, c store.Conn, worktree string) err
 func resolveReferences(ctx context.Context, c store.Conn, worktree, scope string, args ...any) error {
 	if _, err := c.ExecContext(ctx, `
 WITH targets AS MATERIALIZED (
-  SELECT id, (`+nonCallTarget+`) AS target
+  SELECT id, CASE WHEN syntax='module_base' THEN (`+moduleBaseTarget+`)
+                  ELSE (`+nonCallTarget+`) END AS target
     FROM edges
    WHERE dst_name <> '' AND kind <> 'calls'
      AND (kind NOT IN ('references','implements') OR file_id NOT IN (SELECT id FROM files WHERE language='graphql'))
@@ -95,6 +96,42 @@ func leafSQL(column string) string {
 	return `substr(` + column + `, length(rtrim(` + column + `, replace(` + column + `,'.',''))) + 1)`
 }
 
+// A class needs a runtime constructor in extends. Only implements and
+// interface inheritance can name an interface as a base.
+const webBaseKind = `(n.kind='class' OR (n.kind='interface' AND
+  (edges.kind='implements' OR EXISTS (SELECT 1 FROM nodes child
+     WHERE child.id=edges.src_node_id AND child.kind='interface'))))`
+
+// Find either a direct namespace import or one explicit namespace
+// export. A self re-export names the original file. Both module paths
+// must be unique independently of their exports, even across extensions.
+// A named TypeScript namespace uses the full exported member name.
+const moduleBaseTarget = `
+ SELECT n.id FROM module_bases b
+ CROSS JOIN files src ON src.id=edges.file_id
+ CROSS JOIN module_paths entry ON entry.specifier=b.specifier
+ CROSS JOIN files relay ON relay.id=entry.file_id AND relay.worktree=src.worktree
+ LEFT JOIN module_reexports r ON r.file_id=relay.id AND r.name=b.namespace
+ CROSS JOIN module_paths p ON p.specifier=coalesce(r.specifier,b.specifier)
+ CROSS JOIN files dst ON dst.id=p.file_id AND dst.worktree=src.worktree
+ CROSS JOIN module_members t ON t.file_id=dst.id AND t.name=CASE
+     WHEN b.namespace='' OR r.target='*' THEN edges.dst_name
+     ELSE b.namespace||'.'||edges.dst_name END
+ CROSS JOIN nodes n ON n.file_id=dst.id AND n.qualified_name=t.name
+ WHERE b.edge_id=edges.id AND (r.target IS NULL OR r.target='*')
+   AND ` + webBaseKind + ` AND n.local_end_byte=0 AND n.id IS NOT edges.src_node_id
+   AND NOT EXISTS (SELECT 1 FROM module_paths a CROSS JOIN files f ON f.id=a.file_id
+       WHERE a.specifier=b.specifier AND f.worktree=src.worktree AND f.id<>relay.id)
+   AND NOT EXISTS (SELECT 1 FROM module_paths a CROSS JOIN files f ON f.id=a.file_id
+       WHERE a.specifier=p.specifier AND f.worktree=src.worktree AND f.id<>dst.id)
+ GROUP BY b.edge_id HAVING count(*)=1`
+
+// Preserve both name index seeks. A qualified web base can match only
+// the full path. A dynamic prefix has no statically known target.
+const referenceName = `CASE WHEN edges.syntax='qualified_type'
+                          THEN NULLIF(edges.dst_recv, '') || '.' || edges.dst_name
+                          ELSE edges.dst_name END`
+
 // nonCallTarget picks a non-call edge's target (the worktree is its one bound
 // parameter): a node named dst_name in the edge's language family, preferring
 // the edge's own file, its top-level directory, then a stable order. An extends
@@ -112,13 +149,14 @@ var nonCallTarget = `
     CROSS JOIN nodes n
     CROSS JOIN files f ON f.id = n.file_id
    WHERE ef.id = edges.file_id AND f.worktree = ?
-     AND (n.name = edges.dst_name OR n.qualified_name = edges.dst_name
+     AND (n.name = ` + referenceName + ` OR n.qualified_name = ` + referenceName + `
           OR (edges.kind = 'annotates' AND ef.language = 'csharp' AND n.name = edges.dst_name || 'Attribute'))
      AND (n.local_end_byte = 0 OR (n.file_id = edges.file_id
           AND edges.start_byte >= n.local_start_byte AND edges.start_byte < n.local_end_byte))
      AND ` + familySQL("ef.language", "f.language") + `
      AND NOT (edges.kind IN ` + typeEdgeKinds + ` AND (n.id IS edges.src_node_id
               OR n.kind NOT IN ('class','interface','struct','record','trait','type','enum')))
+     AND (edges.syntax <> 'qualified_type' OR ` + webBaseKind + `)
      AND (ef.language <> 'rust' OR CASE edges.kind
           WHEN 'imports' THEN n.kind NOT IN ('impl','method')
           WHEN 'extends' THEN n.kind='trait'

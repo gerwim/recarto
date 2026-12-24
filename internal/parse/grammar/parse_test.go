@@ -24,6 +24,12 @@ func TestAmbiguousHeader(t *testing.T) {
 		{"lib.h", "class Sink { public: virtual void write() = 0; };", "cpp"},
 		{"lib.h", "#import <Foundation/Foundation.h>\n@interface Sink : NSObject\n- (void)write;\n@end", "objc"},
 		{"lib.h", "void incomplete(", "c"},
+		{"lib.h", "#define SDK_API\nSDK_API void init();\ntemplate <class T> T clamp(T x) { return x; }", "cpp"},
+		{"lib.h", "#define SDK_API\nSDK_API void init();\n// template <class T> T clamp(T x) { return x; }", "c"},
+		{"lib.h", "#define SDK_API\nSDK_API void init();\nint template = 0;", "c"},
+		{"lib.h", "#define SDK_API\nSDK_API void init();\n#ifdef __cplusplus\ntemplate <class T> T clamp(T x) { return x; }\n#endif", "c"},
+		{"lib.h", "#define SDK_API\nSDK_API void init();\n#if defined(__cplusplus)\ntemplate <class T> T clamp(T x) { return x; }\n#endif", "c"},
+		{"lib.c", "#define SDK_API\nSDK_API void init();\ntemplate <class T> T clamp(T x) { return x; }", "c"},
 		{"lib.c", "class Sink {};", "c"},
 	} {
 		tree, id, err := Parse("c", tc.file, []byte(tc.source))

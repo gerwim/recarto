@@ -1,8 +1,9 @@
 package memory
 
 import (
-	"github.com/gerwim/recarto/internal/embedding"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/embedding"
 )
 
 func TestIsolatedNoteNeedsClearSupport(t *testing.T) {
@@ -85,11 +86,11 @@ func TestIsolatedNoteNeedsMoreThanSubject(t *testing.T) {
 	for i, x := range rest {
 		unrelated[i] = -x
 	}
-	if !(semanticEvidence{cosine: .4, vector: rest}).supportsRemainder(hint, doc) {
+	if !(semanticEvidence{cosine: .4, vector: rest}).supportsRemainder(hint, doc, contextItemFloor) {
 		t.Error("lost independently supported detail")
 	}
 	for _, e := range []semanticEvidence{{cosine: .4, vector: unrelated}, {cosine: .4}, {cosine: .4, vector: []float32{1}}} {
-		if e.supportsRemainder(hint, doc) {
+		if e.supportsRemainder(hint, doc, contextItemFloor) {
 			t.Error("accepted a subject-only match")
 		}
 	}

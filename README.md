@@ -192,6 +192,14 @@ for the [affected files](docs/languages.md#indexing-and-upgrades). Run
 `RECARTO_SEMANTIC=fast` or `0` can finish building semantic records
 from the stored graph when the default mode is enabled again.
 
+Schemas 59 through 65 check C headers for C++ templates, refresh Go method
+calls, follow explicit JavaScript and TypeScript re-exports and qualified
+base types, and revisit ambiguous Rust calls on `self` and `Self`.
+They also check Python method order across multiple base classes and
+follow directly imported classes through aliases and instance calls.
+Stop existing MCP servers before switching versions, run
+`recarto index` in each checkout and restart the clients.
+
 ### Releasing
 
 Tag a commit (`git tag X.Y.Z && git push origin X.Y.Z`). GitLab CI cross-compiles the
@@ -220,7 +228,7 @@ whether to install at **repo** scope (this project) or **user** scope (global).
 Flags:
 
 ```
-recarto init [--agent claude,opencode,copilot,agy] [--scope user|repo]
+recarto init [--agent claude,opencode,copilot,agy] [--scope user|repo] [--task-only]
 ```
 
 What each agent gets:
@@ -254,7 +262,8 @@ native `mcp.servers` map — then it goes there. Auto-detection also finds OpenC
 For **Antigravity CLI (`agy`)**, `recarto init` marks the enabled subset of
 `get_task_context`, `search_graph`, `search_content`, `get_code_snippet`,
 `recall_memory`, `record_memory` and `record_bug` as eager. Other tools load on
-demand. `--agent antigravity` aliases `agy`. User installs write
+demand. With `--task-only` only `get_task_context` is eager.
+`--agent antigravity` aliases `agy`. User installs write
 `~/.gemini/AGENTS.md` and leave `~/.gemini/GEMINI.md` untouched. The CLI has no
 hook for `/compact`, `/clear` or `-r` resume. Its Stop hook has no human-only
 message channel when allowing stop.
@@ -299,7 +308,33 @@ recarto compact           prune/decay memory + drop the graph of dead and unused
 recarto warm              index this worktree and the served repos, drop dead and unused worktrees' graphs (session start runs it in the background)
 recarto repair            rebuild a corrupt store, salvaging memories (--path <store.db>)
 recarto serve             run the MCP server over stdio (used by the agents)
+recarto serve --task-only offer just get_task_context for clients with native file tools
 ```
+
+### A smaller MCP tool list
+
+For a client that already knows how to read and search files, install a
+smaller catalogue and restart the client. For example, to configure three
+clients in this checkout, run
+
+```sh
+recarto init --agent claude,opencode,agy --scope repo --task-only
+```
+
+This registers `recarto serve --task-only` and shortens the managed
+instructions. Use the same option for clients sharing a repository's
+`AGENTS.md`. Repeat it when re-running `init`. To restore the regular
+catalogue, run the same `init` command without `--task-only` and restart
+the clients.
+
+The only available tool
+is `get_task_context`. Pass the original question as `task` with
+`evidence="auto_v1"`. Use the returned file and line to check any gap.
+This keeps the same task inputs, response budget, repository scope and
+enabled memory lookups. The client cannot record or rate memories through
+this server. Existing indexing, sync and hook settings still apply.
+
+The option requires `graph-tools`. The regular command remains the default.
 
 ## Finding code by intent
 
@@ -417,6 +452,12 @@ scope. Equal candidates can come from different workspaces or manifests.
 A `reference` or `test_reference` identifies a textual use. Check it before
 inferring runtime behavior. Ask about a recorded decision when you need
 the rationale. Recarto keeps the current value separate from the record.
+
+For a question asking for a specific count, duration or field,
+`get_task_context` can leave out short notes with no sign of that detail.
+A related note can still describe a different property. Check the excerpt
+and use `get_memory` for the full record or `recall_memory` for a broader
+search. Asking explicitly for history keeps those related suggestions.
 
 The lookup covers common declarations in Dockerfiles, package manifests,
 JSON, YAML, TOML, XML and properties files. It reads a bounded set of live
@@ -558,7 +599,7 @@ saved at once and applies to new agent sessions.
 
 The agent instructions `recarto init` writes name only the MCP tools that are on.
 After you switch `memory-tools`, `todos`, `graph-tools` or `issue-reports`,
-`recarto config` asks you to re-run `recarto init` (same `--agent` and `--scope`)
+`recarto config` asks you to re-run `recarto init` (same agent, scope and tool options)
 to update them.
 
 ```sh
@@ -637,6 +678,8 @@ In a folder outside git that holds no code, while `RECARTO_REPOS` serves repos, 
 Hooks name each tool they point at as a recarto MCP tool. They point at a tool only while a `recarto serve` runs on this machine for the repo: started in any of its worktrees, or serving the repo through `RECARTO_REPOS`. Without one, hints and notes keep their symbols, bugs and notes and leave out the pointer, and the large-file, shell-search and Stop nudges and the Stop reminder are skipped and not counted as given. A server that exits or crashes stops counting once its process has ended.
 
 `recarto serve` also returns a short usage text in its `initialize` reply, naming only the tools that are on.
+A task-only process doesn't enable hook pointers. An independent full server
+running for the same repository still does.
 
 ## Prompt hints
 
@@ -805,7 +848,11 @@ Measure-Command { recarto recall "auth flow" }
 
 - **One store per repo** in a global cache (`~/.cache/recarto/<repo-id>/`), shared
   across all worktrees; the repo id comes from `git rev-parse --git-common-dir`.
-  Records are branch/worktree-tagged.
+  Records are branch/worktree-tagged. A running MCP server follows branch
+  switches in each served worktree for memory reads and writes. History
+  from another branch can still help explain a decision. Task replies
+  flag it for verification against current code unless a higher-priority
+  warning already applies. Global and workspace notes stay branchless.
 - **SQLite is the single source of truth** (pure-Go `modernc.org/sqlite`, WAL);
   markdown is on-demand export only.
 - **No daemon.** Hooks are pure exit-0 CLI invocations; the code graph reconciles

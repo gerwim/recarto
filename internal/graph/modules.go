@@ -120,10 +120,14 @@ func moduleRequest(file, request string) string {
 func goPackagePrefix(file, pkg string) string { return "/go/" + path.Dir(file) + "/" + pkg + "." }
 
 type moduleRows struct {
-	paths   []string
-	members []string
-	exports []parse.FunctionExport
-	calls   []parse.ImportedCall
+	goPackage string
+	paths     []string
+	members   []string
+	exports   []parse.CallableExport
+	reexports []parse.Reexport
+	calls     []parse.ImportedCall
+	bases     []parse.ImportedBase
+	types     []parse.ImportedType
 }
 
 func indexModule(file string, res parse.Result) moduleRows {
@@ -133,6 +137,7 @@ func indexModule(file string, res parse.Result) moduleRows {
 		}
 		m := moduleRows{exports: res.Exports}
 		prefix := goPackagePrefix(file, res.Package)
+		m.goPackage = prefix
 		// Store the package prefix once for declarations without a
 		// callable body. Generated files may have thousands of constants.
 		functions := make(map[string]bool, len(res.Exports))
@@ -159,6 +164,20 @@ func indexModule(file string, res parse.Result) moduleRows {
 		return moduleRows{}
 	}
 	m := moduleRows{paths: keys, exports: res.Exports, members: res.PackageNames}
+	for _, t := range res.ImportedTypes {
+		t.Module = pythonModuleKey(t.Module)
+		m.types = append(m.types, t)
+	}
+	for _, base := range res.ImportedBases {
+		if base.Module = moduleRequest(file, base.Module); base.Module != "" {
+			m.bases = append(m.bases, base)
+		}
+	}
+	for _, forward := range res.Reexports {
+		if forward.Module = moduleRequest(file, forward.Module); forward.Module != "" {
+			m.reexports = append(m.reexports, forward)
+		}
+	}
 	for _, call := range res.Imported {
 		if res.Language == "python" {
 			call.Module = pythonModuleKey(call.Module)
@@ -180,15 +199,13 @@ func (s *writeStmts) writeModule(ctx context.Context, fileID string, g fileGraph
 			return err
 		}
 	}
-	for _, member := range g.module.members {
-		if _, err := s.packageName.ExecContext(ctx, fileID, member); err != nil {
-			return err
-		}
-	}
 	for _, export := range g.module.exports {
 		if _, err := s.moduleExport.ExecContext(ctx, fileID, export.Name, g.nodes[export.Symbol].id, export.Uncertain); err != nil {
 			return err
 		}
+	}
+	if err := s.writeModuleNames(ctx, fileID, g.module); err != nil {
+		return err
 	}
 	for _, call := range g.module.calls {
 		id := edgeID(call.Edge)
@@ -210,17 +227,88 @@ func (s *writeStmts) writeModule(ctx context.Context, fileID string, g fileGraph
 	return nil
 }
 
-// Module extraction adds no calls. Map new bindings to the previous
-// edges by the original byte offsets and local names. If a call is
-// missing or ambiguous the batch retries with a regular file reindex.
-func (s *writeStmts) refreshModule(ctx context.Context, c store.Conn, fileID string, g fileGraph) error {
+// Type exports and forwarded names can be refreshed without matching
+// any of a module's local node or call identifiers.
+func (s *writeStmts) writeModuleNames(ctx context.Context, fileID string, m moduleRows) error {
+	for _, t := range m.types {
+		if _, err := s.moduleType.ExecContext(ctx, fileID, t.Local, t.Module, t.Name); err != nil {
+			return err
+		}
+	}
+	for _, member := range m.members {
+		if _, err := s.packageName.ExecContext(ctx, fileID, member); err != nil {
+			return err
+		}
+	}
+	for _, forward := range m.reexports {
+		if _, err := s.moduleReexport.ExecContext(ctx, fileID, forward.Name, forward.Module, forward.Target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *writeStmts) writeModuleBases(ctx context.Context, g fileGraph, edgeID func(int) string) error {
+	for _, base := range g.module.bases {
+		id := edgeID(base.Edge)
+		if id == "" {
+			return errChangedDeclarations
+		}
+		if _, err := s.moduleBase.ExecContext(ctx, id, base.Module, base.Namespace); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// An existing clause keeps its edge and target until all modules are
+// ready for resolution. A source location must identify exactly one site,
+// just as it must for a backfilled call.
+func (s *writeStmts) refreshWebBases(ctx context.Context, c store.Conn, fileID string, pf parsedFile) error {
+	g := pf.graph
+	if pf.write&refreshModules == 0 {
+		if err := s.writeModuleNames(ctx, fileID, g.module); err != nil {
+			return err
+		}
+	}
+	ids := make(map[int]string, len(g.module.bases))
+	for i := range g.edges {
+		e := &g.edges[i]
+		if e.syntax != "qualified_type" && e.syntax != "module_base" {
+			continue
+		}
+		var id string
+		err := scan(ctx, c, `UPDATE edges SET dst_recv=?,syntax=?
+ WHERE file_id=? AND start_byte=? AND dst_name=? AND kind=? RETURNING id`, func(rows *sql.Rows) error {
+			if id != "" {
+				return errChangedDeclarations
+			}
+			return rows.Scan(&id)
+		}, e.recv, e.syntax, fileID, e.startByte, e.dstName, e.kind)
+		if err != nil {
+			return err
+		}
+		if id == "" {
+			return errChangedDeclarations
+		}
+		if e.syntax == "module_base" {
+			ids[i] = id
+		}
+	}
+	return s.writeModuleBases(ctx, g, func(i int) string { return ids[i] })
+}
+
+// A metadata refresh adds no calls. Match old edges by source byte
+// offset and spelling. A missing or ambiguous site forces a normal
+// reindex of the batch.
+func oldCallIDs(ctx context.Context, c store.Conn, fileID string, g fileGraph, needed bool) (func(int) string, error) {
 	type site struct {
 		start      int64
 		name, recv string
 	}
 	var ids map[site]string
-	if len(g.module.calls) > 0 {
-		ids = make(map[site]string, len(g.module.calls))
+	if needed {
+		ids = make(map[site]string, len(g.edges))
 		err := scan(ctx, c, `SELECT id,start_byte,dst_name,dst_recv FROM edges
     WHERE file_id=? AND kind='calls' AND syntax=''`, func(rows *sql.Rows) error {
 			var key site
@@ -235,11 +323,60 @@ func (s *writeStmts) refreshModule(ctx context.Context, c store.Conn, fileID str
 			return nil
 		}, fileID)
 		if err != nil {
+			return nil, err
+		}
+	}
+	return func(i int) string {
+		e := &g.edges[i]
+		return ids[site{e.startByte, e.dstName, e.recv}]
+	}, nil
+}
+
+func (s *writeStmts) refreshModule(ctx context.Context, c store.Conn, fileID string, g fileGraph) error {
+	ids, err := oldCallIDs(ctx, c, fileID, g, len(g.module.calls) > 0)
+	if err != nil {
+		return err
+	}
+	// A newly recognized re-export can conflict with a previously
+	// unique local export. Replace the old set, including removed names.
+	if _, err := c.ExecContext(ctx, `DELETE FROM module_exports WHERE file_id=?`, fileID); err != nil {
+		return err
+	}
+	return s.writeModule(ctx, fileID, g, ids)
+}
+
+// Earlier Go indexes have no call result dependencies or dispatch
+// metadata. Reuse existing identifiers, postings and package calls.
+func (s *writeStmts) refreshGo(ctx context.Context, c store.Conn, fileID string, g fileGraph) error {
+	for i := range g.nodes {
+		n := &g.nodes[i]
+		if n.dispatch != "" || n.resultType != "" {
+			if _, err := c.ExecContext(ctx, `UPDATE nodes SET dispatch=?,result_type=? WHERE id=?`, n.dispatch, n.resultType, n.id); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := c.ExecContext(ctx, `DELETE FROM type_bindings WHERE file_id=?`, fileID); err != nil {
+		return err
+	}
+	if err := s.writeBindings(ctx, fileID, g); err != nil {
+		return err
+	}
+	ids, err := oldCallIDs(ctx, c, fileID, g, len(g.results) > 0)
+	if err != nil {
+		return err
+	}
+	for _, r := range g.results {
+		edge, producer := ids(r.edge), ids(r.producer)
+		if edge == "" || producer == "" {
+			return errChangedDeclarations
+		}
+		if _, err := c.ExecContext(ctx, `UPDATE edges SET syntax='result' WHERE id=?`, edge); err != nil {
+			return err
+		}
+		if _, err := s.result.ExecContext(ctx, edge, producer, r.awaited, r.index, r.count); err != nil {
 			return err
 		}
 	}
-	return s.writeModule(ctx, fileID, g, func(i int) string {
-		e := &g.edges[i]
-		return ids[site{e.startByte, e.dstName, e.recv}]
-	})
+	return nil
 }

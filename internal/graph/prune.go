@@ -57,12 +57,12 @@ func (e *Engine) MarkUsed(ctx context.Context, worktree string) error {
 	return e.markUsedBefore(ctx, worktree, now, now)
 }
 
-// useMarkInterval is how old a worktree's use mark gets before a hook or graph
-// query writes a new one. An unused worktree's cutoff is at least a day, so a
+// useMarkInterval is how old a worktree's use mark gets before a hook, query
+// or index check writes a new one. The unused cutoff is at least a day, so a
 // worktree in use never looks unused, and most hooks only read.
 const useMarkInterval = time.Hour
 
-// NoteUsed is MarkUsed for hooks and graph queries. It writes only when the
+// NoteUsed is MarkUsed for hooks, queries and indexing. It writes only when the
 // worktree has no mark or its mark is more than useMarkInterval old, so most
 // calls take no write lock. A sweep picks an unused worktree only when its mark
 // is at least a day old, so a session that comes back during that prune writes

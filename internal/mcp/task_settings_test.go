@@ -221,6 +221,7 @@ def test_west_queue():
 	}{
 		{test, "test_reference", "tests/test_images.py", `assert "QUEUE_VERSION=3" in data`, 7},
 		{read, "reference", "src/lib.rs", `std::env::var("RETRY_LIMIT").unwrap_or(fallback.unwrap()).parse().unwrap()`, 4},
+		{"Which function reads RETRY_LIMIT and in which file?", "reference", "src/lib.rs", `std::env::var("RETRY_LIMIT").unwrap_or(fallback.unwrap()).parse().unwrap()`, 4},
 	} {
 		got := ask(c.task, 200)
 		if len(got.Matches) != 2 || got.Matches[0].Kind != "setting" || len(got.Tests) != 0 {
@@ -265,5 +266,30 @@ func TestSettingQuestionDoesNotTriggerAnIndex(t *testing.T) {
 	}
 	if indexed, _, err := a.Graph.IndexedSymbols(t.Context(), wt, true, nil); err != nil || indexed {
 		t.Fatalf("a manifest lookup built a code index: %t %v", indexed, err)
+	}
+}
+
+func TestTaskDistinguishesAKeyReferenceFromItsDeclaration(t *testing.T) {
+	a := passageApp(t, map[string]string{
+		"frame.py":     "def frame_size():\n    return int(os.getenv('FRAME_SIZE'))\n",
+		"elsewhere.py": "def unrelated():\n    return None\n",
+	})
+	ask := func(task string) TaskContextOutput {
+		t.Helper()
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: task, Evidence: "auto_v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := ask("The renderer cannot handle blank FRAME_SIZE after a restart. Which conversion fails?")
+	if len(got.Symbols) != 1 || got.Symbols[0].Symbol != "frame_size" || !strings.Contains(got.Symbols[0].Snippet, "int(os.getenv('FRAME_SIZE'))") || len(got.Matches) != 0 {
+		t.Fatalf("missing source for the key reference: %+v", got)
+	}
+	for _, q := range []string{"Where is FRAME_SIZE defined?", "Which function reads FRAME_SIZE in missing.py?"} {
+		got := ask(q)
+		if len(got.Symbols)+len(got.Matches) != 0 {
+			t.Errorf("%s: wrong scope or reference used as a declaration: %+v", q, got)
+		}
 	}
 }

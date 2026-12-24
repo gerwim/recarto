@@ -34,8 +34,9 @@ type resultChanges []resultUpdate
 func changedResults(ctx context.Context, c store.Conn, worktree, source string) (resultChanges, error) {
 	var changes resultChanges
 	err := scan(ctx, c, `
-SELECT r.edge_id,r.type_name,r.rooted,
+SELECT r.edge_id,r.type_name,r.rooted,f.language,r.result_index,r.result_count,
        CASE WHEN win.confidence>=0.9 AND `+uniqueWinner+`
+                 AND (f.language<>'go' OR win.method IN ('package','typed'))
             THEN CASE WHEN r.awaited THEN n.awaited_type ELSE n.result_type END
             ELSE '' END
   FROM `+source+`
@@ -44,11 +45,21 @@ SELECT r.edge_id,r.type_name,r.rooted,
   LEFT JOIN edge_candidates win ON win.edge_id=p.id AND win.dst_node_id=p.dst_node_id
   LEFT JOIN nodes n ON n.id=win.dst_node_id
  WHERE f.worktree=? AND (r.type_name<>'' OR (win.confidence>=0.9 AND n.result_type<>''))`, func(rows *sql.Rows) error {
-		var raw, old string
+		var raw, old, language string
+		var index, count int
 		var root bool
 		var change resultUpdate
-		if err := rows.Scan(&change.edge, &old, &root, &raw); err != nil {
+		if err := rows.Scan(&change.edge, &old, &root, &language, &index, &count, &raw); err != nil {
 			return err
+		}
+		if language == "go" && raw != "" {
+			// A signature edit can change the number or order of
+			// return types without touching the caller.
+			types := strings.Split(raw, ",")
+			raw = ""
+			if len(types) == count && index >= 0 && index < count {
+				raw = types[index]
+			}
 		}
 		change.name, change.rooted = strings.CutPrefix(raw, "global::")
 		if change.name != old || change.rooted != root {

@@ -298,3 +298,28 @@ func TestVerifiedTextOmitsSyntaxButKeepsSourceChecks(t *testing.T) {
 		t.Errorf("changed file: %d %v", len(got), err)
 	}
 }
+
+func TestMethodFragmentRetainsStatementOffsetsWithoutTheFile(t *testing.T) {
+	for _, tc := range []struct {
+		lang, method string
+	}{
+		{"javascript", "async render(item)"},
+		{"typescript", "async render(item: string): Promise<string>"},
+		{"tsx", "private render(item: string)"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			body := tc.method + " {\r\n    if (!item) { return 'ø' }\r\n    return item;\r\n  }"
+			const before = "// outside fragment\nconst driver = {\n  "
+			d := SnippetCandidate{language: tc.lang, Kind: "method", startByte: len(before), endByte: len(before) + len(body)}
+			got := fragmentSpans([]byte(before+body+",\n};"), d, 3)
+			if len(got) != 2 || !got[0].Control || !got[1].FollowsGuard {
+				t.Fatalf("method requires a full file parse: %+v", got)
+			}
+			for i, want := range []string{"if (!item) { return 'ø' }", "return item;"} {
+				if span := got[i]; span.Line != 4+i || body[span.Start:span.End] != want {
+					t.Errorf("statement %d lost its original byte or line range: %+v", i, span)
+				}
+			}
+		})
+	}
+}

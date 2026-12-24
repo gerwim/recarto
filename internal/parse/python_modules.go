@@ -16,6 +16,7 @@ type pyModuleInfo struct {
 	definitions  map[string]uint
 	changed      map[string]bool
 	shadowed     map[string]bindingRanges
+	typeSites    map[string][]uint
 	calls        []int
 	pkg          bool
 	lastWildcard uint
@@ -33,6 +34,7 @@ func pythonModule(root *sitter.Node, file string, r *Result) *pyModuleInfo {
 	}
 	return &pyModuleInfo{
 		definitions: make(map[string]uint),
+		typeSites:   make(map[string][]uint),
 		changed:     make(map[string]bool),
 		shadowed:    make(map[string]bindingRanges),
 		pkg:         pkg,
@@ -52,7 +54,7 @@ func directPythonImport(n *sitter.Node, file, from string) bool {
 }
 
 func (m *pyModuleInfo) declaration(n *sitter.Node, s *Symbol) {
-	if s.Kind == "function" && n.Parent() != nil && n.Parent().Kind() == "module" {
+	if (s.Kind == "function" || s.Kind == "class") && n.Parent() != nil && n.Parent().Kind() == "module" {
 		if _, seen := m.definitions[s.Name]; seen {
 			m.changed[s.Name] = true
 		}
@@ -117,20 +119,36 @@ func (m *pyModuleInfo) finish(r *Result, names map[string][]pyBinding) {
 		}
 		r.PackageNames = slices.Sorted(maps.Keys(members))
 	}
+	// Base lookup needs every nested class. Module lookup runs after
+	// that pass and can discard local classes here. Their enclosing
+	// scopes still shadow the import at the specific sites they cover.
+	for name, bindings := range names {
+		names[name] = slices.DeleteFunc(bindings, func(b pyBinding) bool { return b.class && b.scope != 0 })
+	}
 	// A wildcard import may replace a preceding function. Keep that
 	// declaration as a possible target without treating it as proven.
 	for i, s := range r.Symbols {
-		if s.Kind != "function" || m.changed[s.Name] || len(names[s.Name]) != 0 {
+		if m.changed[s.Name] {
+			continue
+		}
+		// Classes introduce one entry in names for base-class lookup.
+		// An import, second declaration or wildcard defeats that proof.
+		if s.Kind == "class" {
+			if len(names[s.Name]) != 1 || m.lastWildcard != 0 {
+				continue
+			}
+		} else if s.Kind != "function" || len(names[s.Name]) != 0 {
 			continue
 		}
 		if at, ok := m.definitions[s.Name]; ok && at == s.NameByte {
-			r.Exports = append(r.Exports, FunctionExport{Symbol: i, Name: s.Name, Uncertain: m.lastWildcard > at})
+			r.Exports = append(r.Exports, CallableExport{Symbol: i, Name: s.Name, Uncertain: m.lastWildcard > at})
 		}
 	}
 	// Do not infer the origin of calls in a module with wildcard imports.
 	if m.lastWildcard != 0 {
 		return
 	}
+	m.importedTypes(r, names)
 	for _, i := range m.calls {
 		call := &r.Edges[i]
 		key := call.Recv
@@ -159,5 +177,35 @@ func (m *pyModuleInfo) finish(r *Result, names map[string][]pyBinding) {
 		if target.Name != "" {
 			r.Imported = append(r.Imported, target)
 		}
+	}
+}
+
+// The graph groups receiver types by their local spelling. Narrow that
+// spelling only when every occurrence is a direct, unshadowed reference.
+// This also excludes types inferred indirectly through self attributes.
+func (m *pyModuleInfo) importedTypes(r *Result, names map[string][]pyBinding) {
+	if len(m.typeSites) == 0 {
+		return
+	}
+	counts := make(map[string]int)
+	for _, b := range r.Bindings {
+		counts[b.TypeName]++
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.typeSites)) {
+		sites := m.typeSites[name]
+		if len(sites) != counts[name] || len(names[name]) != 1 || m.changed[name] {
+			continue
+		}
+		b := names[name][0]
+		if !b.direct || b.class || b.name == "" || b.module == "" {
+			continue
+		}
+		if _, declared := m.definitions[name]; declared {
+			continue
+		}
+		if slices.ContainsFunc(sites, func(at uint) bool { return b.at >= at || m.shadowed[name].covers(at) }) {
+			continue
+		}
+		r.ImportedTypes = append(r.ImportedTypes, ImportedType{Local: name, Module: b.module, Name: b.name})
 	}
 }

@@ -122,7 +122,7 @@ func evaluateMemoryExcerpts(t *testing.T, a *app.App, rows [][]string, bodies ma
 	}
 	t.Logf("%d tasks, target first %d, returned %d, passage if selected %d, shown %d, notes %d, estimated tokens %d", len(rows), first, found, possible, visible, notes, tokens)
 	if len(unrelated) == 0 {
-		if minilm.Default() != nil && (visible < 6 || found < 18) {
+		if minilm.Default() != nil && (visible < 9 || found < 18) {
 			t.Errorf("held-back evidence regressed: shown %d, notes found %d", visible, found)
 		}
 		return
@@ -130,10 +130,10 @@ func evaluateMemoryExcerpts(t *testing.T, a *app.App, rows [][]string, bodies ma
 	t.Logf("unrelated empty %d/%d", empty, len(unrelated))
 	// Separate passage selection from ranking. A missing note can
 	// hide an improvement or regression in the displayed evidence.
-	if possible < 20 {
+	if possible < 25 {
 		t.Errorf("only %d of 40 target excerpts contain the fact", possible)
 	}
-	if minilm.Default() != nil && (visible < 16 || found < 29 || empty < 38) {
+	if minilm.Default() != nil && (visible < 21 || found < 29 || empty < 38) {
 		t.Errorf("memory evidence regressed: shown %d, notes found %d, unrelated empty %d", visible, found, empty)
 	}
 }

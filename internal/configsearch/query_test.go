@@ -47,6 +47,18 @@ func TestPlans(t *testing.T) {
 	}
 }
 
+func TestReaderWithoutManifestIsTentative(t *testing.T) {
+	q, ok := Plan("Which function reads LOG_PATH?")
+	if !ok || q.Required || !q.Readers {
+		t.Errorf("expected a tentative reader lookup: %+v, %v", q, ok)
+	}
+	for _, text := range []string{"Which function reads LogPath?", "What does LOG_PATH return?", "Read LOG_PATH"} {
+		if q, ok := Plan(text); ok {
+			t.Errorf("%s unexpectedly diverted to settings: %+v", text, q)
+		}
+	}
+}
+
 func TestPreferDeclarationsThatMatchScopeAndAction(t *testing.T) {
 	type file struct{ name, content string }
 	inputs := []file{

@@ -26,7 +26,6 @@ func (e *Engine) SettingReferences(ctx context.Context, wt string, settings []co
 		return nil, err
 	}
 	var candidates []SearchResult
-	var paths []string
 	for _, h := range hits {
 		r := h.result
 		if (r.IsTest() && !tests) || (!r.IsTest() && !readers) {
@@ -34,25 +33,12 @@ func (e *Engine) SettingReferences(ctx context.Context, wt string, settings []co
 		}
 		if isOperationKind(r.Kind) {
 			candidates = append(candidates, r)
-			if !slices.Contains(paths, r.Path) {
-				paths = append(paths, r.Path)
-			}
 		}
 		if len(candidates) == maxEvidenceDefinitions {
 			break
 		}
 	}
-	if len(paths) == 0 {
-		return nil, nil
-	}
-	listed, err := liveGitPaths(ctx, wt, paths...)
-	if err != nil {
-		return nil, err
-	}
-	if listed != nil {
-		candidates = slices.DeleteFunc(candidates, func(r SearchResult) bool { return !listed[r.Path] })
-	}
-	bodies, _, err := e.readEvidence(ctx, wt, candidates, MaxEvidenceBytes, verifiedText)
+	bodies, err := e.referenceBodies(ctx, wt, candidates)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +69,60 @@ func (e *Engine) SettingReferences(ctx context.Context, wt string, settings []co
 		}
 	}
 	return out, ctx.Err()
+}
+
+// A symptom report can dilute the score of a reader. On a miss, keep
+// only eligible operations that also contain the exact quoted key.
+// The reference is evidence about the code, never a key declaration.
+func (e *Engine) verifiedKeyReaders(ctx context.Context, wt string, q conceptQuery, ranked []*conceptHit) ([]*conceptHit, error) {
+	if !q.question || !q.hints.unscoped(q.intent) || len(q.hints.Names) != 1 || !configsearch.IsKey(q.hints.Names[0]) {
+		return nil, nil
+	}
+	key := configsearch.Match{Key: q.hints.Names[0]}
+	var candidates []SearchResult
+	for _, h := range ranked {
+		if isOperationKind(h.result.Kind) && ValueTier(h.result) == 0 {
+			candidates = append(candidates, h.result)
+			if len(candidates) == maxEvidenceDefinitions {
+				break
+			}
+		}
+	}
+	bodies, err := e.referenceBodies(ctx, wt, candidates)
+	if err != nil {
+		return nil, err
+	}
+	var out []*conceptHit
+	for _, h := range ranked {
+		if body, ok := bodies[h.result.Ref()]; ok {
+			if line, _ := settingMention(key, body, false); line != 0 {
+				out = append(out, h)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (e *Engine) referenceBodies(ctx context.Context, wt string, candidates []SearchResult) (map[string]SourceDefinition, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	var paths []string
+	for _, r := range candidates {
+		if !slices.Contains(paths, r.Path) {
+			paths = append(paths, r.Path)
+		}
+	}
+	listed, err := liveGitPaths(ctx, wt, paths...)
+	if err != nil {
+		return nil, err
+	}
+	if listed != nil {
+		// Keep the caller's ranking intact while restricting reads.
+		candidates = slices.DeleteFunc(slices.Clone(candidates), func(r SearchResult) bool { return !listed[r.Path] })
+	}
+	bodies, _, err := e.readEvidence(ctx, wt, candidates, MaxEvidenceBytes, verifiedText)
+	return bodies, err
 }
 
 // An exact quoted key can be a reader even when its configuration file

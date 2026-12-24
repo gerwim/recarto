@@ -414,18 +414,23 @@ func (s *Store) Checkpoint(ctx context.Context) error {
 // setBusyTimeout sets conn's busy timeout to ms and returns the function that
 // restores the prior one.
 func setBusyTimeout(ctx context.Context, conn *sql.Conn, ms int64) (restore func(), err error) {
+	return setConnectionPragma(ctx, conn, "busy_timeout", ms)
+}
+
+// setConnectionPragma only takes fixed PRAGMA names from this package.
+// Do not let a cancelled writer leave its settings on a pooled connection.
+func setConnectionPragma(ctx context.Context, conn *sql.Conn, name string, value int64) (restore func(), err error) {
+	pragma := "PRAGMA " + name
 	var prior int
-	if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&prior); err != nil {
+	if err := conn.QueryRowContext(ctx, pragma).Scan(&prior); err != nil {
 		return nil, err
 	}
 	restore = func() {
-		if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf(`PRAGMA busy_timeout=%d`, prior)); err != nil {
-			// A connection left with another busy timeout would fail later writers
-			// at once or make them wait too long; drop it from the pool.
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("%s=%d", pragma, prior)); err != nil {
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, ms)); err != nil {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("%s=%d", pragma, value)); err != nil {
 		restore()
 		return nil, err
 	}
@@ -435,7 +440,7 @@ func setBusyTimeout(ctx context.Context, conn *sql.Conn, ms int64) (restore func
 // writeDeadlineKey is the context key of WithWriteDeadline's deadline.
 type writeDeadlineKey struct{}
 
-// WithWriteDeadline returns ctx whose writes (WriteTx, WriteTxBulk) wait for another writer's
+// WithWriteDeadline returns ctx whose writes wait for another writer's
 // lock only until t, then fail with the busy error; reads are unaffected. It lets a caller skip
 // best-effort writes while another process holds the writer.
 func WithWriteDeadline(ctx context.Context, t time.Time) context.Context {
@@ -462,7 +467,7 @@ const maxWriteRetries = 6
 // `BEGIN IMMEDIATE` that loses the race for the write lock makes no changes, so
 // the whole transaction is safely retried with bounded backoff on SQLITE_BUSY.
 func (s *Store) WriteTx(ctx context.Context, fn func(c Conn) error) error {
-	return s.writeTx(ctx, fn, false)
+	return s.writeTx(ctx, fn, nil)
 }
 
 // ReadTx runs fn in one read transaction: every read in fn sees the same state
@@ -514,14 +519,30 @@ func bulkCacheKB() int {
 // keys off, SQLite performs no such cascade and the store would be left with
 // dangling children.
 func (s *Store) WriteTxBulk(ctx context.Context, fn func(c Conn) error) error {
-	return s.writeTx(ctx, fn, true)
+	return s.writeTx(ctx, fn, applyBulkProfile)
 }
 
-// writeTx is the shared retry loop for WriteTx / WriteTxBulk. bulk selects the
-// bulk-write connection profile for each attempt.
-func (s *Store) writeTx(ctx context.Context, fn func(c Conn) error, bulk bool) error {
+// WriteTxIndex groups passive WAL checkpoints when loading file batches
+// and rebuilding their indexes. The default 1000-page threshold can force two
+// syncs on almost every batch, repeatedly copying the same pages back to disk.
+// Keep the usual transaction boundaries, foreign keys and synchronous mode.
+// Reconcile still explicitly checkpoints periodically and on completion.
+func (s *Store) WriteTxIndex(ctx context.Context, fn func(c Conn) error) error {
+	return s.writeTx(ctx, fn, func(ctx context.Context, conn *sql.Conn) (func(), error) {
+		var pageSize int64
+		if err := conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+			return nil, err
+		}
+		return setConnectionPragma(ctx, conn, "wal_autocheckpoint", (64<<20)/pageSize)
+	})
+}
+
+type writeProfile func(context.Context, *sql.Conn) (restore func(), err error)
+
+// writeTx applies the connection profile separately on each attempt.
+func (s *Store) writeTx(ctx context.Context, fn func(c Conn) error, profile writeProfile) error {
 	for attempt := 0; ; attempt++ {
-		err := s.writeTxOnce(ctx, fn, bulk)
+		err := s.writeTxOnce(ctx, fn, profile)
 		if IsCorrupt(err) {
 			return corruptGuidance(err)
 		}
@@ -641,7 +662,7 @@ func applyBulkProfile(ctx context.Context, conn *sql.Conn) (restore func(), err 
 // writeTxOnce performs a single attempt of the serialized transaction. wmu is
 // held only for the duration of one attempt so backoff between retries does not
 // block other in-process writers.
-func (s *Store) writeTxOnce(ctx context.Context, fn func(c Conn) error, bulk bool) error {
+func (s *Store) writeTxOnce(ctx context.Context, fn func(c Conn) error, profile writeProfile) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 
@@ -651,8 +672,8 @@ func (s *Store) writeTxOnce(ctx context.Context, fn func(c Conn) error, bulk boo
 	}
 	defer conn.Close()
 
-	if bulk {
-		restore, err := applyBulkProfile(ctx, conn)
+	if profile != nil {
+		restore, err := profile(ctx, conn)
 		if err != nil {
 			return err
 		}

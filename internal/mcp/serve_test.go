@@ -41,6 +41,11 @@ func setOpenWait(t *testing.T, d time.Duration) {
 // returned wait closes the client and returns serve's error.
 func startServe(t *testing.T, cfg app.Config, open func(context.Context) (*app.App, error)) (*sdk.ClientSession, func() error) {
 	t.Helper()
+	return AllTools.startServe(t, cfg, open)
+}
+
+func (tools Catalogue) startServe(t *testing.T, cfg app.Config, open func(context.Context) (*app.App, error)) (*sdk.ClientSession, func() error) {
+	t.Helper()
 	sv, err := app.Describe(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +53,7 @@ func startServe(t *testing.T, cfg app.Config, open func(context.Context) (*app.A
 	ctx, cancel := context.WithCancel(context.Background())
 	ct, st := sdk.NewInMemoryTransports()
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, sv, open, st) }()
+	go func() { done <- tools.serve(ctx, sv, open, st) }()
 	cs, err := sdk.NewClient(&sdk.Implementation{Name: "test", Version: "v0"}, nil).Connect(ctx, ct, nil)
 	if err != nil {
 		cancel()

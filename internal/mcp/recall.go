@@ -48,7 +48,7 @@ func rankedIn(ctx context.Context, a *app.App, repos []*app.RepoContext, query f
 	}
 	for _, rc := range repos {
 		rq := query(rc)
-		rq.Branch, rq.Worktree = rc.Git.Branch, rc.Git.Worktree
+		rq.Branch, rq.Worktree = rc.Git.CurrentBranch(ctx), rc.Git.Worktree
 		label := ""
 		if rc.Engine != a.Engine {
 			label = repoLabel(a, rc)

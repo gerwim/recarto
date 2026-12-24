@@ -11,6 +11,7 @@ import (
 // Keep the original question for memory recall and scope. The code
 // search may focus on one clause without erasing a request for history.
 type taskRequest struct {
+	tools               Catalogue
 	in                  TaskContextInput
 	clues               graph.TaskHints
 	settings            *configsearch.Query

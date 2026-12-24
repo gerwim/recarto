@@ -25,9 +25,18 @@ func (s Scope) String() string {
 // Paths resolves config locations for an install. Dir is the repo root; Home is
 // the user's home directory (used by ScopeUser targets).
 type Paths struct {
-	Scope Scope
-	Dir   string
-	Home  string
+	Scope    Scope
+	Dir      string
+	Home     string
+	TaskOnly bool // install the one-tool MCP server and its matching guidance
+}
+
+// ServeArgs returns the JSON command arguments shared by all clients.
+func (p Paths) ServeArgs() []any {
+	if p.TaskOnly {
+		return []any{"serve", "--task-only"}
+	}
+	return []any{"serve"}
 }
 
 // RepoFile joins parts onto the repo root.

@@ -473,6 +473,13 @@ func (f *extraction) pythonBinding(m *match, b *TypeBinding) bool {
 		}
 		return false
 	}
+	// Keep the exact site of each simple annotation or constructor.
+	// The leaf of a qualified expression such as other.Reader() cannot
+	// be bound by an unrelated "from pkg import Reader".
+	if mod := f.py.module; mod != nil && m.typ != nil && f.text(m.typ) == b.TypeName &&
+		(m.typ.Kind() == "type" || m.typ.Parent().Kind() == "call") {
+		mod.typeSites[b.TypeName] = append(mod.typeSites[b.TypeName], m.typ.StartByte())
+	}
 	f.py.types[pyName{def, b.Name}] = b.TypeName
 	return true
 }

@@ -229,3 +229,33 @@ WHERE target IS NULL AND kind = 'extends'
   AND EXISTS (SELECT 1 FROM py_mod pm WHERE pm.module = py_edges.dst_recv)`, worktree)
 	return err
 }
+
+// An explicit type import narrows ordinary typed, inherited and possible
+// subclass calls to one class. Require a unique local module independently
+// of its exports. An alias can have a different name from the class.
+// A non-null empty ID disables name-based guesses when two local
+// modules compete or an alias loses its target. The spelling of that
+// alias is never evidence for a class of the same name elsewhere.
+func bindPythonTypes(ctx context.Context, c store.Conn, worktree string) error {
+	_, err := c.ExecContext(ctx, `
+WITH bound AS MATERIALIZED (
+  SELECT t.file_id,t.local_name,t.name, coalesce((
+      SELECT CASE WHEN EXISTS (
+           SELECT 1 FROM module_paths alt CROSS JOIN files f ON f.id=alt.file_id
+           WHERE alt.specifier=t.specifier AND alt.file_id<>dst.id AND f.worktree=?1)
+           THEN '' ELSE cls.id END
+        FROM module_paths p
+        CROSS JOIN files dst ON dst.id=p.file_id AND dst.worktree=?1
+        CROSS JOIN module_exports ex ON ex.file_id=dst.id AND ex.name=t.name AND NOT ex.uncertain
+        CROSS JOIN nodes cls ON cls.id=ex.node_id AND cls.kind='class'
+       WHERE p.specifier=t.specifier AND src.id<>dst.id
+    ),CASE WHEN t.local_name<>t.name THEN '' END) AS id
+   FROM module_types t
+   CROSS JOIN files src ON src.id=t.file_id AND src.worktree=?1
+)
+UPDATE recv_types AS rt SET python_class=b.id,type_name=b.name
+ FROM bound b
+ WHERE rt.ef_language='python' AND rt.file_id=b.file_id AND rt.type_name=b.local_name
+   AND NOT rt.local_class AND b.id IS NOT NULL`, worktree)
+	return err
+}

@@ -50,6 +50,54 @@ fn account() { dock_fee(18, true); }`})
 	}
 }
 
+func TestTaskAutoShowsNamedEditTarget(t *testing.T) {
+	a := passageApp(t, map[string]string{"frame.go": "package frames\nfunc FrameSize(n int) int { if n < 1 { return 64 }; return n }"})
+	for _, tc := range []struct {
+		task   string
+		source bool
+	}{
+		{"Change FrameSize to use 128 as its default.", true},
+		{"Please update FrameSize to return zero for negative inputs.", true},
+		{"Modify `FrameSize` to validate the input.", true},
+		{"Update docs for FrameSize", false},
+		{"FrameSize", false},
+		{"Where is FrameSize defined?", false},
+		{"Show recent changes to FrameSize", false},
+	} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: tc.task, Evidence: "auto_v1"})
+		if err != nil || len(got.Symbols) != 1 || strings.Contains(got.Symbols[0].Snippet, "return 64") != tc.source {
+			t.Errorf("%s: %+v, %v", tc.task, got, err)
+		}
+	}
+}
+
+func TestTaskAutoDestinationAndNavigation(t *testing.T) {
+	a := passageApp(t, map[string]string{"frame.go": `package frames
+func SeekFrame(offset int) int {
+	if offset < 0 { return 64 }
+	return offset
+}
+func Reset() int { return SeekFrame(-1) }
+`})
+	for _, tc := range []struct {
+		task   string
+		source bool
+	}{
+		{"Where does `SeekFrame` start when the offset is negative?", true},
+		{"Please tell me where SeekFrame is defined", false},
+		{"Where does SeekFrame start if the offset is negative?", true},
+		{"Where does SeekFrame look first and what happens for a negative offset?", true},
+		{"Where does SeekFrame live?", false},
+		{"Where is SeekFrame called when resetting?", false},
+		{"Where is SeekFrame defined and who calls it?", false},
+	} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: tc.task, Evidence: "auto_v1"})
+		if err != nil || len(got.Symbols) == 0 || strings.Contains(got.Symbols[0].Snippet, "return 64") != tc.source {
+			t.Errorf("%s: %+v, %v", tc.task, got, err)
+		}
+	}
+}
+
 func TestTaskAutoKeepsCallersAndTestsOnThePage(t *testing.T) {
 	t.Setenv("RECARTO_SEMANTIC", "0")
 	a := passageApp(t, map[string]string{

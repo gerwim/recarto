@@ -118,3 +118,43 @@ func TestSettingsScopedPathsKeepLiveMembership(t *testing.T) {
 		t.Fatalf("expected to see changed ignore rules, got %v partial=%v err=%v", matches, partial, err)
 	}
 }
+
+func TestQuestionVerifiesWeakKeyReferences(t *testing.T) {
+	const code = `package frames
+func FrameSize() int {
+    n, err := strconv.Atoi(os.Getenv("FRAME_SIZE"))
+    if err != nil { return 64 }
+    return n
+}`
+	const question = "The renderer gets a frame size of 64 for a nonnumeric FRAME_SIZE. Which conversion fails?"
+	for _, tc := range []struct {
+		name, file, body string
+		want             int
+	}{
+		{"reader", "frame.go", code, 1},
+		{"prefix", "frame.go", strings.Replace(code, "FRAME_SIZE", "FRAME_SIZE_MAX", 1), 0},
+		{"constant", "frame.go", strings.Replace(code, `"FRAME_SIZE"`, "FRAME_SIZE", 1), 0},
+		{"comment", "frame.go", "package frames\nfunc FrameSize() int {\n // read \"FRAME_SIZE\"\n return 64\n}", 0},
+		{"test", "frame_test.go", code, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, wt := indexedWorktree(t, map[string][]byte{tc.file: []byte(tc.body)})
+			gitInit(t, wt)
+			check := func(task string, want int) {
+				t.Helper()
+				hits, err := e.Search(t.Context(), wt, task, "", "", 5)
+				if err != nil || len(hits) != want || (want == 1 && (hits[0].Name != "FrameSize" || hits[0].DirectMatch())) {
+					t.Fatalf("%q: got %+v, %v", task, hits, err)
+				}
+			}
+			check(question, tc.want)
+			if tc.want == 1 {
+				writeFile(t, wt, ".gitignore", tc.file+"\n")
+				check(question, 0)
+				writeFile(t, wt, ".gitignore", "")
+				writeFile(t, wt, tc.file, strings.Replace(code, "FRAME_SIZE", "PREVIEW_SIZE", 1))
+				check(question, 0)
+			}
+		})
+	}
+}

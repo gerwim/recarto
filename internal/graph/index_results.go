@@ -22,6 +22,7 @@ const maxResultDepth = 4
 
 type resultRow struct {
 	edge, producer int
+	index, count   int
 	awaited        bool
 }
 
@@ -73,7 +74,7 @@ func (g *fileGraph) addResults(res parse.Result, calls map[uint]int) {
 		if res.Edges[producer].StartByte >= ed.StartByte {
 			continue
 		}
-		matches = append(matches, resultRow{edge: i, producer: producer, awaited: use.Awaited})
+		matches = append(matches, resultRow{edge: i, producer: producer, awaited: use.Awaited, index: use.Index, count: max(1, use.Count)})
 	}
 	if len(matches) == 0 {
 		return

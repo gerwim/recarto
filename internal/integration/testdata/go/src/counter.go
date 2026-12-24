@@ -15,3 +15,13 @@ func (b *Box[T]) Read() T { //# def method Box.Read; ref Box
 func Unwrap[T any](r Reader[T]) T { //# def function Unwrap; ref Reader
 	return r.Read() //# ref Read; call Unwrap -> Reader.Read
 }
+
+func Load() (Reader[int], error) { //# def function Load; ref Reader
+	return &Box[int]{Value: 3}, nil //# ref Box
+}
+
+type Label struct{} //# def type Label
+
+func (Label) Text() string { //# def method Label.Text; ref Label
+	return "total"
+}

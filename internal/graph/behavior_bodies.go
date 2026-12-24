@@ -234,8 +234,10 @@ func coversOperation(impl, other *conceptHit) bool {
 		return false
 	}
 	x, y := impl.behavior, other.behavior
-	// A matching name and path cannot replace a process whose calls
-	// account for additional parts of the question.
+	// A single expression can make the requested decision itself.
+	// A longer namesake must cover the extra terms in its declaration
+	// or links before we can treat that expression as a facade.
 	return x != nil && y != nil && y.name != 0 && y.scope&^x.scope == 0 &&
+		y.expression&^(x.scope|x.doc|x.via) == 0 &&
 		y.via&^(x.via|x.scope) == 0 && y.doc&^(x.doc|x.scope) == 0
 }

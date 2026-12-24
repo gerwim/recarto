@@ -9,6 +9,7 @@ import (
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/graph"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Only the leading ranked match in each repository can recruit history.
@@ -27,10 +28,11 @@ func locationSubjects(matches []taskMatch) []taskMatch {
 	return scope
 }
 
-func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []taskMatch, in TaskContextInput, clues graph.TaskHints) ([]scopedResult, bool, error) {
+func (request taskRequest) taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []taskMatch) ([]scopedResult, bool, error) {
 	if !a.Features.On(features.MemoryTools) {
 		return nil, false, nil
 	}
+	in, clues := request.in, request.clues
 	var repos []*app.RepoContext
 	for _, s := range rs {
 		repos = append(repos, s.rc)
@@ -73,7 +75,19 @@ func taskMemories(ctx context.Context, a *app.App, rs []repoState, matches []tas
 		}
 		return q
 	})
-	return focusTaskMemories(ranked), partial, err
+	if len(ranked) == 0 || request.history || request.literal != "" {
+		return focusTaskMemories(ranked), partial, err
+	}
+	question := terms.Focus(in.Task)
+	ranked = focusTaskQuestion(ranked, question)
+	// Narrow only incidental text matches whose full contents fit in
+	// the preview. Keep explicit references and structured evidence.
+	ranked = slices.DeleteFunc(ranked, func(r scopedResult) bool {
+		m := r.Record
+		return !m.Pinned && m.Kind != memory.KindBug && r.Signals["structural"] == 0 &&
+			len(m.Body) <= previewBytes && r.engine.MissingDetail(question, m.Title+" "+m.Body)
+	})
+	return ranked, partial, err
 }
 
 // A joint anchor must agree with one definition, never a file from
@@ -129,17 +143,44 @@ func taskRefFilter(rc *app.RepoContext, matches []taskMatch, clues graph.TaskHin
 	}
 }
 
+// A strong subject match can crowd out a second note answering a
+// different part of the question. Consider only the next result, in
+// the same store, when the usual filter kept the first result alone.
+func focusTaskQuestion(ranked []scopedResult, question string) []scopedResult {
+	if len(ranked) < 2 {
+		return focusTaskMemories(ranked)
+	}
+	a, b := ranked[0], ranked[1]
+	focused := focusTaskMemories(ranked)
+	if len(focused) != 1 || focused[0].Record != a.Record || a.engine != b.engine || a.scope != b.scope || a.repo != b.repo {
+		return focused
+	}
+	for _, r := range []scopedResult{a, b} {
+		m := r.Record
+		if m.Pinned || m.Kind == memory.KindBug || len(m.Body) > previewBytes || r.Signals["structural"] > 0 ||
+			m.Branch != "" && r.Signals["branch"] == 0 || r.Caveat() != "" {
+			return focused
+		}
+	}
+	if b.Signals["semantic"] >= .30 && taskTextScore(b) >= .5*taskTextScore(a) &&
+		a.engine.AddsDetail(question, a.Record.Title+"\n"+a.Record.Body, b.Record.Title+"\n"+b.Record.Body) {
+		return append(focused, b)
+	}
+	return focused
+}
+
+func taskTextScore(r scopedResult) float64 { return r.Signals["lexical"] + r.Signals["semantic"] }
+
 // Keep anchors and the closest textual matches. General pins are already
 // in the session. Use the actual match signals before confidence, recency
 // and trust adjustments so those priors cannot turn a near miss into a hit.
 func focusTaskMemories(ranked []scopedResult) []scopedResult {
-	text := func(r scopedResult) float64 { return r.Signals["lexical"] + r.Signals["semantic"] }
 	var best float64
 	for _, r := range ranked {
-		best = max(best, text(r))
+		best = max(best, taskTextScore(r))
 	}
 	return slices.DeleteFunc(ranked, func(r scopedResult) bool {
-		return r.Signals["structural"] == 0 && (text(r) == 0 || text(r) < .8*best)
+		return r.Signals["structural"] == 0 && (taskTextScore(r) == 0 || taskTextScore(r) < .8*best)
 	})
 }
 
@@ -184,6 +225,11 @@ func taskMemory(r scopedResult, request taskRequest) TaskMemory {
 	record := r.Record
 	task := request.in.Task
 	item := TaskMemory{ID: record.ID, Kind: record.Kind, Repo: r.repo, Scope: r.scope, Caveat: r.Caveat(), Title: record.Title}
+	// Unlike full memory views the compact task page omits branch names.
+	// Keep cross-branch history useful without implying it is current.
+	if same, known := r.Signals["branch"]; known && same == 0 && record.Branch != "" && item.Caveat == "" {
+		item.Caveat = "Recorded on a different branch. Check current code."
+	}
 	if record.Kind == memory.KindBug {
 		cause, _ := record.Extra["root_cause"].(string)
 		fix, _ := record.Extra["fix"].(string)

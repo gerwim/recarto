@@ -1,5 +1,5 @@
 {
   "language": "cpp",
   "comment": "//",
-  "source_exts": [".hpp", ".cpp"]
+  "source_exts": [".h", ".hpp", ".cpp"]
 }

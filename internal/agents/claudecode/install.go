@@ -95,7 +95,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	if ensureMCPServer(mcpDoc, binary) {
+	if ensureMCPServer(mcpDoc, binary, p.ServeArgs()) {
 		res.MCP = "configured"
 	} else {
 		res.MCP = "already present"
@@ -115,7 +115,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	}
 
 	// 3. Write the instructions block.
-	if err := agents.WriteInstructionsBlock(docPath, features.Load()); err != nil {
+	if err := p.WriteInstructions(docPath, features.Load()); err != nil {
 		return res, err
 	}
 	res.Docs = "written"

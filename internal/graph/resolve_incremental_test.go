@@ -44,7 +44,7 @@ SELECT 'EDGE', sf.path, COALESCE(sn.qualified_name, ''), COALESCE(sn.start_byte,
   LEFT JOIN nodes dn ON dn.id = e.dst_node_id
   LEFT JOIN files df ON df.id = dn.file_id
  WHERE sf.worktree = ?`, `
-SELECT 'RESULT',sf.path,e.start_byte,p.start_byte,r.type_name,r.rooted,r.awaited
+SELECT 'RESULT',sf.path,e.start_byte,p.start_byte,r.type_name,r.rooted,r.awaited,r.result_index,r.result_count
  FROM call_results r JOIN edges e ON e.id=r.edge_id JOIN files sf ON sf.id=e.file_id
  JOIN edges p ON p.id=r.producer_id
  WHERE sf.worktree=?`, `
@@ -59,6 +59,9 @@ SELECT 'MEMBER', f.path, m.name
  WHERE f.worktree=?`, `
 SELECT 'EXPORT', f.path, n.start_byte, x.name, x.uncertain
  FROM module_exports x JOIN nodes n ON n.id=x.node_id JOIN files f ON f.id=x.file_id
+ WHERE f.worktree=?`, `
+SELECT 'REEXPORT', f.path, r.name, r.specifier, r.target
+ FROM module_reexports r JOIN files f ON f.id=r.file_id
  WHERE f.worktree=?`, `
 SELECT 'ACCESS',sf.path,e.start_byte,r.receiver,r.member
  FROM member_receivers r JOIN edges e ON e.id=r.edge_id JOIN files sf ON sf.id=e.file_id

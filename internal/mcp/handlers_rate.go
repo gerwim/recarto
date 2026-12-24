@@ -128,13 +128,13 @@ func resolveRateTargets(a *app.App, repo string) ([]app.MemoryTarget, error) {
 	return a.MemoryTargets(), nil
 }
 
-func buildRateReplacement(t app.MemoryTarget, r *RateReplacementInput) *memory.RateReplacement {
+func buildRateReplacement(ctx context.Context, t app.MemoryTarget, r *RateReplacementInput) *memory.RateReplacement {
 	if r == nil {
 		return nil
 	}
 	var branch, worktree string
 	if t.Repo != nil {
-		branch, worktree = t.Repo.Git.Branch, t.Repo.Git.Worktree
+		branch, worktree = t.Repo.Git.CurrentBranch(ctx), t.Repo.Git.Worktree
 	}
 	inheritRefs := r.Files == nil && r.Symbols == nil && r.Tags == nil
 	var refs []memory.Ref
@@ -176,7 +176,7 @@ func rateOneResolved(ctx context.Context, sessionID string, entry resolvedRateIt
 		Verdict:     memory.Verdict(entry.item.Verdict),
 		Reason:      entry.item.Reason,
 		Worktree:    worktree,
-		Replacement: buildRateReplacement(entry.res.Target, entry.item.Replacement),
+		Replacement: buildRateReplacement(ctx, entry.res.Target, entry.item.Replacement),
 	})
 	if err != nil {
 		return RateMemoryItemOutput{}, false, err

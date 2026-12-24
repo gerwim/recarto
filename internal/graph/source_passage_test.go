@@ -2,8 +2,10 @@ package graph
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gerwim/recarto/internal/embedding"
@@ -69,6 +71,31 @@ func TestPassageWindowOwnsBoundedSource(t *testing.T) {
 	cancel()
 	if _, err := window.rank(ctx, r, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled rank: %v", err)
+	}
+}
+
+func TestPassageCachesOnlyDeclarationDescriptions(t *testing.T) {
+	var cache descriptionCache
+	r := newConceptRanker(parseConcept("Where does the editor store previews before publishing?"), embedding.Default())
+	w := passageWindow{model: minilm.Default(), descriptions: &cache, unanchored: true, top: []passage{
+		{body: "queue.WritePrivateDraft(previewID, contents)", hit: conceptHit{result: SearchResult{QualifiedName: "Editor.SavePreview"}, documentation: "store a draft until the editor is ready"}},
+	}}
+	p := &w.top[0]
+	name := strings.Join(searchWords(p.hit.result.QualifiedName, 16), " ")
+	prompt := strings.Join(r.query.words, " ")
+	cached := func(s string) bool { return cache.lookup(sha256.Sum256([]byte(s))) != nil }
+	for _, doc := range []string{p.hit.documentation, "queue the pending changes on disk"} {
+		p.hit.documentation = doc
+		if _, err := w.rank(t.Context(), r, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !cached(passageText(name, doc)) {
+			t.Error("verified description not cached")
+		}
+		live := passageText(name, r.bestSegment(r.centroid(), p.body))
+		if cached(prompt) || cached(live) {
+			t.Fatal("cached question or live body")
+		}
 	}
 }
 

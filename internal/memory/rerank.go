@@ -109,14 +109,18 @@ func (m *textMatches) rerank(termCount int, lex []LexResult, sem *semanticHits, 
 func (d textEvidence) lexicalScore() float64 { return .2 * d.coverage }
 
 // If no note cleared its usual floor, admit at most one short note.
-// Both the contextual cosine and the combined absolute evidence must
-// clear the midpoint. A relative BM25 win alone cannot reopen the gate.
+// Prefer a clear contextual winner. A weaker candidate needs separate
+// word support. A relative BM25 win alone cannot reopen the gate.
 func (m *textMatches) keepIsolated(q RecallQuery, scores map[string]float64, docs map[string]textEvidence, sem *semanticHits) {
 	id := isolatedNote(q, scores)
 	rank, ok := m.ranks[id]
+	if id == "" || !ok || rank.semantic+docs[id].lexicalScore() < isolatedFloor ||
+		!sem.matches[id].supportsRemainder(q.TaskHint, docs[id].shortText, contextItemFloor) {
+		id = m.corroboratedNote(q, scores, docs, sem)
+		rank = m.ranks[id]
+	}
 	clear(m.ranks)
-	if id != "" && ok && rank.semantic+docs[id].lexicalScore() >= isolatedFloor &&
-		sem.matches[id].supportsRemainder(q.TaskHint, docs[id].shortText) {
+	if id != "" {
 		m.ranks[id] = rank
 		m.related = true
 	}

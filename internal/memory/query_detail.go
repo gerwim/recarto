@@ -11,7 +11,7 @@ import (
 // borderline result only, remove the shared content words from the
 // question. Require the remaining request to support the same note.
 // This reuses the first pass's Model2Vec vector and indexed terms.
-func (m semanticEvidence) supportsRemainder(hint, indexed string) bool {
+func (m semanticEvidence) supportsRemainder(hint, indexed string, floor float64) bool {
 	if indexed == "" || len(m.vector) == 0 {
 		return false
 	}
@@ -20,10 +20,10 @@ func (m semanticEvidence) supportsRemainder(hint, indexed string) bool {
 		return false
 	}
 	if rest == hint {
-		return m.cosine >= contextItemFloor
+		return m.cosine >= floor
 	}
 	v := embedding.Default().Embed(rest)
-	return len(v) == len(m.vector) && dotProduct(v, m.vector) >= contextItemFloor
+	return len(v) == len(m.vector) && dotProduct(v, m.vector) >= floor
 }
 
 // Preserve punctuation and prompt words around the missing detail.
@@ -57,4 +57,33 @@ func unmatchedQuestion(hint, indexed string) string {
 	}
 	b.WriteString(hint[last:])
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// AddsDetail checks whether a second note matches the part of an
+// ordinary question the leading note missed. Only the leading note's
+// shared words are removed. A second note about the same subject must
+// gain similarity when the subject is gone.
+func (e *Engine) AddsDetail(hint, leader, other string) bool {
+	if !e.floor || !e.contextual || e.emb != embedding.Default() || len(hint) > 512 || terms.HasLiteral(hint) {
+		return false
+	}
+	rest := unmatchedQuestion(hint, leader)
+	if rest == "" || rest == hint {
+		return false
+	}
+	v := e.emb.Embed(rest)
+	a := e.emb.Embed(leader)
+	if len(v) == 0 || len(a) != len(v) || dotProduct(a, v) >= contextItemFloor {
+		return false
+	}
+	b := e.emb.Embed(other)
+	if len(b) != len(v) {
+		return false
+	}
+	score := dotProduct(b, v)
+	if score < contextItemFloor {
+		return false
+	}
+	original := e.emb.Embed(hint)
+	return len(original) == len(v) && score > dotProduct(b, original)
 }

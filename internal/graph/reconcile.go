@@ -31,11 +31,13 @@ type indexWrite uint8
 const (
 	// Unchanged files may need more than one independent backfill.
 	replaceGraph     indexWrite = 0
-	refreshSource    indexWrite = 1 // backfill the file index, no syntax tree needed
-	refreshSearch    indexWrite = 2 // declaration documents and body forms
-	refreshModules   indexWrite = 4 // relative imports and exports
-	refreshReceivers indexWrite = 8 // ownership of separate implementation blocks
-	refreshDerived              = refreshSearch | refreshModules | refreshReceivers
+	refreshSource    indexWrite = 1  // backfill the file index, no syntax tree needed
+	refreshSearch    indexWrite = 2  // declaration documents and body forms
+	refreshModules   indexWrite = 4  // relative imports and exports
+	refreshReceivers indexWrite = 8  // ownership of separate implementation blocks
+	refreshGoMethods indexWrite = 16 // Go package, receiver scopes and results
+	refreshWebBases  indexWrite = 32 // script type exports and qualified bases
+	refreshDerived              = refreshSearch | refreshModules | refreshReceivers | refreshGoMethods | refreshWebBases
 )
 
 // parsedFile is a file whose graph has been fully built (in a parse worker) and
@@ -256,6 +258,12 @@ func changedPaths(worklist []FileEntry, have map[string]indexedFile, seen map[st
 // files (mtime/size pre-check, then content-hash confirm), deletes removed files,
 // and resolves name references. Unchanged files are skipped cheaply.
 func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opts ...ReconcileOption) error {
+	return e.reconcile(ctx, worktree, src, nil, opts...)
+}
+
+// publish records a completed locked index. Keep this after every required
+// phase succeeds and before the final checkpoint, including outside Git.
+func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, publish func() error, opts ...ReconcileOption) error {
 	var o reconcileOptions
 	o.resolve(opts)
 
@@ -329,12 +337,19 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 		return err
 	}
 	changes.graph = changes.graph || removed
+	for _, path := range dirty {
+		if have[path].reparse == pythonOrderRefresh {
+			changes.pythonOrder = true
+			break
+		}
+	}
 	// Resolution depends only on the stored nodes/edges. If this reconcile changed
 	// nothing (e.g. the freshness token moved but no source file did), the existing
 	// resolution is still correct — skip the full-worktree re-resolve. A pending
 	// recovery (or WithForce) overrides that: the store's resolution is suspect, so
 	// resolve even with an empty worklist.
-	mutated := changes.graph || changes.modules != 0
+	bindings := changes.modules != 0 || len(changes.exports) > 0 || changes.webBases || changes.goMethods > 0 || changes.rustMethods || changes.pythonOrder
+	mutated := changes.graph || bindings
 	if mutated || pending {
 		// Ensure the secondary indexes exist before resolving (Resolve keys on
 		// idx_nodes_name / idx_type_bindings_file_name / ...). After a bulk first
@@ -344,14 +359,18 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 		if err := e.createGraphSecondaryIndexes(ctx); err != nil {
 			return err
 		}
-		if changes.modules != 0 && !changes.graph && !pending {
-			o.progress.Phase("resolving module calls")
-			err = e.resolveModuleRefresh(ctx, worktree, changes.modules)
-		} else {
-			err = e.resolveChanges(ctx, worktree, before, o.progress)
+		if changes.graph || pending {
+			if err = e.resolveChanges(ctx, worktree, before, o.progress); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
+		// If an upgrade coincides with an edit, its metadata may
+		// affect calls outside the dirty files' resolution scope.
+		if bindings && !pending && (!changes.graph || len(before.paths) > 0) {
+			o.progress.Phase("resolving module calls")
+			if err = e.resolveModuleRefresh(ctx, worktree, changes); err != nil {
+				return err
+			}
 		}
 	}
 	// Every committed write is now resolved (or nothing was written at all):
@@ -372,12 +391,17 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	if e.emb != nil {
 		_ = e.embedWorktree(ctx, worktree)
 	}
+	if publish != nil {
+		if err := publish(); err != nil {
+			return err
+		}
+	}
 	// Flush the WAL once per mutating reconcile. The resolve phase writes the
 	// most bytes of the whole run (edge updates, candidates, index rebuilds) and
 	// lands AFTER the last in-loop checkpoint; without this, every completed
 	// index leaves all of that in the WAL. Best-effort: TRUNCATE yields to
 	// concurrent readers, and the Stop hook retries at the next idle boundary.
-	if mutated || pending || refreshed {
+	if mutated || pending || refreshed || publish != nil {
 		_ = e.st.Checkpoint(ctx)
 	}
 	o.progress.Done()
@@ -385,8 +409,13 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 }
 
 type indexChanges struct {
-	graph   bool           // replaced or removed a file graph
-	modules moduleFamilies // added metadata to existing call sites
+	graph       bool           // replaced or removed a file graph
+	goMethods   int            // refreshed Go file count
+	rustMethods bool           // refreshed Rust impl ownership
+	pythonOrder bool           // revisit calls through multiple Python bases
+	webBases    bool           // updated existing script base clauses
+	modules     moduleFamilies // added metadata to existing call sites
+	exports     []string       // module keys with an export-only refresh
 }
 
 // indexWorklist reads, parses, and writes every file in worklist, parsing in a
@@ -454,11 +483,15 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			return outcome{err: err}
 		}
 		// An older pending grammar upgrade may also supply module data.
-		modules := reparse && (lang == "go" || len(moduleSpecifiers(fe.Path)) != 0)
+		goMethods := reparse && lang == "go" && (prev.reparse == goMethodRefresh || prev.reparse == moduleRefresh)
+		modules := reparse && prev.reparse != goMethodRefresh && prev.reparse != webBaseRefresh &&
+			(prev.reparse != reexportRefresh || parse.MayReexport(content)) &&
+			(lang == "go" || lang == "python" || len(moduleSpecifiers(fe.Path)) != 0)
+		webBases := reparse && res.HasWebBases()
 		receivers := reparse && prev.reparse == receiverRefresh && lang == "rust"
 		if reparse && prev.reparse.affects(res, content) {
 			unchanged = false
-		} else if unchanged && !refresh && !modules && !receivers {
+		} else if unchanged && !refresh && !modules && !receivers && !goMethods && !webBases {
 			return touch()
 		}
 		// Build the full graph here, in the parse worker, so the serial writer only
@@ -476,8 +509,14 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			if modules {
 				pf.write |= refreshModules
 			}
+			if webBases {
+				pf.write |= refreshWebBases
+			}
 			if receivers {
 				pf.write |= refreshReceivers
+			}
+			if goMethods {
+				pf.write |= refreshGoMethods
 			}
 			if refresh || prev.missingSource {
 				pf.write |= refreshSource
@@ -589,9 +628,25 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			continue
 		}
 		batch = append(batch, out.pf)
-		changes.graph = changes.graph || out.pf.write == replaceGraph
+		if out.pf.write&refreshGoMethods != 0 {
+			changes.goMethods++
+		}
+		if out.pf.write&refreshReceivers != 0 {
+			changes.rustMethods = true
+		}
+		changes.graph = changes.graph || out.pf.write == replaceGraph || changes.goMethods > maxIncrementalDirty
+		if out.pf.write&refreshWebBases != 0 {
+			changes.webBases = true
+			if out.pf.write&refreshModules == 0 && len(out.pf.graph.module.reexports) > 0 {
+				changes.exports = append(changes.exports, out.pf.graph.module.paths...)
+			}
+		}
 		if out.pf.write&refreshModules != 0 {
-			changes.modules |= moduleFamily(out.pf.lang)
+			if have[out.pf.path].reparse == reexportRefresh {
+				changes.exports = append(changes.exports, out.pf.graph.module.paths...)
+			} else {
+				changes.modules |= moduleFamily(out.pf.lang)
+			}
 		}
 		if len(batch) >= indexBatchSize {
 			if err := flush(); err != nil {
@@ -624,9 +679,11 @@ func (e *Engine) writeIndexBatch(ctx context.Context, worktree string, batch []p
 	for i := range batch {
 		if batch[i].write == replaceGraph {
 			count += batch[i].graph.internalIDs()
+		} else if batch[i].write&refreshGoMethods != 0 {
+			count += int64(len(batch[i].graph.bindings))
 		}
 	}
-	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
+	if err := e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 		st, err := prepareWriteStmts(ctx, c, count)
 		if err != nil {
 			return err
@@ -679,9 +736,10 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 // the edits the post-edit hook left to it, each with the time its change counts
 // at (see ReindexFileIncremental).
 func (e *Engine) ReconcileIfStale(ctx context.Context, worktree string, src Source, token string, opts ...ReconcileOption) error {
-	// The mark comes before the freshness check and the reconcile's reads, so a
-	// sweep pruning this worktree concurrently sees it and stops (see PruneWorktree).
-	if err := e.MarkUsed(ctx, worktree); err != nil {
+	// Protect a returning worktree before checking freshness. An existing
+	// recent mark already excludes it from a sweep, so a current index can
+	// finish without competing for the SQLite writer or flushing the WAL.
+	if err := e.NoteUsed(ctx, worktree); err != nil {
 		return err
 	}
 	var o reconcileOptions
@@ -729,7 +787,7 @@ func (e *Engine) ReconcileIfIdle(ctx context.Context, worktree string, src Sourc
 	o.resolve(opts)
 	// As in ReconcileIfStale, the mark comes before the reconcile's reads, so a
 	// concurrent prune of this worktree stops.
-	err = e.MarkUsed(ctx, worktree)
+	err = e.NoteUsed(ctx, worktree)
 	if err == nil {
 		err = e.reconcileLocked(ctx, worktree, src, token(attempt), o.force, opts...)
 	}
@@ -777,29 +835,20 @@ func (e *Engine) reconcileLocked(ctx context.Context, worktree string, src Sourc
 			return err
 		}
 	}
-	if err := e.Reconcile(ctx, worktree, src, opts...); err != nil {
-		return err
-	}
-	if token != "" {
-		if err := e.st.WriteTx(ctx, func(c store.Conn) error {
+	return e.reconcile(ctx, worktree, src, func() error {
+		if token == "" {
+			// Outside Git a partial first index also has file rows. A
+			// completed build mark lets the next session skip the wait.
+			return e.writeBuilt(ctx, worktree)
+		}
+		return e.st.WriteTx(ctx, func(c store.Conn) error {
 			_, err := c.ExecContext(ctx,
 				`INSERT INTO meta(key, value) VALUES (?, ?)
 				 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 				graphTokenKey+worktree, token)
 			return err
-		}); err != nil {
-			return err
-		}
-		// The stamp itself appended a WAL frame after Reconcile's flush; clear it
-		// so a completed reconcile leaves the WAL empty (best-effort, like all
-		// checkpoints: it yields to concurrent readers).
-		_ = e.st.Checkpoint(ctx)
-		return nil
-	}
-	// Outside git no token records that an index finished, and file rows alone
-	// may be a cut-short first index; the mark tells a session start this
-	// worktree needs no first-index wait.
-	return e.writeBuilt(ctx, worktree)
+		})
+	}, opts...)
 }
 
 // markBuiltIfFinished writes worktree's built mark when its stored graph, outside

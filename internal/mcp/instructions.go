@@ -6,9 +6,24 @@ import (
 	"github.com/gerwim/recarto/internal/features"
 )
 
+// Choose follow-up advice before budgeting the row. Only server-provided
+// instructions vary with the catalogue, never the user's question or code.
+func (tools Catalogue) hint(full, single string) string {
+	if tools == TaskOnly {
+		return single
+	}
+	return full
+}
+
 // serverInstructions is the usage text the server returns in its initialize
 // reply for the features in f. It names only tools newServer registers under f.
-func serverInstructions(f features.Set) string {
+func (tools Catalogue) serverInstructions(f features.Set) string {
+	if tools == TaskOnly {
+		if !f.On(features.GraphTools) {
+			return ""
+		}
+		return "For repository questions, pass the original question to the `recarto` MCP server's `get_task_context` with `evidence=\"auto_v1\"`. Read files or search for missing evidence."
+	}
 	var b strings.Builder
 	if !f.On(features.MemoryTools) && !f.On(features.GraphTools) && !f.On(features.IssueReports) {
 		return ""

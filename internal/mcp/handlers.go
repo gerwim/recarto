@@ -188,7 +188,7 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 	}
 	inheritRefs := in.Files == nil && in.Symbols == nil && in.Tags == nil
 	eng := a.Engine
-	branch := a.Git.Branch
+	identity := a.Git
 	worktree := a.Git.Worktree
 	refWorktree := a.Git.Worktree
 	files := in.Files
@@ -202,7 +202,7 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 			return RecordMemoryOutput{}, err
 		}
 		targetRepo = t
-		eng, branch, worktree, refWorktree = t.Engine, t.Git.Branch, t.Git.Worktree, t.Git.Worktree
+		eng, identity, worktree, refWorktree = t.Engine, t.Git, t.Git.Worktree, t.Git.Worktree
 	}
 	supersedesIDs, err := resolveSupersedesIDs(ctx, a, in, targetRepo, routed)
 	if err != nil {
@@ -217,16 +217,16 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 		if err != nil {
 			return RecordMemoryOutput{}, err
 		}
-		eng, branch, worktree, refWorktree, files = rt.rc.Engine, rt.rc.Git.Branch, rt.rc.Git.Worktree, rt.rc.Git.Worktree, rt.files
+		eng, identity, worktree, refWorktree, files = rt.rc.Engine, rt.rc.Git, rt.rc.Git.Worktree, rt.rc.Git.Worktree, rt.files
 	}
+	var branch string
 	if in.Scope == scopeWorkspace {
 		// Workspace memories are branch-less and worktree-less by construction:
 		// branches and worktrees are repo concepts. File refs still normalize
 		// against the current worktree so they read repo-relative.
-		eng, branch, worktree = a.Workspace.Engine, "", ""
-	}
-	if in.Global {
-		branch = ""
+		eng, worktree = a.Workspace.Engine, ""
+	} else if !in.Global {
+		branch = identity.CurrentBranch(ctx)
 	}
 	nm := memory.NewMemory{
 		Kind:          kind,
@@ -432,7 +432,7 @@ func recordBug(ctx context.Context, a *app.App, in RecordBugInput) (RecordBugOut
 		Title:    in.ErrorMessage,
 		Body:     body,
 		Refs:     refs,
-		Branch:   t.Git.Branch,
+		Branch:   t.Git.CurrentBranch(ctx),
 		Worktree: t.Git.Worktree,
 		Author:   "mcp",
 		Source:   "mcp",

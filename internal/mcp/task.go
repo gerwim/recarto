@@ -210,7 +210,7 @@ func (out *TaskContextOutput) addTaskSymbol(item TaskSymbol, budget int) {
 
 // addTaskSnippet never returns half a definition. Resolve the exact ranked
 // node again and verify its version before sending source to the agent.
-func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []taskMatch, budget int) graph.SnippetUsage {
+func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []taskMatch, budget int, tools Catalogue) graph.SnippetUsage {
 	match := matches[0]
 	if match.hit.NodeID == "" {
 		out.Truncated = true
@@ -220,7 +220,8 @@ func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []task
 	if match.ambiguous || (match.source == fileOutline && len(matches) > 1) {
 		note := "Only the file matched. Name a definition to include its body."
 		if match.ambiguous {
-			note = "Multiple definitions match. Pass a ref as symbol to the recarto MCP tool get_code_snippet."
+			note = tools.hint("Multiple definitions match. Pass a ref as symbol to the recarto MCP tool get_code_snippet.",
+				"Multiple definitions match. Read the relevant file at the listed line.")
 		}
 		out.Truncated = true
 		appendWithin(&out.Notes, note, out, &out.BudgetUsed, budget)
@@ -256,7 +257,7 @@ func processPrefix(matches []taskMatch) int {
 
 // Keep a ranked prefix so every connecting call and test refers to
 // a visible definition. Zero defers snippet selection to the caller.
-func (out *TaskContextOutput) addRankedLocations(ctx context.Context, matches []taskMatch, symbols []TaskSymbol, bodyAfter, budget int) graph.SnippetUsage {
+func (out *TaskContextOutput) addRankedLocations(ctx context.Context, matches []taskMatch, symbols []TaskSymbol, bodyAfter, budget int, tools Catalogue) graph.SnippetUsage {
 	var usage graph.SnippetUsage
 	for i, symbol := range symbols {
 		if !appendWithin(&out.Symbols, symbol, out, &out.BudgetUsed, budget) {
@@ -264,7 +265,7 @@ func (out *TaskContextOutput) addRankedLocations(ctx context.Context, matches []
 			break
 		}
 		if i+1 == bodyAfter {
-			usage = out.addTaskSnippet(ctx, matches, budget)
+			usage = out.addTaskSnippet(ctx, matches, budget, tools)
 		}
 	}
 	return usage
@@ -273,6 +274,10 @@ func (out *TaskContextOutput) addRankedLocations(ctx context.Context, matches []
 // GetTaskContext joins the minimum useful evidence for a task in one call.
 // Share one budget across complete rows, giving direct answers first priority.
 func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskContextOutput, error) {
+	return AllTools.getTaskContext(ctx, a, in)
+}
+
+func (tools Catalogue) getTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskContextOutput, error) {
 	var out TaskContextOutput
 	in.Task = strings.TrimSpace(in.Task)
 	if in.Task == "" || len(in.Task) > 2048 {
@@ -295,6 +300,7 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 		return out, fmt.Errorf("use evidence auto_v1 or passages_v1 without include_snippet")
 	}
 	request := planTask(in, enabled)
+	request.tools = tools
 	rs, err := request.contextRepos(ctx, a)
 	if err != nil {
 		return out, err
@@ -332,7 +338,7 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 		scope = matches
 	}
 	scope = locationSubjects(scope)
-	notes, incomplete, err := taskMemories(ctx, a, rs, scope, in, clues)
+	notes, incomplete, err := request.taskMemories(ctx, a, rs, scope)
 	if err != nil {
 		return out, err
 	}
@@ -352,7 +358,7 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 		if process && in.IncludeSnippet && len(notes) == 0 {
 			bodyAfter = processPrefix(matches)
 		}
-		usage = out.addRankedLocations(ctx, matches, symbols, bodyAfter, budget)
+		usage = out.addRankedLocations(ctx, matches, symbols, bodyAfter, budget, tools)
 		if bodyAfter > 0 && len(out.Symbols) >= bodyAfter {
 			in.IncludeSnippet = false
 		}
@@ -365,7 +371,7 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 			evidence.more = evidence.more || incomplete
 		}
 	} else {
-		evidence, err = relatedCode(ctx, matches, clues)
+		evidence, err = tools.relatedCode(ctx, matches, clues)
 		if err != nil {
 			return out, err
 		}
@@ -393,7 +399,7 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 			if evidence.note != "" && matches[0].ambiguous {
 				out.Truncated = true
 			} else {
-				usage = out.addTaskSnippet(ctx, matches, budget)
+				usage = out.addTaskSnippet(ctx, matches, budget, tools)
 			}
 		}
 	}

@@ -118,7 +118,7 @@ func (k fallbackKey) matches(m *resolveNode) bool {
 	// If we know the receiver, normal member and base lookup have already
 	// run. An unrelated class's Add cannot implement List<T>.Add. An
 	// extension method remains possible without knowing all imports.
-	if k.bound && k.lang == "csharp" && m.dispatch != "extension" {
+	if k.bound && (k.lang == "go" || k.lang == "csharp" && m.dispatch != "extension") {
 		return false
 	}
 	return m.kind != "method" || !k.bare || !slices.Contains(noBareMethods, k.lang)
@@ -223,7 +223,7 @@ var fallbackTargetSQL = `m.name = ed.dst_name AND m.local_end_byte = 0 AND ` + s
               AND (ed.syntax <> 'type_hint' OR (ef.language = 'csharp' AND m.dispatch = 'extension'))
               AND (ed.syntax <> 'member' OR (m.kind = 'method' AND m.dispatch <> 'associated'))
               AND (ed.syntax <> 'path' OR m.kind = 'function')
-              AND (ef.language <> 'csharp' OR ed.dst_recv = '' OR m.dispatch = 'extension'
+              AND (ef.language NOT IN ('csharp','go') OR ed.dst_recv = '' OR m.dispatch = 'extension'
                    OR NOT EXISTS (
                        SELECT 1 FROM recv_types rt
                         WHERE rt.edge_id=ed.id AND rt.type_name <> 'dynamic'))

@@ -22,6 +22,9 @@ const (
 	sep     = 102
 )
 
+// Only shared may load these bytes. On VNNI CPUs the loader rearranges
+// the linear weights in place before publishing the immutable model.
+//
 //go:embed assets/all-MiniLM-L6-v2.i8
 var weights []byte
 
@@ -52,7 +55,8 @@ type matrix struct {
 }
 type linear struct {
 	matrix
-	bias []float32
+	bias   []float32
+	offset []int32
 }
 
 var shared = sync.OnceValue(func() *Model { return load(weights, vocab) })
@@ -117,7 +121,11 @@ func (r *reader) floats(n int) []float32 {
 
 func (r *reader) norm() norm                   { return norm{r.floats(Dim), r.floats(Dim)} }
 func (r *reader) matrix(rows, cols int) matrix { return matrix{r.floats(rows), r.take(rows * cols)} }
-func (r *reader) linear(in, out int) linear    { return linear{r.matrix(out, in), r.floats(out)} }
+func (r *reader) linear(in, out int) linear {
+	l := linear{matrix: r.matrix(out, in), bias: r.floats(out)}
+	l.prepare()
+	return l
+}
 
 func (m *Model) tokenIDs(text string) []int32 {
 	pieces := m.tokenizer.Encode(text, limit-2, unknown)

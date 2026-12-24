@@ -1,0 +1,119 @@
+package cli
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/gerwim/recarto/internal/agents"
+	"github.com/gerwim/recarto/internal/features"
+)
+
+func TestInitTaskOnlyByScope(t *testing.T) {
+	for _, scope := range []string{"repo", "user"} {
+		t.Run(scope, func(t *testing.T) {
+			home, root := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("RECARTO_CONFIG", filepath.Join(home, "config.toml"))
+			base := root
+			docs := []string{"AGENTS.md"}
+			configs := []string{".mcp.json", "opencode.json", ".agents/mcp_config.json"}
+			if scope == "user" {
+				base = home
+				docs = []string{".claude/CLAUDE.md", ".config/opencode/AGENTS.md", ".gemini/AGENTS.md", ".copilot/copilot-instructions.md"}
+				configs = []string{".claude.json", ".config/opencode/opencode.json", ".gemini/config/mcp_config.json", ".copilot/mcp-config.json"}
+			}
+			file := func(rel string) string { return filepath.Join(base, filepath.FromSlash(rel)) }
+			const sentinel = "Keep my instructions.\n"
+			for _, rel := range docs {
+				if err := os.MkdirAll(filepath.Dir(file(rel)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(file(rel), []byte(sentinel), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"--agent", "claude,opencode,agy,copilot", "--scope", scope}
+			run := func(single bool) map[string]string {
+				t.Helper()
+				opts := args
+				want := []any{"serve"}
+				if single {
+					opts = append(opts, "--task-only")
+					want = append(want, "--task-only")
+				}
+				var out bytes.Buffer
+				if err := Init(&out, root, "recarto", opts); err != nil {
+					t.Fatal(err)
+				}
+				snapshot := map[string]string{}
+				for _, rel := range append(docs, configs...) {
+					text, err := os.ReadFile(file(rel))
+					if err != nil {
+						t.Fatal(err)
+					}
+					snapshot[rel] = string(text)
+				}
+				for _, rel := range docs {
+					s := snapshot[rel]
+					if !strings.HasPrefix(s, sentinel) || strings.Count(s, "<!-- recarto:begin -->") != 1 || !strings.Contains(s, "get_task_context") || strings.Contains(s, "search_graph") == single || strings.Contains(s, "record_memory") == single {
+						t.Errorf("%s instructions: %q", rel, s)
+					}
+				}
+				for _, rel := range configs {
+					doc, err := agents.ReadJSONObject(file(rel))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.HasSuffix(rel, "opencode.json") {
+						got := doc["mcp"].(map[string]any)["recarto"].(map[string]any)["command"]
+						if !reflect.DeepEqual(got, append([]any{"recarto"}, want...)) {
+							t.Errorf("%s command: %v", rel, got)
+						}
+						continue
+					}
+					entry := doc["mcpServers"].(map[string]any)["recarto"].(map[string]any)
+					if !reflect.DeepEqual(entry["args"], want) {
+						t.Errorf("%s args: %v", rel, entry)
+					}
+					if strings.HasSuffix(rel, "mcp_config.json") {
+						tools := entry["tools"].(map[string]any)
+						for _, name := range []string{"get_task_context", "record_memory", "search_content", "get_code_snippet"} {
+							spec, _ := tools[name].(map[string]any)
+							if (spec["eager"] == true) != (!single || name == "get_task_context") {
+								t.Errorf("eager tools: %v", tools)
+							}
+						}
+					}
+				}
+				return snapshot
+			}
+			run(false)
+			if !reflect.DeepEqual(run(true), run(true)) {
+				t.Error("repeating task-only init rewrote settings or instructions")
+			}
+			run(false)
+		})
+	}
+}
+
+func TestInitTaskOnlyBlockedBeforeWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("RECARTO_CONFIG", path)
+	if err := features.Save(path, features.Set{features.GraphTools: false}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	err := Init(io.Discard, dir, "recarto", []string{"--agent", "agy", "--task-only"})
+	if err == nil || !strings.Contains(err.Error(), "graph-tools") {
+		t.Errorf("disabled graph: %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Errorf("unexpected install: %v %v", files, err)
+	}
+}

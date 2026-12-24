@@ -94,7 +94,7 @@ func secondaryIndexesOnGraphTables(t *testing.T, e *Engine) map[string]bool {
 	rows, err := e.st.DB.Query(`SELECT name FROM sqlite_master
 		WHERE type='index' AND name LIKE 'idx_%'
 		  AND tbl_name IN ('nodes','edges','type_bindings','call_arguments','member_receivers','call_results',
-                           'module_calls','module_exports','module_paths','module_members')`)
+                           'module_calls','module_exports','module_paths','module_members','module_reexports')`)
 	if err != nil {
 		t.Fatal(err)
 	}

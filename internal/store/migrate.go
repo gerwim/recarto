@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// schemaVersion is the number of applied migrations.
-const schemaVersion = 58
+// Use the same version for repair verification and PRAGMA user_version.
+// The array length is a constant. Tests pin the on-disk contract separately.
+const schemaVersion = len(migrations)
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -19,7 +20,7 @@ type migration struct {
 }
 
 // migrations are applied in order; index+1 becomes user_version.
-var migrations = []migration{
+var migrations = [...]migration{
 	// v1: core schema (no FTS yet — FTS5 is added in Phase 1B).
 	{sql: `
 CREATE TABLE meta (
@@ -1134,6 +1135,108 @@ UPDATE files SET reparse=5 WHERE language='rust' AND reparse=0
 UPDATE meta SET value='v57:' || value WHERE value<>'' AND key IN (
     SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND reparse=5
 );`},
+	// v59: a C++ template can disambiguate a .h file despite errors
+	// elsewhere. The next index checks C headers and rewrites only
+	// those that change language. Keep earlier refresh work intact.
+	{sql: `
+UPDATE files SET reparse=6 WHERE language='c' AND path GLOB '*.h' AND reparse=0;
+UPDATE meta SET value='v58:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=6
+);`},
+	// v60: record explicit relative ES module re-exports. The source of
+	// the forwarding file determines these keys. A changing destination
+	// must be resolved again without rewriting its importers.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_reexports(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    specifier TEXT NOT NULL,
+    target TEXT NOT NULL,
+    PRIMARY KEY (file_id, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_reexport_source ON module_reexports(specifier);
+UPDATE files SET reparse=7 WHERE language IN ('javascript','typescript','tsx') AND reparse=0;
+UPDATE meta SET value='v59:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=7
+);`},
+	// v61: distinguish the package declaring a Go method and the
+	// qualifier of an imported receiver type. A Go graph refresh
+	// includes the package and syntax passes requested in v56–57.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "go_package", "TEXT NOT NULL DEFAULT ''"},
+			{"call_results", "result_index", "INTEGER NOT NULL DEFAULT 0"},
+			{"call_results", "result_count", "INTEGER NOT NULL DEFAULT 1"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+-- The package pass also checks for changed syntax. Only affected files
+-- need a new graph. Both paths refresh method bindings.
+UPDATE files SET reparse=3 WHERE language='go' AND reparse=4;
+UPDATE files SET reparse=8 WHERE language='go' AND reparse=0;
+UPDATE meta SET value='v60:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='go'
+);`)
+		return err
+	}},
+	// v62: a qualified script base used to keep only its last name.
+	// The web grammar pass also supplies pending module and re-export
+	// metadata. Check existing clauses, including embedded script blocks.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_bases (
+  edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+  specifier TEXT NOT NULL,
+  namespace TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_base_specifier ON module_bases(specifier);
+UPDATE files SET reparse=9 WHERE language IN ('javascript','typescript','tsx','vue','svelte') AND reparse=0;
+UPDATE meta SET value='v61:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language IN ('javascript','typescript','tsx','vue','svelte')
+);`},
+	// v63: revisit Rust self calls with competing targets. Reuse the
+	// receiver refresh from v58 to preserve symbol handles and the journal.
+	{sql: `
+UPDATE files SET reparse=5 WHERE language='rust' AND reparse=0 AND EXISTS (
+    SELECT 1 FROM edges e WHERE e.file_id=files.id AND e.kind='calls' AND e.dst_recv IN ('self','Self')
+      AND EXISTS (SELECT 1 FROM edge_candidates ec WHERE ec.edge_id=e.id LIMIT 1 OFFSET 1)
+);
+UPDATE meta SET value='v62:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND reparse=5
+);`},
+	// v64: the order of Python bases affects inherited calls in other
+	// files too. The graph already has the source positions. Check the
+	// file hash and refresh calls without parsing unchanged files.
+	{sql: `
+UPDATE files SET reparse=10 WHERE language='python' AND reparse=0 AND EXISTS (
+    SELECT 1 FROM edges e WHERE e.file_id=files.id AND e.kind='extends' AND e.src_node_id IS NOT NULL
+     GROUP BY e.src_node_id HAVING count(*)>1
+);
+UPDATE meta SET value='v63:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=10
+);`},
+	// v65: resolve Python receiver annotations and constructor assignments
+	// through direct module imports. Refresh existing module metadata
+	// for importers and class providers without replacing declarations.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_types (
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    local_name TEXT NOT NULL,
+    specifier TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (file_id,local_name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_type_specifier ON module_types(specifier);
+UPDATE files SET reparse=3 WHERE language='python' AND reparse IN (0,10) AND (
+    EXISTS (SELECT 1 FROM nodes n WHERE n.file_id=files.id AND n.kind='class') OR
+    (EXISTS (SELECT 1 FROM type_bindings b WHERE b.file_id=files.id)
+     AND EXISTS (SELECT 1 FROM edges e WHERE e.file_id=files.id AND e.kind='imports')) OR
+    EXISTS (SELECT 1 FROM edges e CROSS JOIN module_calls mc ON mc.edge_id=e.id
+            WHERE e.file_id=files.id AND e.dst_recv='' AND mc.name<>e.dst_name)
+);
+UPDATE meta SET value='v64:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='python' AND reparse=3
+);`},
 }
 
 type migrationColumn struct{ table, name, def string }
@@ -1203,7 +1306,7 @@ func Migrate(db *sql.DB) error {
 	// taking down MCP startup and doctor. An already-migrated store makes each
 	// attempt a cheap no-op apart from its lock acquisition.
 	for attempt := 0; ; attempt++ {
-		err := migrateOnce(ctx, db, migrations)
+		err := migrateOnce(ctx, db, migrations[:])
 		if err == nil || !IsBusy(err) || attempt >= maxWriteRetries {
 			return err
 		}

@@ -73,6 +73,31 @@ func TestDescriptionCacheChecksAllInputAndNeverStoresQuestions(t *testing.T) {
 	}
 }
 
+func TestDescriptionBatchPreservesPositions(t *testing.T) {
+	var cache descriptionCache
+	m := minilm.Default()
+	batch := []rankingText{
+		{text: "how does the application open stored files"},
+		{text: "open local file", declaration: true},
+		{text: "pending writes"},
+		{text: "open shared folder", declaration: true},
+		{text: ""},
+	}
+	cache.encodeBatch(t.Context(), m, batch[3:4])
+	for i, body := range []string{"buffered write", "synchronize shared copy"} {
+		batch[2].text = body
+		got := cache.encodeBatch(t.Context(), m, batch)
+		for j, item := range batch {
+			if !slices.Equal(got[j], m.Embed(t.Context(), item.text)) {
+				t.Fatalf("batch %d at %d: unexpected vector", i, j)
+			}
+			if cached := cache.lookup(sha256.Sum256([]byte(item.text))); (cached != nil) != item.declaration {
+				t.Errorf("batch %d at %d: cached=%v want %v", i, j, cached != nil, item.declaration)
+			}
+		}
+	}
+}
+
 func TestDescriptionCacheUsesAlternateSlots(t *testing.T) {
 	var cache descriptionCache
 	// All rows prefer the same slots. Fill them and force an eviction.

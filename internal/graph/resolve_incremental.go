@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/store"
@@ -149,7 +150,7 @@ INSERT OR IGNORE INTO _resolve_scope(edge_id)
 		if err := resolveReferences(ctx, c, worktree, `id IN (SELECT edge_id FROM _resolve_scope)`); err != nil {
 			return err
 		}
-		if err := moveBases(ctx, c, worktree, derived); err != nil {
+		if err := moveBases(ctx, c, worktree, append(derived, changedEmbeddings(old.seqs, newSeqs)...)); err != nil {
 			return err
 		}
 
@@ -195,6 +196,24 @@ func finishCallScope(ctx context.Context, c store.Conn, worktree string) error {
 func resolveChangedCalls(ctx context.Context, c store.Conn, worktree string) error {
 	if _, err := c.ExecContext(ctx, scopedReceiverTypes, worktree); err != nil {
 		return err
+	}
+	if _, err := c.ExecContext(ctx, rustSelfMethods); err != nil {
+		return err
+	}
+	var python, needOrder bool
+	if err := c.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM python_mro), EXISTS(SELECT 1 `+changedCalls+`
+ WHERE ef.language='python' AND ed.kind='calls' AND ed.dst_recv<>'')`).Scan(&needOrder, &python); err != nil {
+		return err
+	}
+	if python {
+		if err := bindPythonTypes(ctx, c, worktree); err != nil {
+			return err
+		}
+	}
+	if python && needOrder {
+		if err := pythonMethodOrder(ctx, c, worktree); err != nil {
+			return err
+		}
 	}
 	if _, err := c.ExecContext(ctx, changedDerivedReceivers, worktree); err != nil {
 		return err
@@ -264,7 +283,7 @@ type dirtyState struct {
 	structure map[string]struct{}
 	seqs      map[string][]seqElem
 	imports   []string
-	modules   []string
+	modules   moduleSnapshot
 	bases     map[baseKey]baseTarget
 }
 
@@ -424,7 +443,8 @@ func moveBases(ctx context.Context, c store.Conn, worktree string, derived []str
 	}
 	if _, err := c.ExecContext(ctx, `
 CREATE TEMP TABLE _moved AS
-SELECT e.src_node_id AS class_id, e.dst_name AS base
+SELECT e.src_node_id AS class_id, e.dst_name AS base,
+       e.syntax NOT IN ('qualified_type','module_base') AS inherit
   FROM _base_before b
   CROSS JOIN edges e ON e.id = b.edge_id
   LEFT JOIN nodes t ON t.id = e.dst_node_id
@@ -443,8 +463,8 @@ SELECT e.src_node_id AS class_id, e.dst_name AS base
 	}
 	if len(derived) > 0 {
 		if _, err := c.ExecContext(ctx, `
-INSERT INTO _moved(class_id,base)
- SELECT n.id, '' FROM nodes n JOIN files f ON f.id = n.file_id
+INSERT INTO _moved(class_id,base,inherit)
+ SELECT n.id, '', 1 FROM nodes n JOIN files f ON f.id = n.file_id
   WHERE f.worktree = ? AND f.language = 'csharp'
     AND n.qualified_name IN (SELECT value FROM json_each(?))
     AND n.kind IN ('class','interface','record')`, worktree, changed); err != nil {
@@ -464,7 +484,8 @@ INSERT INTO _moved(class_id,base)
 	if _, err := c.ExecContext(ctx, `
 CREATE TEMP TABLE _moved_calls AS
 WITH RECURSIVE down(id) AS (
-  SELECT class_id FROM _moved
+  -- Only typed interface dispatch uses a script's qualified base.
+  SELECT class_id FROM _moved WHERE inherit
   UNION
   SELECT peer.id FROM down CROSS JOIN nodes part ON part.id=down.id `+partialPeers+`
   UNION
@@ -474,7 +495,7 @@ WITH RECURSIVE down(id) AS (
   SELECT DISTINCT n.name FROM down CROSS JOIN nodes n ON n.id = down.id
   UNION SELECT n.qualified_name FROM down CROSS JOIN nodes n ON n.id = down.id
   UNION SELECT value FROM json_each(?)
-), overrides(base, name) AS (
+), overrides(base, name) AS MATERIALIZED (
   SELECT DISTINCT mv.base, m.name
     FROM _moved mv CROSS JOIN edges cm ON cm.src_node_id = mv.class_id AND cm.kind = 'contains'
     JOIN nodes m ON m.id = cm.dst_node_id AND m.kind = 'method'
@@ -502,7 +523,7 @@ SELECT r.edge_id
   JOIN files f ON f.id=ed.file_id AND f.worktree=df.worktree
 UNION
 SELECT ed.id FROM files f CROSS JOIN edges ed ON ed.file_id = f.id AND ed.kind = 'calls'
- WHERE f.worktree = ? AND ed.dst_recv IN (SELECT name FROM types)
+ WHERE EXISTS (SELECT 1 FROM types) AND f.worktree = ? AND ed.dst_recv IN (SELECT name FROM types)
 UNION
 SELECT ed.id
   FROM down CROSS JOIN nodes k ON k.id = down.id
@@ -510,9 +531,13 @@ SELECT ed.id
  WHERE k.start_byte <= ed.start_byte AND ed.start_byte < k.end_byte
 UNION
 SELECT ed.id
-  FROM overrides o CROSS JOIN type_bindings tb ON tb.type_name = o.base
+  -- Check each bound receiver once. A common method name can have
+  -- thousands of calls in unrelated files and many overrides.
+  FROM (SELECT DISTINCT base FROM overrides) o
+  CROSS JOIN type_bindings tb ON tb.type_name = o.base
   JOIN files f ON f.id = tb.file_id AND f.worktree = ?
-  CROSS JOIN edges ed ON ed.file_id = tb.file_id AND ed.dst_recv = tb.name AND ed.kind = 'calls' AND ed.dst_name = o.name`,
+  CROSS JOIN edges ed INDEXED BY idx_edges_file ON ed.file_id = tb.file_id AND ed.dst_recv = tb.name AND ed.kind = 'calls'
+  CROSS JOIN overrides hit ON hit.base = o.base AND hit.name = ed.dst_name`,
 		changed, worktree, worktree, worktree, worktree, worktree); err != nil {
 		return err
 	}
@@ -563,7 +588,9 @@ var incrementalCallStrategies = []string{
 	stratLocal,
 	stratSelf,
 	changedImportedCalls,
+	changedReexportedCalls,
 	typedReceivers("_cand"),
+	goPromoted("_cand"),
 	inheritedReceivers("_cand", changedCalls),
 	stratStatic,
 	interfaceReceivers("_cand"),
@@ -646,8 +673,8 @@ type declarationKey struct {
 }
 
 type seqElem struct {
-	node, owner declarationKey
-	qn          string
+	node, owner   declarationKey
+	qn, goPackage string
 }
 
 // nameSeqs returns, per "path\x00name", the nodes bearing that name in paths, in
@@ -674,7 +701,7 @@ func nameSeqs(ctx context.Context, q store.Conn, worktree string, paths []string
 	idents := map[string]declarationKey{}
 	seen := map[string]int{} // path + identity -> nodes numbered so far
 	err := scan(ctx, q, `
-SELECT f.path, n.id, n.kind, n.qualified_name, n.name, n.dispatch, n.local_end_byte > 0,
+SELECT f.path, f.go_package, n.id, n.kind, n.qualified_name, n.name, n.dispatch, n.local_end_byte > 0,
        n.min_args, n.param_count, n.variadic, n.parameters, n.is_private, n.result_type, n.awaited_type,
        COALESCE((SELECT cm.src_node_id FROM edges cm
                   WHERE cm.dst_node_id = n.id AND cm.kind = 'contains' LIMIT 1), '')
@@ -684,7 +711,7 @@ SELECT f.path, n.id, n.kind, n.qualified_name, n.name, n.dispatch, n.local_end_b
 		var r row
 		var id, kind string
 		n := &r.elem.node
-		if err := rows.Scan(&r.path, &id, &kind, &r.elem.qn, &r.name, &n.dispatch, &n.local,
+		if err := rows.Scan(&r.path, &r.elem.goPackage, &id, &kind, &r.elem.qn, &r.name, &n.dispatch, &n.local,
 			&n.minArgs, &n.paramCount, &n.variadic, &n.parameters, &n.private, &n.resultType, &n.awaitedType,
 			&r.parent); err != nil {
 			return err
@@ -710,6 +737,22 @@ SELECT f.path, n.id, n.kind, n.qualified_name, n.name, n.dispatch, n.local_end_b
 		return nil, err
 	}
 	return out, nil
+}
+
+// A field can change a promoted method without editing any method.
+// Revisit calls through either the previous or the new receiver type.
+func changedEmbeddings(before, after map[string][]seqElem) []string {
+	var names []string
+	for _, seqs := range [2]map[string][]seqElem{before, after} {
+		for key, seq := range seqs {
+			for _, el := range seq {
+				if strings.HasPrefix(el.node.dispatch, "embed,") && !slices.Equal(before[key], after[key]) {
+					names = append(names, el.qn)
+				}
+			}
+		}
+	}
+	return names
 }
 
 // changedNames returns the names whose nameSeqs sequence differs between before
@@ -760,16 +803,20 @@ func (e *Engine) extendsSigForPaths(ctx context.Context, worktree string, paths 
 		args = append(args, p)
 	}
 	rows, err := e.st.DB.QueryContext(ctx, `
-SELECT COALESCE(src.qualified_name, ''), COALESCE(src.id, ''), COALESCE(src.dispatch,''), e.dst_name, CASE WHEN e.rooted THEN '::' ELSE '' END || e.dst_recv, f.language = 'python'
+SELECT COALESCE(src.qualified_name, ''), COALESCE(src.id, ''), COALESCE(src.dispatch,''), e.dst_name, CASE WHEN e.rooted THEN '::' ELSE '' END || e.dst_recv, f.language = 'python',
+       CASE WHEN f.language='python' THEN row_number() OVER (PARTITION BY src.id ORDER BY e.start_byte) ELSE 0 END
   FROM edges e
   JOIN files f   ON f.id = e.file_id
   LEFT JOIN nodes src ON src.id = e.src_node_id
  WHERE f.worktree = ? AND e.kind IN `+typeEdgeKinds+`
    AND f.path IN (`+placeholders(len(paths))+`)
 UNION ALL
-SELECT '', '', '', '', path, 1 FROM files
- WHERE worktree = ? AND language = 'python' AND path IN (`+placeholders(len(paths))+`)`,
-		append(args, args...)...)
+SELECT '', '', '', '', path, 1, 0 FROM files
+ WHERE worktree = ? AND language = 'python' AND path IN (`+placeholders(len(paths))+`)
+UNION ALL
+SELECT '',n.id,n.signature,'','',1,-1 FROM files f CROSS JOIN nodes n ON n.file_id=f.id
+ WHERE f.worktree=? AND f.language='python' AND n.kind='class' AND f.path IN (`+placeholders(len(paths))+`)`,
+		slices.Concat(args, args, args)...)
 	if err != nil {
 		return nil, err
 	}
@@ -777,11 +824,24 @@ SELECT '', '', '', '', path, 1 FROM files
 	for rows.Next() {
 		var s, id, owner, d, m string
 		var py bool
-		if err := rows.Scan(&s, &id, &owner, &d, &m, &py); err != nil {
+		var position int
+		if err := rows.Scan(&s, &id, &owner, &d, &m, &py, &position); err != nil {
 			return nil, err
+		}
+		if position < 0 {
+			// A dynamically computed base may add no extends edge.
+			if !plainPythonClass.MatchString(owner) {
+				sig["\x02"+id] = struct{}{}
+			}
+			continue
 		}
 		if s != "" {
 			s += "\x00" + id + "\x00" + owner
+			if py {
+				// Reordering bases changes method lookup even when
+				// every individual import and target stays the same.
+				s += "\x00" + strconv.Itoa(position)
+			}
 		}
 		if !py && s != "" {
 			// Keep the deriving type for interface dispatch and inherited

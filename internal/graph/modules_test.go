@@ -193,9 +193,11 @@ func TestRefreshModuleBindingsPreservesGraph(t *testing.T) {
 	writeBumped(t, wt, "demo.js", "import run from './test'; run()")
 	writeBumped(t, wt, "test.ts", "export default function verify(){}")
 	writeBumped(t, wt, "other.ts", "export const save = () => true")
+	writeBumped(t, wt, "api.js", "export {save as submit} from './other'")
+	writeBumped(t, wt, "app.ts", "import {submit} from './api'; function update(){submit()}")
 	e := fromScratch(t, wt)
 	want := resolveSignature(t, e, wt)
-	if len(moduleLinks(t, e, wt)) != 4 {
+	if len(moduleLinks(t, e, wt)) != 5 {
 		t.Fatal("missing initial calls")
 	}
 	if _, err := e.st.DB.Exec(`
@@ -204,6 +206,7 @@ func TestRefreshModuleBindingsPreservesGraph(t *testing.T) {
   DELETE FROM module_paths;
   DELETE FROM module_calls;
   DELETE FROM module_exports;
+  DELETE FROM module_reexports;
   UPDATE files SET reparse=3;
   UPDATE files SET refresh_terms=2,source_rowid=NULL WHERE path='test.ts';
   UPDATE files SET reparse=1 WHERE path='demo.js';

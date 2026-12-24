@@ -49,6 +49,7 @@ type ResultUse struct {
 	Name                string
 	StartByte, ScopeEnd uint
 	Awaited             bool
+	Index, Count        int // zero-based slot and expected arity, zero Count means one
 }
 
 // Symbol is a definition (function, method, class, …) with its byte/line span.
@@ -56,11 +57,11 @@ type Symbol struct {
 	Kind                    string
 	Name                    string
 	QualifiedName           string
-	RecvType                string // declaring type for an out-of-line method (e.g. Go Saga)
-	FileScoped              bool   // namespace governs following declarations without containing them
-	Private                 bool   // method is private to its declaring type in C#
-	Dispatch                string // e.g. "static", "extension" or "associated"
-	ResultType, AwaitedType TypeName
+	RecvType                string         // declaring type for an out-of-line method (e.g. Go Saga)
+	FileScoped              bool           // namespace governs following declarations without containing them
+	Private                 bool           // method is private to its declaring type in C#
+	Dispatch                string         // e.g. "static", "extension" or "associated"
+	ResultType, AwaitedType TypeName       // Go result lists use comma-separated unqualified names
 	Parameters              *ParameterList // nil if unknown or not callable
 	// Local functions are callable only inside this half-open byte range
 	// of the same file. A zero end means ordinary language visibility.
@@ -93,7 +94,7 @@ type Edge struct {
 	// and negative impls.
 	// "type_hint" only limits name-based guesses, never typed dispatch.
 	Syntax    string
-	Recv      string // receiver expression text for a member/selector call, else ""
+	Recv      string // a member receiver or a qualified reference prefix
 	StartByte uint
 	Line      uint // 1-based
 	Rooted    bool // a namespace root was explicit, e.g. C# global::
@@ -126,25 +127,48 @@ type ImportedCall struct {
 	ThroughPackage bool // a package member used as a module, e.g. from p import m; m.f()
 }
 
-// FunctionExport ties a module or package name to one concrete local implementation.
-type FunctionExport struct {
+// ImportedType identifies the source of a Python type name when all
+// bindings using that name refer to the same explicit import.
+type ImportedType struct {
+	Local, Module, Name string
+}
+
+// ImportedBase binds a qualified base clause to a relative script.
+// Namespace is empty for "import * as x", or the original imported
+// name for "import {A as x}". The edge keeps the spelling in the file.
+type ImportedBase struct {
+	Edge              int
+	Module, Namespace string
+}
+
+// CallableExport ties a module or package name to a local function or Python class.
+type CallableExport struct {
 	Symbol    int // index in Result.Symbols
 	Name      string
 	Uncertain bool // a later wildcard import might replace this declaration
 }
 
+// Reexport forwards a named ES module binding. The destination must
+// export Target directly before Name can identify a callable.
+type Reexport struct {
+	Name, Module, Target string
+}
+
 // Result is the extracted graph for one file.
 type Result struct {
-	Language     string // source language, including C++ headers with a .h suffix
-	Exports      []FunctionExport
-	Imported     []ImportedCall
-	Package      string   // declared Go package
-	PackageNames []string // competing package declarations or Python attributes
-	Symbols      []Symbol
-	Edges        []Edge
-	Bindings     []TypeBinding
-	Arguments    []ArgumentUse
-	Results      []ResultUse
+	Language      string // source language, including C++ headers with a .h suffix
+	Exports       []CallableExport
+	Reexports     []Reexport
+	Imported      []ImportedCall
+	ImportedBases []ImportedBase
+	ImportedTypes []ImportedType
+	Package       string   // declared Go package
+	PackageNames  []string // competing package declarations, Python attributes or script type exports
+	Symbols       []Symbol
+	Edges         []Edge
+	Bindings      []TypeBinding
+	Arguments     []ArgumentUse
+	Results       []ResultUse
 }
 
 // edgeKind maps a reference.* capture suffix to a graph edge kind.
@@ -328,8 +352,10 @@ func (f *extraction) extract(names []string, captures []sitter.QueryCapture) {
 			f.Package = f.text(n)
 		case "go.binding":
 			f.goPkg.binding(n, f.src)
+			f.goTypeSwitch(n)
 		case "go.values":
 			f.Bindings = append(f.Bindings, goValues(n, f.src)...)
+			f.goResultBinding(n)
 		case "macro.args":
 			m.args = n
 		case "script":
@@ -431,8 +457,10 @@ func (f *extraction) declarationNode(m *match, s *Symbol) *sitter.Node {
 	case "c", "cpp":
 		n = f.cDefinition(m, s)
 	case "go":
+		s.Dispatch = goEmbedding(n, f.src)
 		n = goDeclaration(n)
 		s.RecvType = goType(m.owner, f.src)
+		s.ResultType.Name = goResultType(n, f.src)
 		if m.owner != nil {
 			f.goPkg.receiver(m.owner, m.node, f.src)
 		}
@@ -555,6 +583,10 @@ func (f *extraction) addReference(m *match) {
 // literal require is already represented by an import edge.
 func (f *extraction) normalizeReference(m *match, e *Edge) bool {
 	switch f.Language {
+	case "go":
+		if e.Kind == "calls" {
+			f.goCall(m, e)
+		}
 	case "erlang":
 		erlangReference(m, e)
 	case "graphql":
@@ -584,6 +616,10 @@ func (f *extraction) normalizeReference(m *match, e *Edge) bool {
 	case "c", "cpp":
 		f.cReference(m, e)
 	case "typescript", "tsx", "javascript":
+		if (e.Kind == "extends" || e.Kind == "implements") && m.receiver != nil {
+			e.Syntax = "qualified_type"
+			e.Recv = webQualifier(m.receiver, f.src)
+		}
 		return !isRequireImport(m, e)
 	case "php":
 		e.Recv = phpReceiver(e.Recv)
@@ -662,6 +698,9 @@ func (f *extraction) addBinding(m *match) {
 		return
 	}
 	b := TypeBinding{Name: f.text(m.binding), TypeName: typ, Rooted: rooted, StartByte: m.binding.StartByte()}
+	if f.Language == "go" && !goParameterScope(m.binding, &b) {
+		return
+	}
 	if f.Language == "swift" {
 		b.StartByte = swiftBindingScope(m.binding)
 	}

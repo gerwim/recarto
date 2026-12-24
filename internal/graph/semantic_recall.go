@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/embedding/minilm"
+	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/store"
 )
 
@@ -86,6 +87,8 @@ func (e *Engine) semanticHits(ctx context.Context, wt, lang string, r *conceptRa
 		return semanticRecall{}, err
 	}
 	top := r.semanticShortlist(hits)
+	traceSearch(ctx, "semantic", hits)
+	traceSearch(ctx, "shortlist", top)
 	if len(top) == 0 {
 		return semanticRecall{}, nil
 	}
@@ -170,6 +173,23 @@ func (r *conceptRanker) selectSemantic(hits []*conceptHit, query []float32, docs
 	return selected
 }
 
+// A contract and its same-named implementation can belong to distinct
+// owners. Preserve both locations without using a third semantic match
+// to crowd out a different operation on the first page.
+func repeatsImplementation(candidate SearchResult, shown []*conceptHit) bool {
+	if candidate.form != parse.BodyUnknown || candidate.fileHash == "" || !isOperationKind(candidate.Kind) {
+		return false
+	}
+	for _, lead := range shown {
+		r := lead.result
+		if r.form != parse.BodyUnknown && r.Kind == candidate.Kind && r.Name == candidate.Name &&
+			r.Path == candidate.Path && r.fileHash == candidate.fileHash {
+			return true
+		}
+	}
+	return false
+}
+
 // Leave the first two independently grounded locations intact. Semantic
 // matches can fill up to three remaining places on the first task page.
 func addSemantic(ranked []*conceptHit, extra []conceptHit) []*conceptHit {
@@ -178,9 +198,13 @@ func addSemantic(ranked []*conceptHit, extra []conceptHit) []*conceptHit {
 	}
 	pos := min(2, len(productionHits(ranked)))
 	for i := range min(semanticSlots, len(extra)) {
+		at := pos
+		if repeatsImplementation(extra[i].result, ranked[:pos]) {
+			at = min(questionPage, len(productionHits(ranked)))
+		}
 		var added bool
-		ranked, added = placeCandidate(ranked, &extra[i], pos, navigationKey)
-		if added {
+		ranked, added = placeCandidate(ranked, &extra[i], at, navigationKey)
+		if added && at == pos {
 			pos++
 		}
 	}
