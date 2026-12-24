@@ -31,7 +31,8 @@ var (
 	keyRE          = regexp.MustCompile(`^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$`)
 	locationRE     = regexp.MustCompile(`(?i)\b(where|what|which|find|show|locate|check|why)\b`)
 	versionRE      = regexp.MustCompile(`(?i)\b(versions?|dependencies|dependency|depends?|tags?)\b`)
-	versionValueRE = regexp.MustCompile(`(?i)\b(?:(?:which|what)\s+(?:[\pL\pN._/-]+\s+)?versions?|versions? (?:of|for)|dependenc(?:y|ies))\b`)
+	versionValueRE = regexp.MustCompile(`(?i)\b(?:(?:which|what)\s+(?:[\pL\pN._/-]+\s+)?versions?|versions? (?:of|for))\b`)
+	dependencyRE   = regexp.MustCompile(`(?i)\bdependenc(?:y|ies)\b`)
 	pinRE          = regexp.MustCompile(`(?i)\b(pin(?:ned|ning|s)?|locked)\b`)
 	configRE       = regexp.MustCompile(`(?i)\b(set|configured|defined|specif(?:y|ied)|declar(?:e|ed)|environment|env|variable|setting|default|port|image|container|dockerfile|manifest)\b`)
 	codeRE         = regexp.MustCompile(`(?i)\b(function|method|class|type|interface|symbol|calls?|implementation|algorithm|parser|object|accepts?|returns?|treats?|compar(?:e|ison)|works?)\b`)
@@ -91,9 +92,11 @@ func Plan(text string) (Query, bool) {
 		return Query{}, false
 	}
 	q.Required = explicit || key && pin || q.wantVersion && (pin || location && versionValueRE.MatchString(shape))
-	// Scoped package names and CI actions often put a tag or version
-	// after the name. Keep the code fallback on a tentative miss.
-	if !q.Required && !(location && (config || pin || q.wantVersion && len(names) != 0) || key && config) {
+	// A dependency can describe program behaviour or a build problem.
+	// Keep ordinary retrieval available on a miss, just as for package
+	// names and CI actions with a possible tag after the name.
+	packageHint := q.wantVersion && (len(names) != 0 || dependencyRE.MatchString(shape))
+	if !q.Required && !(location && (config || pin || packageHint) || key && config) {
 		return Query{}, false
 	}
 	q.wantVersion = q.wantVersion || pin && !key

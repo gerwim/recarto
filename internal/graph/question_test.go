@@ -56,7 +56,7 @@ func TestDescriptionCacheChecksAllInputAndNeverStoresQuestions(t *testing.T) {
 	const task = "Which messages are sent on startup?"
 	h := &conceptHit{result: SearchResult{QualifiedName: "Publish"}, location: "chat"}
 	encode := func() []float32 {
-		_, docs := cache.encode(t.Context(), minilm.Default(), task, []*conceptHit{h})
+		_, docs := cache.encode(t.Context(), minilm.Default(), task, []*conceptHit{h}, questionDocument)
 		return docs[0]
 	}
 	first, second := encode(), encode()
@@ -93,7 +93,7 @@ func TestConcurrentDescriptionCacheCollisions(t *testing.T) {
 		want := model.Embed(t.Context(), questionDocument(h))
 		wg.Go(func() {
 			for range 3 {
-				_, docs := cache.encode(t.Context(), model, "duration", []*conceptHit{h})
+				_, docs := cache.encode(t.Context(), model, "duration", []*conceptHit{h}, questionDocument)
 				if !slices.Equal(docs[0], want) {
 					t.Error("another document's vector was reused")
 				}
@@ -128,7 +128,7 @@ func BenchmarkQuestionWindow(b *testing.B) {
 						cache[i].Store(nil)
 					}
 				}
-				cache.encode(b.Context(), model, q, hits)
+				cache.encode(b.Context(), model, q, hits, questionDocument)
 			}
 		})
 	}

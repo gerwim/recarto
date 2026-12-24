@@ -528,3 +528,231 @@ func TestProcessDerivedNameInLocalVariableIsNotSourceEvidence(t *testing.T) {
 		t.Errorf("a local variable alone justified an excerpt: %+v", got)
 	}
 }
+
+func TestIndependentImplementationAddsEvidenceOnlyWithinOneTopic(t *testing.T) {
+	q := Interpret("How are queued messages delivered to subscribers?", nil)
+	lead := body("return queue.messages()")
+	lead.Name, lead.Origin = "queuedMessages", Operation
+	implementation := body("return queue.messages().deliver(subscribers)")
+	implementation.Name, implementation.Origin = "queuedMessages", Alternative
+	implementation.Definition.Statements = []graph.StatementSpan{{Start: 0, End: len(implementation.Definition.Text), Line: 7}}
+	cost := len(lead.Definition.Text) + len(implementation.Definition.Text)
+	got := Select(q, []Candidate{lead, implementation}, cost, raw)
+	if len(got) != 2 || got[0].Index != 0 || got[1].Index != 1 {
+		t.Fatalf("want independent implementation evidence, got %+v", got)
+	}
+	if _, _, ok := implementation.Connection(got[0], got[1]); ok {
+		t.Fatal("inferred a call from overlapping terminology")
+	}
+	checkSingle := func(c Candidate, budget int) {
+		t.Helper()
+		if got := Select(q, []Candidate{lead, c}, budget, raw); len(got) != 1 || got[0].Index != 0 {
+			t.Errorf("unexpected second source: %+v", got)
+		}
+	}
+	checkSingle(implementation, cost-1)
+	unrelated := implementation
+	unrelated.Origin = Ranked
+	checkSingle(unrelated, cost)
+	unrelated = body("return subscribers.deliver(messages)")
+	unrelated.Name, unrelated.Origin = "subscribers", Alternative
+	checkSingle(unrelated, cost)
+	repeats := body("return queue.messages()")
+	repeats.Name, repeats.Origin = "queuedMessages", Alternative
+	checkSingle(repeats, cost)
+	linked := body("return subscribers")
+	linked.Name = "messages"
+	linked.FromLead = []Call{{Line: 7, StartByte: 13}}
+	got = Select(q, []Candidate{lead, implementation, linked}, cost, raw)
+	if len(got) != 2 || got[1].Index != 2 {
+		t.Fatalf("an independent body displaced a visible call: %+v", got)
+	}
+}
+
+func TestLeadingContractExplainsShortBody(t *testing.T) {
+	q := Interpret("What prevents later handlers from running?", nil)
+	const text = "ctx.i = stop"
+	const doc = "// Stop prevents subsequent handlers from running.\n"
+	c := body(text)
+	c.Name = "Stop"
+	c.Definition.StartByte = len(doc)
+	c.Definition.Documentation = doc
+	c.Definition.Statements = []graph.StatementSpan{{Start: 0, End: len(text), Line: 7}}
+	want := func(budget int, expected string) {
+		t.Helper()
+		got := Select(q, []Candidate{c}, budget, raw)
+		if len(got) != 1 || got[0].Text != expected || got[0].StartLine != 7-strings.Count(expected, "\n") ||
+			got[0].StartByte != len(text)+len(doc)-len(expected) || got[0].Excerpt {
+			t.Fatalf("got %+v, want %q", got, expected)
+		}
+	}
+	want(len(text)+len(doc), doc+text)
+	want(len(text)+len(doc)-1, text)
+	c.Definition.Documentation = "// Callers may install handlers.\n"
+	want(200, text)
+	c.Origin = Subject
+	c.Definition.Documentation = doc
+	want(200, text)
+}
+
+func TestEvidenceDistinguishesNumberedProtocols(t *testing.T) {
+	for _, tt := range []struct{ term, correct, other string }{
+		{"IPv4", "readIPv4Header()", "readIPv6Header()"},
+		{"x86", "x86_trap()", "arm86_trap()"},
+		{"3D", "render3DModel()", "render2DModel()"},
+		{"S3", "PushS3Object()", "PushS2Object()"},
+		{"HTTP", "HTTP2Client()", "RPC2Client()"},
+	} {
+		q := Interpret(tt.term, nil)
+		m := matcher{q, make(map[string]coverage)}
+		if len(q.residual) != 1 || q.HasNumber() || m.match(tt.correct) == 0 || m.match(tt.other) != 0 {
+			t.Errorf("query %q got terms %v, hits %v vs %v", tt.term, q.residual, m.match(tt.correct), m.match(tt.other))
+		}
+	}
+}
+
+func TestRankedImplementationBeatsContractAndWrongOwner(t *testing.T) {
+	step := func(owner, name, statement string) Candidate {
+		c := body(statement)
+		c.Name, c.QualifiedName = name, owner+"."+name
+		c.Definition.Statements = []graph.StatementSpan{{Line: 7, End: len(statement)}}
+		return c
+	}
+	q := Interpret("When does the packet writer reject a missing field?", nil)
+	lead := step("Options", "configure", "settings.enabled = true")
+	lead.Definition.Documentation = "// The packet writer can reject a missing field.\n"
+	lead.Definition.StartByte = len(lead.Definition.Documentation)
+	reader := step("PacketReader", "check", "if missing(field) { reject(packet) }")
+	writer := step("PacketWriter", "check", "if missing(field) { reject(headers) }")
+	got := Select(q, []Candidate{lead, reader, writer}, 300, raw)
+	if len(got) != 1 || got[0].Index != 2 || got[0].Text != writer.Definition.Text {
+		t.Errorf("want the relevant implementation, got %+v", got)
+	}
+	got = Select(q, []Candidate{lead}, 300, raw)
+	if len(got) != 1 || !strings.HasPrefix(got[0].Text, lead.Definition.Documentation) {
+		t.Errorf("lost the contract without a stronger implementation: %+v", got)
+	}
+}
+
+func TestRankedActionCorroboratedByCode(t *testing.T) {
+	lead := body("encode(frame)")
+	lead.Name = "Encode"
+	other := body("read(frame, stream, header, flags)")
+	other.Name = "Read"
+	for _, c := range []*Candidate{&lead, &other} {
+		c.Definition.Statements = []graph.StatementSpan{{Line: 7, End: len(c.Definition.Text)}}
+	}
+	q := Interpret("When encoding a frame, where do stream flags and the header go?", nil)
+	if got := Select(q, []Candidate{lead, other}, 300, raw); len(got) != 1 || got[0].Index != 0 {
+		t.Errorf("support in both the lead and its code should survive incidental terms: %+v", got)
+	}
+	lead.Definition.Text = "pretty(frame)"
+	if got := Select(q, []Candidate{lead, other}, 300, raw); len(got) != 1 || got[0].Index != 1 {
+		t.Errorf("a name alone must not receive the bonus: %+v", got)
+	}
+}
+
+func TestCallEvidenceUsesOnlyVisibleAssignments(t *testing.T) {
+	lead := body("observe(input)\ntotal = compute(input)")
+	lead.Origin = Subject
+	first := body("return limit")
+	first.Origin, first.Name = Callee, "observe"
+	first.FromLead = []Call{{Line: 7}}
+	second := body("return accountLimit")
+	second.Origin, second.Name = Callee, "compute"
+	second.FromLead = []Call{{Line: 8, StartByte: strings.Index(lead.Definition.Text, "compute")}}
+	q := Interpret("Which limit determines the total?", nil)
+	got := Select(q, []Candidate{lead, first, second}, 200, raw)
+	if len(got) != 2 || got[1].Index != 2 {
+		t.Fatalf("want the helper assigned to total, got %+v", got)
+	}
+	second.FromLead[0].StartByte = len(lead.Definition.Text)
+	got = Select(q, []Candidate{lead, first, second}, 200, raw)
+	if len(got) != 2 || got[1].Index != 1 {
+		t.Fatalf("an unseen call supplied evidence: %+v", got)
+	}
+}
+
+func TestRepeatedHelperNeedsVisibleCallsAndBodySupport(t *testing.T) {
+	lead := body("result = trim(first)\nresult = trim(second)")
+	lead.Origin = Subject
+	helper := body("result = shortened(input)")
+	helper.Name, helper.Origin = "trim", Callee
+	helper.FromLead = []Call{
+		{Line: 7, StartByte: strings.Index(lead.Definition.Text, "trim")},
+		{Line: 8, StartByte: strings.LastIndex(lead.Definition.Text, "trim")},
+	}
+	q := Interpret("What determines the final result?", nil)
+	check := func(want int) {
+		t.Helper()
+		got := Select(q, []Candidate{lead, helper}, 200, raw)
+		if len(got) != want {
+			t.Errorf("got %+v, want %d passages", got, want)
+		}
+	}
+	check(2)
+	helper.Definition.Text = "log(input)"
+	check(1)
+	helper.Definition.Text = "result = shortened(input)"
+	helper.FromLead = helper.FromLead[:1]
+	check(1)
+}
+
+func TestWindowRetainsSharedNameAcrossControlsWhenItFits(t *testing.T) {
+	q := Interpret("Which retry delay does this mode choose?", nil)
+	const selectDelay = "switch mode {case 1: retryDelay = 4}"
+	const useDelay = "for job in jobs { wait(retryDelay) }"
+	makeCandidate := func(second string) Candidate {
+		lines := []string{strings.Repeat("pad();", 32), selectDelay, "start()", second, "finish()"}
+		c := body(strings.Join(lines, "\n"))
+		at := 0
+		for i, s := range lines {
+			c.Definition.Statements = append(c.Definition.Statements, graph.StatementSpan{Start: at, End: at + len(s), Line: 7 + i, Control: i == 1 || i == 3})
+			at += len(s) + 1
+		}
+		return c
+	}
+	together := selectDelay + "\nstart()\n" + useDelay
+	for _, tc := range []struct {
+		name, second string
+		limit        int
+		want         string
+	}{
+		{"same spelling", useDelay, len(together), together},
+		{"tight budget", useDelay, len(together) - 1, selectDelay},
+		{"different spelling", "for job in jobs { wait(oldRetryDelay) }", 128, selectDelay},
+		{"one matching word", "for job in jobs { wait(delay) }", 128, selectDelay},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Select(q, []Candidate{makeCandidate(tc.second)}, tc.limit, raw)
+			if len(got) != 1 || !got[0].Excerpt || got[0].Text != tc.want || got[0].StartLine != 8 {
+				t.Fatalf("got %+v, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPreviousControlKeepsDottedFieldsAndComponentNames(t *testing.T) {
+	for _, tc := range []struct {
+		query, first, second string
+		reuse                bool
+	}{
+		{"request mode", "request.mode == nil", `request.mode != "text"`, true},
+		{"request mode", "request.mode == nil", `response.mode != "text"`, false},
+		{"request mode", "request(mode)", `request.mode != "text"`, false},
+		{"mode", "request.mode == nil", `request.mode != "text"`, false},
+		{"remote request", "return remote.InvalidRequest", "return remote.InvalidRequest", false},
+		{"remote request", "remote.request == nil", "remote.request.isValid()", false},
+		{"remote request", "remote.request == nil", "handle(remote.request)", true},
+		{"retry delay", "settings.retryDelay < 1", "retryDelay == 0", true},
+		{"retry delay", "retryDelay == 0", "settings.retryDelay < 1", true},
+	} {
+		last := map[string]int{}
+		m := matcher{Interpret(tc.query, nil), make(map[string]coverage)}
+		first := m.previousControl(last, 1, tc.first)
+		second := m.previousControl(last, 2, tc.second)
+		if first != 0 || (second == 1) != tc.reuse {
+			t.Errorf("%s then %s for %s: %d,%d", tc.first, tc.second, tc.query, first, second)
+		}
+	}
+}

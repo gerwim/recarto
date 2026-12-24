@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 49
+const schemaVersion = 53
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -1000,6 +1000,66 @@ UPDATE meta SET value='v48:' || value WHERE value<>'' AND key IN (
 );`)
 		return err
 	}},
+	// v50: a compact search document for each production declaration.
+	// Keep invalidation in SQLite so an older writer cannot leave a
+	// document pointing at a reused FTS row. A null recipe queues a file
+	// for reconstruction from indexed, filtered fields on reconciliation.
+	{sql: `
+CREATE TABLE IF NOT EXISTS semantic_files (
+    worktree TEXT NOT NULL,
+    path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    recipe TEXT,
+    documents BLOB,
+    PRIMARY KEY (worktree, path),
+    FOREIGN KEY (worktree, path) REFERENCES files(worktree, path)
+        ON DELETE CASCADE ON UPDATE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_semantic_pending
+    ON semantic_files(worktree, path) WHERE recipe IS NULL;
+INSERT OR IGNORE INTO semantic_files(worktree, path, language)
+    SELECT worktree, path, language FROM files;
+CREATE TRIGGER IF NOT EXISTS semantic_file_insert AFTER INSERT ON files BEGIN
+    INSERT INTO semantic_files(worktree, path, language)
+        VALUES(new.worktree, new.path, new.language);
+END;
+CREATE TRIGGER IF NOT EXISTS semantic_file_update
+    AFTER UPDATE OF content_hash, source_rowid, language, path ON files BEGIN
+    UPDATE semantic_files SET language=new.language, recipe=NULL, documents=NULL
+        WHERE worktree=new.worktree AND path=new.path;
+END;
+`},
+	// v51: a loop-closing macro can hide later C or C++ definitions.
+	// Keep the existing graph until the worktree is available. The
+	// refresh screens for the old parse error before rewriting a file.
+	{sql: `
+UPDATE files SET reparse=2 WHERE language IN ('c','cpp') AND reparse=0;
+UPDATE meta SET value='v50:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=2
+);`},
+	// v52: numbered terms in identifiers, comments and source postings.
+	// Keep any pending full refresh. Reconciliation checks the original
+	// bytes before refreshing derived data, including for unchanged files.
+	{sql: `
+UPDATE files SET refresh_terms=2 WHERE refresh_terms=0;
+UPDATE meta SET value='v51:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE refresh_terms=2
+);`},
+	// v53: a Rust tests.rs module also contains unannotated helpers.
+	// Mark helpers in place. Reset only these files' source postings:
+	// the update trigger clears their semantic documents and reindexing
+	// restores literal search without production word matches.
+	{sql: `
+UPDATE nodes SET is_test=1 WHERE file_id IN (
+    SELECT id FROM files WHERE language='rust'
+      AND (lower(path)='tests.rs' OR lower(path) GLOB '*/tests.rs')
+) AND is_test=0;
+UPDATE files SET source_rowid=NULL WHERE language='rust'
+  AND (lower(path)='tests.rs' OR lower(path) GLOB '*/tests.rs');
+UPDATE meta SET value='v52:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND source_rowid IS NULL
+      AND (lower(path)='tests.rs' OR lower(path) GLOB '*/tests.rs')
+);`},
 }
 
 type migrationColumn struct{ table, name, def string }

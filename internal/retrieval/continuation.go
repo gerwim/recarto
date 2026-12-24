@@ -21,13 +21,7 @@ type Continuation struct {
 // which operation inside it is relevant. Tied targets stay unresolved.
 func (q Query) Follow(caller graph.SourceDefinition, shown Passage, sites []graph.CalleeSite) (Continuation, bool) {
 	m := matcher{q, make(map[string]coverage)}
-	var details coverage
-	for i, word := range q.residual {
-		if len(word) > 1 {
-			details |= 1 << i
-		}
-	}
-	details |= q.numbers
+	details := q.details()
 	at := -1
 	supported := make([]coverage, len(caller.Statements))
 	var best Continuation
@@ -63,7 +57,7 @@ func (q Query) Follow(caller graph.SourceDefinition, shown Passage, sites []grap
 		best.Site = Call{StartByte: site.StartByte, Line: site.Line, Confidence: target.Confidence}
 		strength, tied = score, false
 	}
-	if strength == 0 || tied || !shown.contains(best.Site) {
+	if strength == 0 || tied || !shown.Contains(best.Site) {
 		return Continuation{}, false
 	}
 	best.Focus = focusStatements(caller, shown, at, supported)
@@ -124,4 +118,75 @@ func focusStatements(d graph.SourceDefinition, shown Passage, at int, supported 
 	return Passage{Index: shown.Index, StartByte: d.StartByte + start,
 		StartLine: stmts[first].Line, EndLine: stmts[first].Line + strings.Count(text, "\n"),
 		Text: text, Excerpt: true}
+}
+
+func (q Query) details() coverage {
+	var details coverage
+	for i, word := range q.residual {
+		if len(word) > 1 {
+			details |= 1 << i
+		}
+	}
+	return details | q.numbers
+}
+
+// SupportingCall looks for an answer to a detail omitted by the selected
+// source. Only consider complete callees of a visible expression. A helper
+// outside the ranked set needs two new terms or a numeric condition.
+func (q Query) SupportingCall(shown Passage, root Candidate, calls []Candidate) (int, Call, bool) {
+	m := matcher{q, make(map[string]coverage)}
+	m.explain = false
+	details := q.details()
+	covered := (m.match(root.Name) | m.match(shown.Text)) & details
+	if covered == 0 {
+		return 0, Call{}, false
+	}
+	var best int
+	var site Call
+	strength, tied := 0, false
+	for i, c := range calls {
+		var words coverage
+		for _, span := range c.Definition.Statements {
+			words |= m.match(c.Definition.Text[span.Start:span.End])
+		}
+		words &= details
+		gain := q.support(words &^ covered)
+		for _, s := range c.FromLead {
+			if !shown.Contains(s) {
+				continue
+			}
+			agreement := 0
+			if c.Origin == Ranked {
+				// Discount the target's name, which necessarily occurs
+				// in the caller. Require agreement on three other terms
+				// or a value bound by the visible statement. A use in a
+				// conditional cannot tell us which branch applies.
+				shared := words & covered &^ m.match(c.Name)
+				agreement = q.support(shared)
+				if directStatement(root.Definition, s) {
+					agreement += 2 * q.support(shared&m.callPrefix(shown, s))
+				}
+			}
+			if gain < 2 && agreement < 3 {
+				continue
+			}
+			score := 2*gain + agreement
+			if score > strength {
+				best, site, strength, tied = i, s, score, false
+			} else if score == strength && best != i {
+				tied = true
+			}
+		}
+	}
+	return best, site, strength > 0 && !tied
+}
+
+func directStatement(d graph.SourceDefinition, site Call) bool {
+	offset := site.StartByte - d.StartByte
+	for _, stmt := range d.Statements {
+		if stmt.Start <= offset && offset < stmt.End {
+			return !stmt.Control
+		}
+	}
+	return false
 }

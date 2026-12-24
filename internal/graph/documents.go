@@ -2,6 +2,7 @@ package graph
 
 import (
 	"bytes"
+	"iter"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/parse"
@@ -18,13 +19,17 @@ const (
 )
 
 func searchWords(s string, limit int) []string {
-	return splitWords(s, limit, terms.SingularAcronym)
+	return splitWords(terms.IndexWords(s), limit, terms.SingularAcronym)
 }
 
-func splitWords(s string, limit int, normalize func(string) string) []string {
+func queryWords(s string, limit int) []string {
+	return splitWords(terms.CodeWords(s), limit, terms.SingularAcronym)
+}
+
+func splitWords(parts iter.Seq2[int, string], limit int, normalize func(string) string) []string {
 	var words []string
 	seen := make(map[string]bool)
-	for _, raw := range terms.Words(s) {
+	for _, raw := range parts {
 		if normalize != nil {
 			raw = normalize(raw)
 		}
@@ -49,13 +54,17 @@ func declarationTerms(signature string) string {
 }
 
 func docTerms(src []byte, s *parse.Symbol, lang string) string {
+	return documentationWords(symbolDocumentation(src, s, lang))
+}
+
+func symbolDocumentation(src []byte, s *parse.Symbol, lang string) []byte {
 	if s.StartByte > s.EndByte || s.EndByte > uint(len(src)) {
-		return ""
+		return nil
 	}
 	if s.DocStart >= s.StartByte && s.DocStart < s.DocEnd && s.DocEnd <= s.EndByte {
-		return documentationWords(src[s.DocStart:s.DocEnd])
+		return src[s.DocStart:s.DocEnd]
 	}
-	return documentationWords(precedingComment(src[:s.StartByte], lang))
+	return precedingComment(src[:s.StartByte], lang)
 }
 
 func documentationWords(doc []byte) string {

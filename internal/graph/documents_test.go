@@ -261,3 +261,39 @@ func TestParserRefreshSkipsUnaffectedDeclarations(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopRefreshRestoresMissingDefinitions(t *testing.T) {
+	e := newTestEngine(t)
+	wt := t.TempDir()
+	src := memSource{files: map[string]string{
+		"drive.c":    "/* old parser lost these definitions */",
+		"control.cc": "int stay() { do { run(); } while (p); return 0; }",
+	}}
+	if err := e.Reconcile(t.Context(), wt, src); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing, incomplete parse with a matching content hash.
+	src.files["drive.c"] = "int drive() { do { run(); } until_ready(p); return 1; }\nint step() { return drive(); }"
+	_, err := e.st.DB.Exec(`UPDATE files SET reparse=2;
+		UPDATE files SET content_hash=?, size=? WHERE path='drive.c';
+		CREATE TRIGGER keep_control BEFORE UPDATE OF source_rowid ON files WHEN old.path='control.cc'
+		BEGIN SELECT RAISE(ABORT,'rewriting an ordinary loop'); END;`,
+		sha256hex([]byte(src.files["drive.c"])), len(src.files["drive.c"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reconcile(t.Context(), wt, src); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]int{
+		"SELECT count(*) FROM files WHERE reparse<>0":                                                                             0,
+		"SELECT count(*) FROM nodes WHERE name IN ('drive','step','stay')":                                                        3,
+		"SELECT count(*) FROM edges WHERE kind='calls' AND dst_name='until_ready'":                                                1,
+		"SELECT count(*) FROM edges e JOIN nodes n ON e.src_node_id=n.id WHERE n.name='step' AND e.dst_name='drive' AND e.line=2": 1,
+	} {
+		var n int
+		if err := e.st.DB.QueryRow(q).Scan(&n); err != nil || n != want {
+			t.Errorf("%s: %d, want %d (%v)", q, n, want, err)
+		}
+	}
+}

@@ -299,11 +299,9 @@ func coverBehavior(hits []*conceptHit) {
 				best, high = j, score
 			}
 		}
-		h := hits[best]
-		copy(hits[i+1:best+1], hits[i:best])
-		hits[i] = h
-		if h.behavior != nil {
-			page.add(h.behavior)
+		moveHit(hits, best, i)
+		if b := hits[i].behavior; b != nil {
+			page.add(b)
 		}
 	}
 }
@@ -372,4 +370,11 @@ func (r SearchResult) TestsForTask(tests []ImpactSite) []ImpactSite {
 		out[i] = ranked[i].site
 	}
 	return out
+}
+
+// Move one result toward the beginning without changing the order of its peers.
+func moveHit(hits []*conceptHit, from, to int) {
+	h := hits[from]
+	copy(hits[to+1:from+1], hits[to:from])
+	hits[to] = h
 }

@@ -46,7 +46,7 @@ SELECT n.id,n.name,n.qualified_name,n.kind,n.start_line,n.is_test,n.signature
 	if len(candidates) > maxMembers {
 		return nil, true, nil
 	}
-	words := searchWords(query, maxConceptTerms)
+	words := queryWords(query, maxConceptTerms)
 	ranked := candidates[:0]
 	for _, r := range candidates {
 		if r.NodeID == anchor.NodeID || counts[r.QualifiedName] != 1 || r.IsTest() || IsTypeKind(r.Kind) {

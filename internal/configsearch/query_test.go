@@ -19,6 +19,9 @@ func TestPlans(t *testing.T) {
 		"Which configuration settings does the parser ignore?",
 		"What is the version of the API response object?",
 		"How do authorization dependencies work?",
+		"Why is the pipeline restoring stale dependencies?",
+		"What happens when dependencies cannot be resolved?",
+		"Where is the dependency graph cached?",
 		"Why is the first message pinned?",
 		"Where is 'no matching version' raised?",
 		"Find where SERVER_PORT is set except in the worker.",
@@ -35,6 +38,7 @@ func TestPlans(t *testing.T) {
 		"Where is SEND_TIMEOUT configured?",
 		"What is the declared foo-bar dependency in package.json?",
 		"What Rust version is required in Cargo.toml?",
+		"Where is the pocket dependency?",
 		"Which version of harbor do the CLI and the server use?",
 	} {
 		if _, ok := Plan(question); !ok {
@@ -63,6 +67,7 @@ func TestPreferDeclarationsThatMatchScopeAndAction(t *testing.T) {
 		{"Which Reader version ships in the runner Dockerfile?", []string{"ARG READER_VERSION=22.3"}},
 		{"What version of reader is in demo/Dockerfile?", []string{"ARG READER_VERSION=0.1.2"}},
 		{"Where is READER_VERSION set in app/Dockerfile.old?", nil},
+		{"Where is the pocket dependency?", []string{`version = '2.0'`}},
 		{"What version of pocket do we depend on?", []string{"version = '2.0'"}},
 		{"Which service image is configured in ./Containerfile?", []string{"FROM minimal:4 AS service"}},
 		{"Which tools/upload tag do we use?", []string{"- uses: tools/upload@v2"}},

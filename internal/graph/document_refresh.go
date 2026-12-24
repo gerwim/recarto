@@ -10,16 +10,68 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/parse"
+	"github.com/gerwim/recarto/internal/parse/grammar"
 	"github.com/gerwim/recarto/internal/store"
 )
 
-// Only a run of capitals followed by a lowercase s can change the
-// tokenizer's output on upgrade from v45. Check the original bytes,
-// including comments, before rewriting both text indexes.
+type termRefresh int
+
+// An older pending refresh (1) also updates the body form. It must
+// run even if a file has no numbered identifiers.
+const numberedTerms termRefresh = 2
+
+func (r termRefresh) required(path string, content []byte) bool {
+	switch r {
+	case 0:
+		return false
+	case numberedTerms:
+		return possibleNumber(content) || possibleNumber([]byte(path))
+	default:
+		return true
+	}
+}
+
+// A changed word must contain a digit next to a letter. Treat a UTF-8
+// neighbor as a possible letter without decoding the entire file.
+func possibleNumber(src []byte) bool {
+	letter := func(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c >= 0x80 }
+	for i, b := range src {
+		if '0' <= b && b <= '9' && (i > 0 && letter(src[i-1]) || i+1 < len(src) && letter(src[i+1])) {
+			return true
+		}
+	}
+	return false
+}
+
+// A refresh queued before v52 also covers the plural acronym change
+// from v46. Check both the file and its path before replacing the indexes.
 var possiblePlural = regexp.MustCompile(`\p{Lu}{2}s`)
 
 func changedTokenization(src []byte, path string) bool {
-	return possiblePlural.Match(src) || possiblePlural.MatchString(path)
+	return numberedTerms.required(path, src) || possiblePlural.Match(src) || possiblePlural.MatchString(path)
+}
+
+// Only the changed declarations need to be written into FTS. An
+// identifier in one method body rarely changes any declaration.
+type documentRefresh struct {
+	forms bool
+	rows  []int
+}
+
+func (r termRefresh) documents(path string, src []byte, res parse.Result, nodes []nodeRow) documentRefresh {
+	plan := documentRefresh{forms: r != numberedTerms}
+	if plan.forms && !changedTokenization(src, path) {
+		return plan
+	}
+	all := plan.forms || possibleNumber([]byte(path))
+	for i := range nodes {
+		n := &nodes[i]
+		if all || possibleNumber([]byte(n.qn)) || possibleNumber([]byte(n.signature)) ||
+			possibleNumber(symbolDocumentation(src, &res.Symbols[i], res.Language)) {
+			plan.rows = append(plan.rows, i)
+		}
+	}
+	return plan
 }
 
 func locationTerms(path string) string {
@@ -78,18 +130,21 @@ func (s *writeStmts) refreshDocuments(ctx context.Context, c store.Conn, worktre
 	if len(kept) != count || count != len(pf.graph.nodes) {
 		return errChangedDeclarations
 	}
-	location := locationTerms(pf.path)
-	for i := range pf.graph.nodes {
-		n := &pf.graph.nodes[i]
-		if n.form != 0 {
-			if _, err := s.formUpd.ExecContext(ctx, n.form, n.id); err != nil {
-				return err
+	if pf.refresh.forms {
+		for i := range pf.graph.nodes {
+			n := &pf.graph.nodes[i]
+			if n.form != 0 {
+				if _, err := s.formUpd.ExecContext(ctx, n.form, n.id); err != nil {
+					return err
+				}
 			}
 		}
-		if pf.refreshWords {
-			if err := s.writeDocument(ctx, kept[n.id], n, location, true); err != nil {
-				return err
-			}
+	}
+	location := locationTerms(pf.path)
+	for _, i := range pf.refresh.rows {
+		n := &pf.graph.nodes[i]
+		if err := s.writeDocument(ctx, kept[n.id], n, location, pf.refresh.forms || possibleNumber([]byte(n.qn))); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -100,7 +155,24 @@ func (s *writeStmts) refreshDocuments(ctx context.Context, c store.Conn, worktre
 // always replace the graph, as do edits made since the last parse.
 type parserRefresh int
 
-const webAndSchemaRefresh parserRefresh = 1 // migration 48
+const (
+	webAndSchemaRefresh parserRefresh = 1 // migration 48
+	loopMacroRefresh    parserRefresh = 2 // migration 51
+)
+
+// An unchanged file can clear the migration flag without extraction,
+// rebuilding its graph or reporting edits if the old parse is unaffected.
+func (reason parserRefresh) needsParse(path string, content []byte) bool {
+	switch reason {
+	case 0:
+		return false
+	case loopMacroRefresh:
+		lang, _ := parse.LangForExt(path)
+		return grammar.NeedsLoopRefresh(lang, content)
+	default:
+		return true
+	}
+}
 
 func (reason parserRefresh) affects(result parse.Result, content []byte) bool {
 	if reason != webAndSchemaRefresh {

@@ -27,7 +27,11 @@ func taskExcerpt(text, hint string) string {
 	if len(text) <= previewBytes {
 		return text
 	}
-	if fragment := passage(text, hint, previewBytes); len(fragment) < len(text) {
+	return taskPreviewAt(text, passage(text, hint, previewBytes))
+}
+
+func taskPreviewAt(text, fragment string) string {
+	if len(fragment) < len(text) {
 		// Avoid copying the whole suffix when only its preview is needed.
 		rest := previewBytes - len(excerptMarker)
 		if len(fragment) > rest {
@@ -57,6 +61,10 @@ func passage(text, hint string, width int) string {
 	}
 	width -= len(excerptMarker)
 	lo, hi := bestTerms(text, hint, width*2/3)
+	return matchingPassage(text, width, lo, hi)
+}
+
+func matchingPassage(text string, width, lo, hi int) string {
 	if hi <= width/2 {
 		return text
 	}
@@ -94,7 +102,7 @@ func passage(text, hint string, width int) string {
 func bestTerms(text, hint string, width int) (lo, hi int) {
 	const maxTerms = 24
 	query := make(map[string]int)
-	for _, raw := range terms.Words(terms.Focus(hint)) {
+	for _, raw := range terms.CodeWords(terms.Focus(hint)) {
 		word := terms.Fold(terms.SingularAcronym(raw))
 		if len(word) < 2 || terms.IsPromptWord(word) {
 			continue
@@ -111,7 +119,7 @@ func bestTerms(text, hint string, width int) (lo, hi int) {
 	}
 	var last [maxTerms]int
 	best := 0
-	for i, raw := range terms.Words(text) {
+	for i, raw := range terms.IndexWords(text) {
 		slot, ok := query[terms.Fold(terms.SingularAcronym(raw))]
 		if !ok || len(raw) > width {
 			continue

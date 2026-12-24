@@ -1,11 +1,39 @@
 package memory
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"github.com/gerwim/recarto/internal/clock"
 )
+
+func TestFutureTimestampCannotOverpowerRelevantMemory(t *testing.T) {
+	const now int64 = 1_700_000_000_000
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(now)))
+	score := func(at int64, rank float64) RecallResult {
+		t.Helper()
+		r := &Record{Kind: KindLearning, Confidence: 1, UpdatedAt: at}
+		hit, err := e.scoreRecord(t.Context(), RecallQuery{}, r, now, textRank{semantic: rank}, 0, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hit
+	}
+	current := score(now, .25)
+	for _, future := range []int64{now + 1, now + 365*24*60*60*1000, math.MaxInt64} {
+		other := score(future, .10)
+		if other.Signals["recency"] != 1 || !(current.Score > other.Score) {
+			t.Errorf("date %d outweighed relevance: %+v", future, other)
+		}
+	}
+	if got := recency(now, now-int64(recencyScaleMs)); got != math.Exp(-1) {
+		t.Errorf("recency changed for an older record: %g", got)
+	}
+	if recency(math.MaxInt64, math.MinInt64) != 0 {
+		t.Error("an ancient timestamp appeared current")
+	}
+}
 
 func TestRecallFloorDoesNotCreditRejectedTextMatches(t *testing.T) {
 	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1700000000000)))

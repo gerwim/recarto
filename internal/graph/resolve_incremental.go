@@ -561,6 +561,29 @@ var incrementalCallStrategies = []string{
 // pre-state capture's parametrized IN lists small.
 const maxIncrementalDirty = 200
 
+// incrementalPaths excludes only files already confirmed identical by
+// content hash. Above the bound, leave the snapshot empty for a full resolve.
+func incrementalPaths(dirty []string, touched []parsedFile) []string {
+	n := len(dirty) - len(touched)
+	if n <= 0 || n > maxIncrementalDirty {
+		return nil
+	}
+	if len(touched) == 0 {
+		return dirty
+	}
+	unchanged := make(map[string]bool, len(touched))
+	for i := range touched {
+		unchanged[touched[i].path] = true
+	}
+	paths := make([]string, 0, n)
+	for _, path := range dirty {
+		if !unchanged[path] {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
 // importsForPaths returns the names the given worktree-relative paths import by
 // module in the CURRENT index (which an import elsewhere may resolve through, as
 // a re-export). Called pre-reindex to record what a dirty file imported (see

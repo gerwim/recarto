@@ -1,6 +1,11 @@
 package retrieval
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+
+	"github.com/gerwim/recarto/internal/terms"
+)
 
 // A window can support a different pair even if it matches the same
 // number of words. Keep distinct sets of terms and visible links until
@@ -43,12 +48,12 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 		return nil
 	}
 	var out []option
-	offer := func(text string, offset, line int, excerpt, complete bool, support coverage) {
-		if len(text) > limit || (excerpt && support == 0) {
+	offer := func(text string, offset, line int, excerpt bool, o option) {
+		if len(text) > limit || (excerpt && o.coverage == 0) {
 			return
 		}
-		p := Passage{Index: index, StartByte: def.StartByte + offset, Text: text, StartLine: line, EndLine: line + strings.Count(text, "\n"), Excerpt: excerpt}
-		out = append(out, option{Passage: p, coverage: support, complete: complete})
+		o.Passage = Passage{Index: index, StartByte: def.StartByte + offset, Text: text, StartLine: line, EndLine: line + strings.Count(text, "\n"), Excerpt: excerpt}
+		out = append(out, o)
 	}
 	spans := def.Statements
 	if len(spans) == 0 || len(m.residual) == 0 {
@@ -56,7 +61,7 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 			return nil
 		}
 		body := m.match(def.Text)
-		offer(def.Text, 0, def.StartLine, false, true, body)
+		offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: body})
 		// A type can state a constraint directly above its declaration.
 		// Keep the full code. Offer its comment too only if it names the
 		// subject and adds useful context beyond the declaration.
@@ -64,30 +69,51 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 		if c.Origin == Operation && doc != "" && len(doc)+len(def.Text) <= limit {
 			words := m.match(doc)
 			if name&words != 0 && (words&^name).count() >= 2 && words&^(name|body) != 0 {
-				offer(doc+def.Text, -len(doc), def.StartLine-strings.Count(doc, "\n"), false, true, words|body)
+				offer(doc+def.Text, -len(doc), def.StartLine-strings.Count(doc, "\n"), false, option{complete: true, coverage: words | body})
 			}
 		}
 		return out
 	}
 	support := make([]coverage, len(spans))
 	var executable coverage
+	// Previous matching statement, numbered from one so zero means
+	// no occurrence. Restrict the comparison to controls that fit.
+	var last map[string]int
+	repeats := make([]int, len(spans))
 	for i, s := range spans {
 		support[i] = m.match(def.Text[s.Start:s.End])
 		executable |= support[i]
+		if s.Control && support[i].count() >= 2 && s.End-s.Start <= limit {
+			if last == nil {
+				last = make(map[string]int)
+			}
+			repeats[i] = m.previousControl(last, i+1, def.Text[s.Start:s.End])
+		}
 	}
-	offer(def.Text, 0, def.StartLine, false, true, executable)
+	offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: executable})
+	// A short implementation can use none of the question's words
+	// while its adjacent contract explains the exact behavior. Only
+	// include that comment together with the whole leading definition.
+	doc := def.Documentation
+	if index == 0 && (c.Origin == Ranked || c.Origin == Operation) && executable|name == 0 &&
+		doc != "" && len(doc)+len(def.Text) <= limit {
+		if words := m.match(doc); words.count() >= 2 {
+			offer(doc+def.Text, -len(doc), def.StartLine-strings.Count(doc, "\n"), false, option{complete: true, coverage: words | executable})
+		}
+	}
 	// Only render one contiguous representative per distinct set of
 	// facts. For unusually varied bodies fall back to grouping additional
 	// windows by support count, bounding the amount of serialization.
 	const maxVariants = 64
 	type facts struct {
-		words coverage
-		calls uint64
+		words  coverage
+		calls  uint64
+		reused bool
 	}
 	type window struct {
 		start, end, line int
 		mask             coverage
-		control          bool
+		control, reused  bool
 	}
 	seen := make(map[facts]int)
 	var best, overflow []window
@@ -106,12 +132,13 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 			}
 			before, hadControl := key, control
 			key.words |= support[j]
+			key.reused = key.reused || repeats[j] > i
 			if links != nil {
 				key.calls |= links[j]
 			}
 			control = control || spans[j].Control && support[j] != 0
 			if i == 0 && j == len(spans)-1 {
-				offer(def.Text[s.Start:end], s.Start, s.Line, true, true, key.words)
+				offer(def.Text[s.Start:end], s.Start, s.Line, true, option{complete: true, coverage: key.words})
 				continue
 			}
 			// Extending the same window with no new evidence can only
@@ -133,14 +160,54 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 				w = &overflow[m.support(key.words)]
 			}
 			if w.mask == 0 || control && !w.control || control == w.control && end-s.Start < w.end-w.start {
-				*w = window{s.Start, end, s.Line, key.words, control}
+				*w = window{s.Start, end, s.Line, key.words, control, key.reused}
 			}
 		}
 	}
 	for _, w := range append(best, overflow...) {
 		if w.mask != 0 {
-			offer(def.Text[w.start:w.end], w.start, w.line, true, false, w.mask)
+			offer(def.Text[w.start:w.end], w.start, w.line, true, option{coverage: w.mask, reused: w.reused})
 		}
 	}
 	return out
+}
+
+// A branch can choose a value that the next loop or branch uses.
+// Repeating the same spelling with two query terms is evidence for
+// keeping both, without assuming the identifier resolves to a binding.
+func (m matcher) previousControl(last map[string]int, current int, text string) int {
+	previous := 0
+	remember := func(name string) {
+		if name == "" || len(name) > 128 || last[name] == current || m.match(name).count() < 2 {
+			return
+		}
+		// Single identifiers can carry a useful phrase within a longer
+		// name. Joining a receiver and field is riskier: "http request"
+		// alone should not turn http.StatusBadRequest into a subject.
+		if strings.Contains(name, ".") {
+			if !terms.IdentifierChain(name) {
+				return
+			}
+			for _, word := range terms.CodeWords(name) {
+				if m.match(word) == 0 {
+					return
+				}
+			}
+		}
+		previous = max(previous, last[name])
+		last[name] = current
+	}
+	for path := range strings.FieldsFuncSeq(text, func(r rune) bool { return r != '_' && r != '.' && !unicode.IsLetter(r) && !unicode.IsNumber(r) }) {
+		// Separate checks on the same field (e.g. request.mode) can cover
+		// different cases. Retain the component names as well so a shared
+		// local like retryDelay still matches settings.retryDelay.
+		path = strings.Trim(path, ".")
+		remember(path)
+		if strings.Contains(path, ".") {
+			for name := range strings.SplitSeq(path, ".") {
+				remember(name)
+			}
+		}
+	}
+	return previous
 }

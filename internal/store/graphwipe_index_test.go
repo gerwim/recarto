@@ -327,8 +327,8 @@ func assertOrdinaryOpenDoesNotReindex(t *testing.T, st *store.Store) {
 	if err := reopened.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 49 {
-		t.Fatalf("reopened user_version = %d, want 49", version)
+	if version != store.ExpectedSchemaVersion {
+		t.Fatalf("reopened user_version = %d, want %d", version, store.ExpectedSchemaVersion)
 	}
 	if after := graphStateSnapshot(t, reopened.DB); !slices.Equal(after, before) {
 		t.Fatalf("ordinary open changed indexed graph state:\n got: %v\nwant: %v", after, before)

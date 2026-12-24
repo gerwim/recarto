@@ -48,8 +48,7 @@ func evictionScore(c candidate, epoch, nowMs int64) float64 {
 		score *= 1.0 + math.Log1p(float64(c.upvoteCount))
 	}
 	if c.lastVerifiedAt > 0 {
-		elapsed := max(int64(0), nowMs-c.lastVerifiedAt)
-		score *= 1.0 + 0.5*math.Exp(-float64(elapsed)/recencyHalfLifeMs)
+		score *= 1.0 + 0.5*recency(nowMs, c.lastVerifiedAt)
 	}
 	if c.noiseCount >= 2 && c.upvoteCount == 0 {
 		score *= 0.25

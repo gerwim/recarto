@@ -439,12 +439,16 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 		VALUES('t2','todo','done',1,1)`)
 }
 
-func TestSchemaVersionIs49(t *testing.T) {
-	if schemaVersion != 49 {
-		t.Fatalf("schemaVersion = %d, want 49", schemaVersion)
+// ExpectedSchemaVersion pins the on-disk contract for both fresh stores
+// and upgrade tests in the external test package.
+const ExpectedSchemaVersion = 53
+
+func TestSchemaVersion(t *testing.T) {
+	if schemaVersion != ExpectedSchemaVersion {
+		t.Fatalf("schemaVersion = %d, want %d", schemaVersion, ExpectedSchemaVersion)
 	}
-	if len(migrations) != 49 {
-		t.Fatalf("len(migrations) = %d, want 49", len(migrations))
+	if len(migrations) != schemaVersion {
+		t.Fatalf("len(migrations) = %d, want %d", len(migrations), schemaVersion)
 	}
 	st, err := Open(filepath.Join(t.TempDir(), "store.db"))
 	if err != nil {
@@ -455,8 +459,8 @@ func TestSchemaVersionIs49(t *testing.T) {
 	if err := st.DB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != 49 {
-		t.Fatalf("user_version = %d, want 49", v)
+	if v != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", v, schemaVersion)
 	}
 }
 
@@ -1047,6 +1051,171 @@ func TestMigrationV49KeepsGraphAndSchedulesSourceIndex(t *testing.T) {
 	} {
 		if got := scalar(t, db, q); got != 1 {
 			t.Errorf("%s matched %d", q, got)
+		}
+	}
+}
+
+func TestMigrationV50QueuesAndInvalidatesSemanticDocuments(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:49]); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertCount := func(want int, q string) {
+		t.Helper()
+		if got := scalar(t, db, q); got != want {
+			t.Errorf("%s matched %d, want %d", q, got, want)
+		}
+	}
+	exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at)
+        VALUES ('a','/src','a.rs','rust','h',1,1,1);
+        INSERT INTO meta(key,value) VALUES ('graph_token:/src','src');
+        INSERT INTO memories(id,kind,title,body,created_at,updated_at) VALUES ('m1','learning','keep','text',123,123);`)
+	if err := migrateOnce(t.Context(), db, migrations[:50]); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(1, `SELECT count(*) FROM files WHERE id='a' AND reparse=0 AND refresh_terms=0`)
+	assertCount(1, `SELECT count(*) FROM meta WHERE key='graph_token:/src' AND value='src'`)
+	assertCount(1, `SELECT count(*) FROM memories WHERE id='m1'`)
+	exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at)
+        VALUES ('b','/other','a.rs','rust','h',1,1,1)`)
+	assertCount(2, `SELECT count(*) FROM semantic_files WHERE path='a.rs' AND recipe IS NULL AND documents IS NULL`)
+
+	// A writer unaware of the document index can touch, update, replace
+	// or delete a file. Only a touch should retain the previous payload.
+	exec(`UPDATE semantic_files SET recipe='r', documents=x'01';
+        UPDATE files SET mtime=2 WHERE id='a'`)
+	assertCount(2, `SELECT count(*) FROM semantic_files WHERE recipe='r' AND documents=x'01'`)
+	exec(`UPDATE files SET content_hash='h2' WHERE id='a'`)
+	assertCount(1, `SELECT count(*) FROM semantic_files WHERE worktree='/src' AND recipe IS NULL AND documents IS NULL`)
+	exec(`UPDATE semantic_files SET recipe='r', documents=x'01';
+        UPDATE files SET path='a.go', language='go' WHERE id='a'`)
+	assertCount(1, `SELECT count(*) FROM semantic_files WHERE worktree='/src' AND path='a.go' AND language='go' AND recipe IS NULL AND documents IS NULL`)
+	exec(`DELETE FROM files WHERE id='a'`)
+	assertCount(1, `SELECT count(*) FROM semantic_files`)
+	assertCount(1, `SELECT count(*) FROM semantic_files WHERE worktree='/other' AND recipe='r' AND documents=x'01'`)
+}
+
+func TestMigrationV51SchedulesLoopRefresh(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:50]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,reparse) VALUES
+		('a','/src','a.c','c','h',1,1,1,0),
+		('b','/src','b.cc','cpp','h',1,1,1,0),
+		('c','/src','c.h','c','h',1,1,1,1),
+		('d','/cli','d.go','go','h',1,1,1,0);
+		INSERT INTO meta(key,value) VALUES ('graph_token:/src','src'), ('graph_token:/cli','cli');
+		INSERT INTO memories(id,kind,title,body,created_at,updated_at) VALUES ('m1','learning','keep','text',123,123);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:51]); err != nil {
+		t.Fatal(err)
+	}
+	for query, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE id IN ('a','b') AND reparse=2`:             2,
+		`SELECT count(*) FROM files WHERE id='c' AND reparse=1`:                      1,
+		`SELECT count(*) FROM files WHERE id='d' AND reparse=0`:                      1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/src' AND value='v50:src'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/cli' AND value='cli'`:     1,
+		`SELECT count(*) FROM memories WHERE id='m1'`:                                1,
+	} {
+		if got := scalar(t, db, query); got != want {
+			t.Errorf("%s matched %d, want %d", query, got, want)
+		}
+	}
+}
+
+func TestMigrationV52PreservesEarlierRefreshes(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:51]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('old','/src','a.go','go','h',1,1,1,1,0),
+ ('new','/src','b.c','c','h',1,1,1,0,2),
+ ('plain','/cli','a.rs','rust','h',1,1,1,0,0);
+ INSERT INTO meta(key,value) VALUES ('graph_token:/src','src'), ('graph_token:/cli',''), ('graph_token:/other','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:52]); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`SELECT count(*) FROM files WHERE id='old' AND refresh_terms=1`,
+		`SELECT count(*) FROM files WHERE id='new' AND reparse=2 AND refresh_terms=2`,
+		`SELECT count(*) FROM files WHERE id='plain' AND refresh_terms=2`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/src' AND value='v51:src'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/cli' AND value=''`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`,
+	} {
+		if count := scalar(t, db, query); count != 1 {
+			t.Errorf("%s matched %d, want 1", query, count)
+		}
+	}
+}
+
+func TestMigrationV53ClassifiesRustTestModules(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:52]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms) VALUES
+ ('root','/src','tests.rs','rust','h',1,1,1,0),
+ ('child','/lib','src/cli/Tests.rs','rust','h',1,1,1,2),
+ ('ordinary','/src','contests.rs','rust','h',1,1,1,0),
+ ('command','/src','bin/test.rs','rust','h',1,1,1,0);
+ INSERT INTO nodes(id,file_id,kind,name,qualified_name,signature,start_byte,end_byte,start_line,end_line)
+ SELECT id,id,'function','helper','helper','',0,1,1,1 FROM files;
+ INSERT INTO source_fts(rowid,tags) VALUES (10,'before'),(11,'unrelated');
+ UPDATE files SET source_rowid=10 WHERE id='root';
+ UPDATE files SET source_rowid=11 WHERE id='ordinary';
+ INSERT INTO meta VALUES ('graph_token:/src','old'),('graph_token:/lib','wait'),('graph_token:/else','keep');
+ UPDATE semantic_files SET recipe='old',documents=x'ff' WHERE worktree='/src';`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:53]); err != nil {
+		t.Fatal(err)
+	}
+	for query, want := range map[string]int{
+		`SELECT count(*) FROM nodes WHERE id IN ('root','child') AND is_test=1`:                              2,
+		`SELECT count(*) FROM nodes WHERE id IN ('ordinary','command') AND is_test=0`:                        2,
+		`SELECT count(*) FROM semantic_files WHERE path='tests.rs' AND recipe IS NULL AND documents IS NULL`: 1,
+		`SELECT count(*) FROM semantic_files WHERE documents=x'ff'`:                                          2,
+		`SELECT count(*) FROM semantic_files WHERE worktree='/lib' AND recipe IS NULL`:                       1,
+		`SELECT count(*) FROM files WHERE id='root' AND source_rowid IS NULL AND refresh_terms=0`:            1,
+		`SELECT count(*) FROM source_fts WHERE source_fts MATCH 'before'`:                                    0,
+		`SELECT count(*) FROM source_fts WHERE source_fts MATCH 'unrelated'`:                                 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/src' AND value='v52:old'`:                         1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v52:wait'`:                        1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/else' AND value='keep'`:                           1,
+		`SELECT count(*) FROM files WHERE id='child' AND refresh_terms=2 AND reparse=0`:                      1,
+	} {
+		var got int
+		if err := db.QueryRow(query).Scan(&got); err != nil || got != want {
+			t.Errorf("%s: got %d want %d %v", query, got, want, err)
 		}
 	}
 }

@@ -13,22 +13,6 @@ import (
 // a caller. A newly discovered caller cannot recruit more candidates.
 type behaviorIndex map[string]*behaviorEvidence
 
-// Use one index snapshot for lexical matches, members and calls. Release
-// the snapshot before encoding the question and candidate descriptions.
-func (e *Engine) behaviorHits(ctx context.Context, worktree string, q conceptQuery, kind, lang string, limit int) ([]conceptHit, error) {
-	var hits []conceptHit
-	err := e.st.ReadTx(ctx, func(c store.Conn) error {
-		var err error
-		hits, err = q.conceptHits(ctx, c, worktree, kind, lang, limit)
-		if err != nil || len(hits) == 0 {
-			return err
-		}
-		hits, err = expandBehavior(ctx, c, worktree, q, hits, kind, lang)
-		return err
-	})
-	return hits, err
-}
-
 func expandBehavior(ctx context.Context, c store.Conn, worktree string, q conceptQuery, hits []conceptHit, kind, lang string) ([]conceptHit, error) {
 	lex := newConceptRanker(q, nil)
 	nodes := make([]*overviewNode, 0, conceptWindow)

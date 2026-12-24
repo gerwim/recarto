@@ -378,6 +378,20 @@ results so Recarto has room for both the independent lead and a suggestion.
 name, look it up directly. Add a separate sentence like `Exclude tests.`
 to leave out recognized test definitions.
 
+You can also supply up to eight likely API names with a prose question in
+`get_task_context`. Keep the question intact. For example, an agent
+with a guess about the vocabulary could send
+
+```json
+{"task":"How do we convert an address to coordinates?","candidate_symbols":["Geocode","AddressLookup"],"evidence":"auto_v1"}
+```
+
+Task context checks the exact, case-sensitive spellings against the selected
+repositories and the question. If room remains, it can append one unambiguous
+location marked `match="candidate"`. Verify it before relying on it.
+Guesses never displace the ordinary results or bring in snippets, tests,
+calls or memories. Omit them for precise lookups, history or settings.
+
 ### Looking up settings
 
 Give `get_task_context` the original question. Include the build target or

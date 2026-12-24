@@ -223,3 +223,29 @@ func TestTaskScopeExcludesTestsAcrossRoutes(t *testing.T) {
 		t.Errorf("literal scope: %+v", got)
 	}
 }
+
+func TestTaskPassageCanIncludeAdjacentFunctionContract(t *testing.T) {
+	const code = "package serving\n\n// Stop prevents later handlers from running.\nfunc Stop() { cursor = limit }\n"
+	a := passageApp(t, map[string]string{"routing.go": code})
+	for _, mode := range []string{"auto_v1", "passages_v1"} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: "What prevents later handlers from running?", Evidence: mode, TokenBudget: 200})
+		if err != nil || len(got.Symbols) != 1 {
+			t.Fatalf("%s: %+v %v", mode, got, err)
+		}
+		checkBudget(t, got, got.BudgetUsed, 200)
+		s := got.Symbols[0]
+		if s.StartLine != 3 || s.Line != 4 || s.Snippet != strings.TrimSuffix(strings.TrimPrefix(code, "package serving\n\n"), "\n") {
+			t.Errorf("%s: missing contract or wrong location: %+v", mode, s)
+		}
+	}
+}
+
+func TestTaskPassageNamedTestRequest(t *testing.T) {
+	a := taskApp(t)
+	for _, mode := range []string{"auto_v1", "passages_v1"} {
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: "Which tests cover `Purchase`?", Evidence: mode})
+		if err != nil || len(got.Symbols) != 1 || got.Symbols[0].Symbol != "Purchase" || got.Symbols[0].Snippet != "" || len(got.Tests) != 1 || got.Tests[0].Symbol != "TestPurchase" {
+			t.Errorf("%s lost requested test evidence: %+v %v", mode, got, err)
+		}
+	}
+}

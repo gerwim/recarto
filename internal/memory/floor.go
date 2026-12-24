@@ -40,9 +40,15 @@ func queryTerms(text string) []string {
 // Estimate coverage once for each active candidate. The same evidence
 // drives the keyword floor and the contextual pass.
 type textEvidence struct {
-	coverage float64
-	size     int
+	coverage  float64
+	size      int
+	shortText string
 }
+
+// On stores without planner statistics an active-status lookup can
+// scan most of the table. Prefer the shortlist's primary keys.
+const textEvidenceSQL = `SELECT id, search_text FROM memories
+        WHERE likely(status='active') AND (?='' OR kind=?) AND id IN (%s)`
 
 func (e *Engine) textEvidence(ctx context.Context, terms, ids []string, kind Kind) (map[string]textEvidence, error) {
 	weights, err := e.idfWeights(ctx, terms)
@@ -50,15 +56,18 @@ func (e *Engine) textEvidence(ctx context.Context, terms, ids []string, kind Kin
 		return nil, err
 	}
 	docs := make(map[string]textEvidence, len(ids))
-	const query = `SELECT id, search_text FROM memories
-        WHERE status='active' AND (?='' OR kind=?) AND id IN (%s)`
-	err = queryIn(ctx, e.st.DB, query, ids, func(rows *sql.Rows) error {
+	err = queryIn(ctx, e.st.DB, textEvidenceSQL, ids, func(rows *sql.Rows) error {
 		for rows.Next() {
 			var id, text string
 			if err := rows.Scan(&id, &text); err != nil {
 				return err
 			}
-			docs[id] = textEvidence{coverage: coverage(terms, text, weights), size: len(text)}
+			doc := textEvidence{coverage: coverage(terms, text, weights), size: len(text)}
+			// Only short notes are eligible for the isolated-match check.
+			if doc.threshold() > isolatedFloor {
+				doc.shortText = text
+			}
+			docs[id] = doc
 		}
 		return nil
 	}, kind, kind)
@@ -71,7 +80,7 @@ func applyFloor(candidates map[string]textRank, docs map[string]textEvidence, se
 		cov := docs[id].coverage
 		var cos float64
 		if sem != nil {
-			cos = sem.cos[id]
+			cos = sem.matches[id].cosine
 		}
 		if cos >= floorGateCos || cov >= floorGateCov {
 			open = true

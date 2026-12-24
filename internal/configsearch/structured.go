@@ -90,10 +90,17 @@ func (d *document) yaml() bool {
 	}
 }
 
+// A tagged value can require an application-specific decoder. An anchor
+// can also carry a private name absent from the enclosing mapping.
+func skipYAML(n *yaml.Node) bool {
+	return n.Style&(yaml.FlowStyle|yaml.TaggedStyle) != 0 ||
+		n.Anchor != "" && sensitive.MatchString(n.Anchor)
+}
+
 // Traverse syntax, never aliases, merged values or scalar text inside
 // scripts. Block mappings supply complete source lines and parent keys.
 func (d *document) yamlNode(n *yaml.Node, scope string, depth int) {
-	if depth > maxDepth || len(scope) > maxKey || n.Style&yaml.FlowStyle != 0 {
+	if depth > maxDepth || len(scope) > maxKey || skipYAML(n) {
 		return
 	}
 	switch n.Kind {
@@ -109,14 +116,14 @@ func (d *document) yamlNode(n *yaml.Node, scope string, depth int) {
 		}
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			k, v := n.Content[i], n.Content[i+1]
-			if k.Kind != yaml.ScalarNode || len(k.Value) > maxKey {
+			if k.Kind != yaml.ScalarNode || len(k.Value) > maxKey || skipYAML(k) {
 				continue
 			}
 			if v.Kind != yaml.ScalarNode {
 				d.yamlNode(v, child(scope, k.Value), depth+1)
 				continue
 			}
-			if k.Line != v.Line || v.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 || v.Tag == "!!null" {
+			if skipYAML(v) || k.Line != v.Line || v.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 || v.Tag == "!!null" {
 				continue
 			}
 			line := d.line(k.Line)

@@ -9,7 +9,7 @@ func TestIsTestPath(t *testing.T) {
 	tests := []string{
 		"src/HotChocolate/Core/test/Types.Tests/Types/ObjectTypeTests.cs",
 		"src/GreenDonut/test/GreenDonut.Tests/DataLoader.cs",
-		"pkg/svc/handler_test.go",
+		"pkg/svc/handler_test.go", "tests.rs", "src/process/Tests.rs",
 		"frontend/src/app/login.test.ts",
 		"frontend/src/app/login.spec.tsx",
 		"api/Foo/BarTests.cs", "src/Bar.Tests/Helpers.cs",
@@ -32,7 +32,7 @@ func TestIsTestPath(t *testing.T) {
 		"api/internal/testing/harness.go", // "testing" segment, not "test"
 		"src/contest/winner.cs",           // "contest" is not the "test" segment
 		"numpy/testing.py",                // a test-helper module, not a test
-		"pkg/attest_policy.py",
+		"pkg/attest_policy.py", "src/contests.rs", "src/bin/test.rs",
 		"src/Contest.java", "src/Latest.cs", "src/Contest.swift", "Contest.php", "lib/tester.dart",
 	}
 	for _, p := range human {

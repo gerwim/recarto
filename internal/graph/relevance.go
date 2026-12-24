@@ -112,6 +112,12 @@ type conceptRank struct {
 // just one rare word. Each query word receives its best evidence across
 // the fields, so repeated occurrences cannot inflate coverage.
 func (r *conceptRanker) score(h *conceptHit, best float64) conceptRank {
+	return r.scoreFields(h, h.result.Score/best)
+}
+
+// A candidate found outside full-text search has no BM25 contribution.
+// Its projection similarity is a recall signal only.
+func (r *conceptRanker) scoreFields(h *conceptHit, lexical float64) conceptRank {
 	var scores wordScores
 	var text strings.Builder
 	add := func(words []string, weight float64) {
@@ -154,7 +160,6 @@ func (r *conceptRanker) score(h *conceptHit, best float64) conceptRank {
 	// The geometric mean rewards matches spanning the whole request
 	// while a small floor tolerates a single unknown word.
 	balance := math.Pow(product, 1/n)
-	lexical := h.result.Score / best
 	score := .4*lexical + coverage + .4*(balance+title+pooled)
 	score *= r.query.intent.kindWeight(h.result.Kind)
 	if h.behavior != nil {

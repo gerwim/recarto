@@ -12,6 +12,10 @@ import (
 	"github.com/gerwim/recarto/internal/store"
 )
 
+func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]float32, error) {
+	return e.loadMemoryVectors(ctx, kind, vectorRequest{persist: true})
+}
+
 type countingEmbedder struct {
 	mu    sync.Mutex
 	id    string

@@ -62,10 +62,10 @@ func TestSourceRankingChecksVisibilityHashAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	gitInit(t, wt)
-	q := parseConcept(bodyQuestion)
+	ranking := newConceptRanker(parseConcept(bodyQuestion), nil).sourceRanking(combineRankings, false)
 	check := func(root, lang string, want int) {
 		t.Helper()
-		got, err := e.sourceHits(ctx, root, lang, q, 3)
+		got, err := e.sourceHits(ctx, &sourceCheckout{worktree: root}, lang, ranking)
 		if err != nil || len(got) != want {
 			t.Fatalf("worktree %s, language %q: %d hits %v", root, lang, len(got), err)
 		}
@@ -84,7 +84,7 @@ func TestSourceRankingChecksVisibilityHashAndScope(t *testing.T) {
 	check(wt, "", 0)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := e.sourceHits(canceled, wt, "", q, 3); !errors.Is(err, context.Canceled) {
+	if _, err := e.sourceHits(canceled, &sourceCheckout{worktree: wt}, "", ranking); !errors.Is(err, context.Canceled) {
 		t.Fatalf("lost cancellation: %v", err)
 	}
 }
@@ -141,7 +141,7 @@ func TestSourceRankFusionAgreesOnlyOnSameDefinition(t *testing.T) {
 	} {
 		a := hit("a", "v1")
 		second := hit(row.id, row.version)
-		ranked := fuseSources([]*conceptHit{&a}, []conceptHit{second})
+		ranked := fuseSources([]*conceptHit{&a}, []conceptHit{second}, sourceFusion{offset: 2, weight: .8})
 		if len(ranked) != 1 || ranked[0] != &a || (a.result.Score > .5) != row.agree {
 			t.Errorf("%+v => %v", row, ranked)
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -45,6 +46,16 @@ func (d *document) project() bool {
 		switch t := token.(type) {
 		case xml.StartElement:
 			prop, content = "", ""
+			// A group name or label can identify the private scope even
+			// when every field inside it has an ordinary property name.
+			if sensitive.MatchString(t.Name.Local) || slices.ContainsFunc(t.Attr, func(a xml.Attr) bool {
+				return sensitive.MatchString(a.Name.Local) || sensitive.MatchString(a.Value)
+			}) {
+				if err := dec.Skip(); err != nil {
+					return false
+				}
+				continue
+			}
 			switch t.Name.Local {
 			case "PackageReference", "PackageVersion":
 				var pkg, constraint string

@@ -202,7 +202,7 @@ func taskMemory(r scopedResult, request taskRequest) TaskMemory {
 		}
 	}
 	if body := strings.TrimSpace(record.Body); body != record.Title {
-		item.Excerpt = taskExcerpt(body, task)
+		item.Excerpt = request.noteExcerpt(body)
 	}
 	return item
 }

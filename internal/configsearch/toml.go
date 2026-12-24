@@ -47,7 +47,9 @@ func (d *document) tomlField(scope string, n *toml.Node, depth int) {
 			}
 		}
 	case toml.Array:
-		if !dependencyGroup(key) {
+		// Each requirement is projected as a standalone declaration.
+		// Check the enclosing table before discarding its identity.
+		if !dependencyGroup(key) || sensitive.MatchString(child(scope, key)) {
 			return
 		}
 		for it := value.Children(); it.Next(); {

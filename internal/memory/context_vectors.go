@@ -28,6 +28,16 @@ func contextCandidates(lex []LexResult, sem *semanticHits) []string {
 	return ids
 }
 
+// As in textEvidenceSQL, prefer the shortlisted IDs over status.
+const contextVectorsSQL = `SELECT m.id,m.updated_at,v.context_vec,
+              CASE WHEN v.memory_id IS NULL THEN m.title END,
+              CASE WHEN v.memory_id IS NULL THEN m.body END,
+              CASE WHEN v.memory_id IS NULL AND m.kind='bug' THEN m.extra ELSE '' END
+        FROM memories AS m LEFT JOIN memory_vectors AS v
+          ON v.memory_id=m.id AND v.source_at=m.updated_at
+             AND v.context_model=? AND length(v.context_vec)=?
+        WHERE likely(m.status='active') AND (?='' OR m.kind=?) AND m.id IN (%s)`
+
 // Fetch text only for missing or stale contextual vectors, in one read.
 // Uses the same active-note and edit guards as the first pass. Do the
 // expensive work outside SQL transactions and never store the query.
@@ -39,16 +49,8 @@ func (e *Engine) contextScores(ctx context.Context, q RecallQuery, ids []string)
 	if model == nil {
 		return nil
 	}
-	const query = `SELECT m.id,m.updated_at,v.context_vec,
-              CASE WHEN v.memory_id IS NULL THEN m.title END,
-              CASE WHEN v.memory_id IS NULL THEN m.body END,
-              CASE WHEN v.memory_id IS NULL AND m.kind='bug' THEN m.extra ELSE '' END
-        FROM memories AS m LEFT JOIN memory_vectors AS v
-          ON v.memory_id=m.id AND v.source_at=m.updated_at
-             AND v.context_model=? AND length(v.context_vec)=?
-        WHERE m.status='active' AND (?='' OR m.kind=?) AND m.id IN (%s)`
 	batch := newVectorBatch()
-	if err := queryIn(ctx, e.st.DB, query, ids, batch.scan, minilm.ModelID, 4*minilm.Dim, q.Kind, q.Kind); err != nil {
+	if err := queryIn(ctx, e.st.DB, contextVectorsSQL, ids, batch.scan, minilm.ModelID, 4*minilm.Dim, q.Kind, q.Kind); err != nil {
 		return nil
 	}
 	vector := encodeContext(ctx, model, q.TaskHint, batch)

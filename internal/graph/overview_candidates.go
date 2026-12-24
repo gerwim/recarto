@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Bound the number of lexical seeds whose incoming edges we read.
@@ -104,7 +105,7 @@ func matchTopic(name, parent, highlighted, qualified string) topicMatch {
 		// namespace is as broad as a directory.
 		if parent != "" && strings.ContainsRune(qualified, 1) {
 			marked := strings.ToLower(qualified)
-			for _, term := range splitWords(parent, 32, nil) {
+			for _, term := range splitWords(terms.CodeWords(parent), 32, nil) {
 				if strings.Contains(marked, "\x01"+term+"\x02") {
 					return topicInScope
 				}
@@ -113,7 +114,7 @@ func matchTopic(name, parent, highlighted, qualified string) topicMatch {
 		return topicInPath
 	}
 	marked := strings.ToLower(highlighted)
-	for _, term := range splitWords(name, 32, nil) {
+	for _, term := range splitWords(terms.CodeWords(name), 32, nil) {
 		if !strings.Contains(marked, "\x01"+term+"\x02") {
 			return topicInName
 		}

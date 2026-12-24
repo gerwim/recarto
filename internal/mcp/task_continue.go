@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/gerwim/recarto/internal/app"
@@ -75,4 +76,47 @@ func (v *passageView) continueCall(ctx context.Context, a *app.App, out *TaskCon
 		return []retrieval.Passage{chosen[0], body, tail[0]}
 	}
 	return chosen
+}
+
+// Use spare space for one complete operation called by the selected
+// source. Keep every independently selected byte, including memory, and
+// require room for both the implementation and the link.
+func (v *passageView) support(ctx context.Context, a *app.App, out *TaskContextOutput, chosen []retrieval.Passage, budget int) []retrieval.Passage {
+	shown := chosen[0]
+	root := v.pool.matches[shown.Index]
+	if root.source != rankedTask || root.hit.IsTest() || graph.IsTypeKind(root.hit.Kind) ||
+		root.hit.Ref() == "" || root.repo.fresh.State != graph.Fresh {
+		return chosen
+	}
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Millisecond)
+	defer cancel()
+	calls := v.pool.visibleCalls(ctx, shown)
+	i, site, ok := v.query.SupportingCall(shown, v.pool.sources[shown.Index], calls.sources)
+	if !ok || ctx.Err() != nil {
+		return chosen
+	}
+	match := calls.matches[i]
+	row, partial := taskLocations(ctx, a, []taskMatch{match})
+	if ctx.Err() != nil {
+		return chosen
+	}
+	d := calls.sources[i].Definition
+	body := retrieval.Passage{Text: d.Text, StartByte: d.StartByte, StartLine: d.StartLine, EndLine: d.StartLine + strings.Count(d.Text, "\n")}
+	plan := *out
+	plan.Calls = []TaskCall{passageCall(v.symbols[shown.Index], row[0], site)}
+	if v.cost(shown)+passageCost(passageRow(row[0], match.hit, body)) > plan.passageCapacity(budget) {
+		return chosen
+	}
+	if j := v.pool.indexOf(match); j >= 0 {
+		body.Index = j
+		v.pool.sources[j].Definition = d
+	} else {
+		body.Index = len(v.symbols)
+		v.symbols = append(v.symbols, row[0])
+		v.pool.matches = append(v.pool.matches, match)
+		v.pool.sources = append(v.pool.sources, calls.sources[i])
+	}
+	out.Calls = plan.Calls
+	out.Truncated = out.Truncated || partial || calls.partial
+	return []retrieval.Passage{shown, body}
 }

@@ -59,6 +59,9 @@ func parseSource(id, path string, src []byte, ranges []sitter.Range) (*sitter.Tr
 	if id == "rust" && tree.RootNode().HasError() {
 		return recoverRust(tree, src, ranges), id, nil
 	}
+	if (id == "c" || id == "cpp") && tree.RootNode().HasError() {
+		tree = recoverLoopMacro(tree, id, src, ranges)
+	}
 	if id == "kotlin" && tree.RootNode().HasError() {
 		recovered, err := recoverKotlin(tree, src, ranges)
 		return recovered, id, err

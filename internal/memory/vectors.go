@@ -9,13 +9,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gerwim/recarto/internal/embedding"
 	"github.com/gerwim/recarto/internal/memtext"
 	"github.com/gerwim/recarto/internal/store"
 )
 
 // Keep one immutable snapshot per engine. The bundled 256-dimensional
-// model uses at most 16 MiB of vector data here. Larger stores read the
-// remaining IDs from the same revision on each lookup.
+// model fits this many full vectors in 16 MiB. For larger sets, switch
+// to compact bounds within the same budget and read any uncached tail.
 const maxCachedVectors = 16 * 1024
 
 type vectorSnapshot struct {
@@ -23,17 +24,28 @@ type vectorSnapshot struct {
 	model    string
 	kind     Kind
 	vectors  map[string][]float32
+	bounds   vectorBounds
 	through  string // last cached ID, empty when the snapshot covers every vector
 }
 
-// A stable prefix lets SQLite seek past cached notes. Copy only the map
-// entries retained by the engine, sharing the immutable vector data.
-func (s *vectorSnapshot) retain(vectors map[string][]float32) {
+// A stable ID prefix lets SQLite seek past cached notes. Other models
+// and unexpected vector formats keep the original full-vector prefix.
+func (s *vectorSnapshot) retain(vectors map[string][]float32, compact bool) {
 	if len(vectors) <= maxCachedVectors {
 		s.vectors = vectors
 		return
 	}
 	ids := slices.Sorted(maps.Keys(vectors))
+	if compact {
+		prefix := ids[:min(len(ids), maxBoundedVectors)]
+		if bounds := buildVectorBounds(prefix, vectors); bounds != nil {
+			s.bounds = bounds
+			if len(prefix) < len(ids) {
+				s.through = prefix[len(prefix)-1]
+			}
+			return
+		}
+	}
 	s.through = ids[maxCachedVectors-1]
 	s.vectors = make(map[string][]float32, maxCachedVectors)
 	for _, id := range ids[:maxCachedVectors] {
@@ -60,52 +72,25 @@ func (v vectorSource) text() string {
 	return v.title + "\n" + v.body
 }
 
-func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]float32, error) {
-	return e.loadMemoryVectors(ctx, kind, true)
+// Only a bounded ranking can use a compact snapshot. Read-only operations
+// such as clustering neither warm the cache nor backfill missing embeddings.
+type vectorRequest struct {
+	persist bool
+	query   []float32
+	limit   int
+	lexical []LexResult
 }
 
 // Read the revision and any uncached rows in a single snapshot. Release
 // the transaction before embedding or backfilling. A concurrent edit then
 // prevents reuse of these vectors on the next lookup.
-func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool) (map[string][]float32, error) {
+func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, request vectorRequest) (map[string][]float32, error) {
 	next := vectorSnapshot{model: e.emb.ID(), kind: kind}
-	var cached *vectorSnapshot
-	var batch *vectorBatch
-	err := e.st.ReadTx(ctx, func(db store.Conn) error {
-		if persist {
-			err := db.QueryRowContext(ctx, `SELECT revision FROM memory_vector_state WHERE id=1`).Scan(&next.revision)
-			if err != nil {
-				return err
-			}
-			if s := e.vectors.Load(); s != nil && s.revision == next.revision && s.kind == kind && s.model == next.model {
-				cached = s
-				if s.through == "" {
-					return nil
-				}
-			}
-		}
-		after := ""
-		if cached != nil {
-			after = cached.through
-		}
-		var err error
-		batch, err = scanVectors(ctx, db, kind, next.model, after)
-		return err
-	})
+	batch, reused, err := e.vectorRows(ctx, &next, request)
 	if err != nil {
 		return nil, err
 	}
-	if batch == nil {
-		return cached.vectors, nil
-	}
 	vectors, stale := batch.ready, batch.stale
-	if cached != nil {
-		// Never append a request's tail to a shared snapshot.
-		combined := make(map[string][]float32, len(vectors)+len(cached.vectors))
-		maps.Copy(combined, cached.vectors)
-		maps.Copy(combined, vectors)
-		vectors = combined
-	}
 	for _, item := range stale {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -114,7 +99,7 @@ func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool)
 			vectors[item.id] = vec
 		}
 	}
-	if !persist {
+	if !request.persist {
 		return vectors, nil
 	}
 	if len(stale) > 0 {
@@ -124,11 +109,66 @@ func (e *Engine) loadMemoryVectors(ctx context.Context, kind Kind, persist bool)
 			return vectors, nil
 		}
 	}
-	if cached == nil {
-		next.retain(vectors)
+	if !reused {
+		next.retain(vectors, e.emb == embedding.Default())
 		e.vectors.Store(&next)
 	}
 	return vectors, nil
+}
+
+// The second result reports whether an existing snapshot still covers
+// these rows. Only an uncached read needs to publish a new snapshot.
+func (e *Engine) vectorRows(ctx context.Context, next *vectorSnapshot, request vectorRequest) (*vectorBatch, bool, error) {
+	// Screen the immutable snapshot outside SQLite. Check its revision
+	// before using any of the results, in the same transaction as the tail.
+	var cached *vectorSnapshot
+	if request.persist {
+		if s := e.vectors.Load(); s != nil && s.kind == next.kind && s.model == next.model {
+			cached = s
+		}
+	}
+	var candidates []string
+	if cached != nil && cached.bounds != nil {
+		candidates = cached.bounds.candidates(ctx, request)
+	}
+	var prefix map[string][]float32
+	var batch *vectorBatch
+	err := e.st.ReadTx(ctx, func(db store.Conn) error {
+		if request.persist {
+			err := db.QueryRowContext(ctx, `SELECT revision FROM memory_vector_state WHERE id=1`).Scan(&next.revision)
+			if err != nil {
+				return err
+			}
+			if cached != nil && cached.revision != next.revision {
+				cached = nil
+			}
+		}
+		var err error
+		after := ""
+		if cached != nil {
+			prefix, err = cached.readPrefix(ctx, db, candidates)
+			if err != nil {
+				return err
+			}
+			if prefix != nil {
+				after = cached.through
+				if after == "" {
+					return nil
+				}
+			}
+		}
+		batch, err = scanVectors(ctx, db, next.kind, next.model, after)
+		return err
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if batch == nil {
+		return &vectorBatch{ready: prefix}, true, nil
+	}
+	// The batch is private to this request. Leave the shared prefix immutable.
+	maps.Copy(batch.ready, prefix)
+	return batch, cached != nil, nil
 }
 
 // Load title and body only when the stored vector cannot be reused. A

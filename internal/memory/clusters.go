@@ -95,7 +95,7 @@ func (e *Engine) loadClusterVectors(ctx context.Context, semEnabled bool) (map[s
 	if !semEnabled {
 		return nil, nil, nil
 	}
-	vecs, err := e.loadMemoryVectors(ctx, "", false)
+	vecs, err := e.loadMemoryVectors(ctx, "", vectorRequest{})
 	if err != nil {
 		return nil, nil, err
 	}

@@ -3,11 +3,7 @@ package graph
 import "cmp"
 
 func (n *overviewNode) operation() bool {
-	switch n.result.Kind {
-	case "function", "method", "constructor":
-		return true
-	}
-	return false
+	return isOperationKind(n.result.Kind)
 }
 
 // A type named after the whole topic is the strongest anchor.

@@ -68,3 +68,36 @@ func rate(n int) int {
 		}
 	}
 }
+
+func TestRankedTaskCanIncludeTheRuleBehindAVisibleCall(t *testing.T) {
+	const lead = "func ReadMessageEnvelope() bool { return inspect(messageEnvelope) }"
+	const helper = "func inspect(msg any) bool { return !expired && tickets }"
+	a := passageApp(t, map[string]string{
+		"envelope.go": "package delivery\n" + lead + "\n",
+		"rules.go":    "package delivery\n" + helper + "\n",
+	})
+	ask := func(question, mode string, budget int) TaskContextOutput {
+		t.Helper()
+		got, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: question, Evidence: mode, TokenBudget: budget})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkBudget(t, got, got.BudgetUsed, budget)
+		return got
+	}
+	const q = "When we read a message envelope, are expired tickets allowed?"
+	for _, mode := range []string{"passages_v1", "auto_v1"} {
+		got := ask(q, mode, 550)
+		if len(got.Symbols) < 2 || got.Symbols[0].Snippet != lead || got.Symbols[1].Snippet != helper || len(got.Calls) != 1 || got.Calls[0].Caller != "ReadMessageEnvelope" || got.Calls[0].Callee != "inspect" || got.Calls[0].Line != 2 {
+			t.Fatalf("%s: expected both full bodies and the call site: %+v", mode, got)
+		}
+		small := ask(q, mode, 100)
+		if len(small.Calls) != 0 || len(small.Symbols) == 0 || small.Symbols[0].Snippet != lead {
+			t.Fatalf("helper displaced the original answer: %+v", small)
+		}
+		scoped := ask(q+" Only in envelope.go.", mode, 550)
+		if len(scoped.Symbols) != 1 || scoped.Symbols[0].Path != "envelope.go" || len(scoped.Calls) != 0 {
+			t.Fatalf("left explicit file scope: %+v", scoped)
+		}
+	}
+}

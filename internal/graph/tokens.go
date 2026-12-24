@@ -29,6 +29,11 @@ func ftsText(s string) string {
 		for _, c := range terms.Camel(f) {
 			add(c)
 		}
+		if possibleNumber([]byte(f)) {
+			for _, term := range terms.IndexWords(f) {
+				add(term)
+			}
+		}
 	}
 	return strings.Join(parts, " ")
 }

@@ -7,7 +7,7 @@ import (
 	"github.com/gerwim/recarto/internal/parse"
 )
 
-func TestBehaviorShowsImplementationForDocumentedOverload(t *testing.T) {
+func TestQuestionsShowImplementationForDocumentedOverload(t *testing.T) {
 	const code = `// Calculates shipping price from weight and distance.
 export function shippingPrice(weight: number, distance: number): number;
 export function shippingPrice(a: number, b: number) {
@@ -17,13 +17,18 @@ export function shippingPrice(a: number, b: number) {
 	e, wt := indexedWorktree(t, map[string][]byte{"cost.ts": []byte(code)})
 	for _, mode := range []string{"0", "fast", "1"} {
 		t.Setenv("RECARTO_SEMANTIC", mode)
-		rs, err := e.Search(t.Context(), wt, "How does shipping price use weight and distance?", "", "", 5)
-		if err != nil || len(rs) != 1 || rs[0].Line != 3 {
-			t.Fatalf("mode %s: got %+v, %v", mode, rs, err)
-		}
-		defs, _, err := e.ReadEvidence(t.Context(), wt, rs, MaxEvidenceBytes)
-		if err != nil || !strings.Contains(defs[rs[0].Ref()].Text, "return a * b") {
-			t.Fatalf("mode %s: missing body: %v, %v", mode, defs, err)
+		for _, query := range []string{
+			"How does shipping price use weight and distance?",
+			"What happens to the shipping price when the distance and weight both double?",
+		} {
+			rs, err := e.Search(t.Context(), wt, query, "", "", 5)
+			if err != nil || len(rs) != 1 || rs[0].Line != 3 {
+				t.Fatalf("mode %s: got %+v, %v", mode, rs, err)
+			}
+			defs, _, err := e.ReadEvidence(t.Context(), wt, rs, MaxEvidenceBytes)
+			if err != nil || !strings.Contains(defs[rs[0].Ref()].Text, "return a * b") {
+				t.Fatalf("mode %s: missing body: %v, %v", mode, defs, err)
+			}
 		}
 	}
 	// Exact navigation must still expose the separate overloads.
@@ -170,5 +175,55 @@ func TestBehaviorMultipleFormsOfAnAction(t *testing.T) {
 		if got != tc.matches || all != tc.complete {
 			t.Errorf("%s matched %b (complete %v), want %b (complete %v)", tc.name, got, all, tc.matches, tc.complete)
 		}
+	}
+}
+
+func TestLocalBodiesRequireASingleCompatibleDefinition(t *testing.T) {
+	r := SearchResult{NodeID: "signature", Path: "lib", Name: "emit", QualifiedName: "Queue.emit", Kind: "method", Language: "ts", Score: 9}
+	b := r
+	b.NodeID, b.Score, b.form, b.Line = "implementation", 2, parse.BodyCompound, 12
+	for _, tc := range []struct {
+		name   string
+		change func(*SearchResult)
+		want   bool
+	}{
+		{"same operation", func(*SearchResult) {}, true},
+		{"other file", func(x *SearchResult) { x.Path = "elsewhere" }, false},
+		{"other owner", func(x *SearchResult) { x.QualifiedName = "Writer.emit" }, false},
+		{"changed file", func(x *SearchResult) { x.fileHash = "different" }, false},
+		{"other kind", func(x *SearchResult) { x.Kind = "function" }, false},
+		{"other language", func(x *SearchResult) { x.Language = "go" }, false},
+		{"test", func(x *SearchResult) { x.isTest = true }, false},
+		{"another declaration", func(x *SearchResult) { x.form = parse.BodyUnknown }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := b
+			tc.change(&h)
+			in := []conceptHit{{result: r}, {result: h}}
+			out := []SearchResult{r}
+			preferLocalBodies(in, out)
+			want := r
+			if tc.want {
+				want = b
+				want.Score = r.Score
+			}
+			if out[0] != want || in[1].result.Score != b.Score {
+				t.Fatalf("got %+v, candidate %+v", out, in[1])
+			}
+		})
+	}
+	other := b
+	other.NodeID = "other"
+	out := []SearchResult{r}
+	preferLocalBodies([]conceptHit{{result: r}, {result: b}, {result: other}}, out)
+	if out[0] != r {
+		t.Fatalf("selected ambiguous overload: %+v", out)
+	}
+	explicit := r
+	explicit.origin = explicitMatch
+	out = []SearchResult{explicit}
+	preferLocalBodies([]conceptHit{{result: r}, {result: b}}, out)
+	if out[0] != explicit {
+		t.Fatalf("substituted an explicit match: %+v", out)
 	}
 }

@@ -268,3 +268,33 @@ func TestTypedAndWrappedDeclarationsIncludeTheActualStatements(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedTextOmitsSyntaxButKeepsSourceChecks(t *testing.T) {
+	const file = "worker.go"
+	code := "package work\n// Load reads a setting.\nfunc Load() string { return read(\"WORK_MODE\") }\n" +
+		"func Private() string { return \"ghp_" + strings.Repeat("x", 36) + "\" }\n"
+	e, wt := indexedWorktree(t, map[string][]byte{file: []byte(code)})
+	hits, err := e.SymbolsNamed(t.Context(), wt, []string{"Load", "Private"}, 4)
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("definitions: %v %v", hits, err)
+	}
+	full, cost, err := e.ReadEvidence(t.Context(), wt, hits, MaxEvidenceBytes)
+	if err != nil || len(full) != 1 {
+		t.Fatalf("full results: %d %v", len(full), err)
+	}
+	text, spent, err := e.readEvidence(t.Context(), wt, hits, MaxEvidenceBytes, verifiedText)
+	if err != nil || len(text) != 1 || spent != cost {
+		t.Fatalf("body results: %d at %d bytes: %v", len(text), spent, err)
+	}
+	for k, f := range full {
+		d := text[k]
+		if len(f.Statements) == 0 || f.Documentation == "" || d.Text != f.Text || d.StartByte != f.StartByte || d.StartLine != f.StartLine ||
+			len(d.Statements) > 0 || d.Documentation != "" || !strings.Contains(d.Text, "WORK_MODE") {
+			t.Error("text-only lookup must preserve identity and omit syntax")
+		}
+	}
+	writeFile(t, wt, file, code+"// modified")
+	if got, _, err := e.readEvidence(t.Context(), wt, hits, MaxEvidenceBytes, verifiedText); err != nil || len(got) != 0 {
+		t.Errorf("changed file: %d %v", len(got), err)
+	}
+}

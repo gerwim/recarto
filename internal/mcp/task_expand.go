@@ -29,7 +29,9 @@ type passagePool struct {
 
 func (p *passagePool) add(m taskMatch, origin retrieval.Origin) int {
 	p.matches = append(p.matches, m)
-	p.sources = append(p.sources, retrieval.Candidate{Origin: origin, Name: m.hit.Name})
+	p.sources = append(p.sources, retrieval.Candidate{
+		Origin: origin, Name: m.hit.Name, QualifiedName: m.hit.QualifiedName,
+	})
 	return len(p.sources) - 1
 }
 
@@ -66,6 +68,10 @@ func passageSeeds(matches []taskMatch) passagePool {
 		}
 		c.ToLead = m.hit.CallSitesTo(lead.hit)
 		c.FromLead = lead.hit.CallSitesTo(m.hit)
+		if c.Origin == retrieval.Ranked && len(c.ToLead)+len(c.FromLead) == 0 &&
+			m.hit.BehaviorMatch() && !m.hit.IsTest() && !lead.hit.IsTest() {
+			c.Origin = retrieval.Alternative
+		}
 	}
 	return pool
 }
@@ -92,7 +98,20 @@ func (p *passagePool) expand(ctx context.Context, mode expansion, clues graph.Ta
 	wt := rc.Git.Worktree
 	sites, more, err := rc.Graph.CalleeSites(ctx, wt, hit, 8)
 	p.partial = more || err != nil
-	seen := map[string]int{hit.Ref(): 0}
+	p.addCallees(root, sites)
+	if mode != callsOrMembers || len(sites) != 0 || p.partial || hit.Name == hit.QualifiedName {
+		return
+	}
+	peers, more, err := rc.Graph.RelatedMembers(ctx, wt, hit, residual, 5)
+	p.partial = more || err != nil
+	for _, h := range peers {
+		p.add(taskMatch{repo: root.repo, hit: h}, retrieval.Member)
+	}
+}
+
+// Group separate call expressions by the same versioned definition.
+func (p *passagePool) addCallees(root taskMatch, sites []graph.CalleeSite) {
+	seen := map[string]int{}
 	for _, s := range sites {
 		if len(s.Targets) != 1 {
 			// Don't let an unresolved choice of platform or overload turn
@@ -102,7 +121,7 @@ func (p *passagePool) expand(ctx context.Context, mode expansion, clues graph.Ta
 		}
 		target := s.Targets[0]
 		h := target.Definition
-		if h.Ref() == "" || h.IsTest() || graph.IsTypeKind(h.Kind) {
+		if h.Ref() == root.hit.Ref() || h.Ref() == "" || h.IsTest() || graph.IsTypeKind(h.Kind) {
 			continue
 		}
 		i, found := seen[h.Ref()]
@@ -110,18 +129,8 @@ func (p *passagePool) expand(ctx context.Context, mode expansion, clues graph.Ta
 			i = p.add(taskMatch{repo: root.repo, hit: h}, retrieval.Callee)
 			seen[h.Ref()] = i
 		}
-		if i != 0 {
-			c := &p.sources[i]
-			c.FromLead = append(c.FromLead, retrieval.Call{Line: s.Line, StartByte: s.StartByte, Confidence: target.Confidence})
-		}
-	}
-	if mode != callsOrMembers || len(sites) != 0 || p.partial || hit.Name == hit.QualifiedName {
-		return
-	}
-	peers, more, err := rc.Graph.RelatedMembers(ctx, wt, hit, residual, 5)
-	p.partial = more || err != nil
-	for _, h := range peers {
-		p.add(taskMatch{repo: root.repo, hit: h}, retrieval.Member)
+		c := &p.sources[i]
+		c.FromLead = append(c.FromLead, retrieval.Call{Line: s.Line, StartByte: s.StartByte, Confidence: target.Confidence})
 	}
 }
 
@@ -147,8 +156,8 @@ func (p *passagePool) read(ctx context.Context) error {
 	}
 	for _, rc := range repos {
 		var hits []graph.SearchResult
-		for _, m := range p.matches {
-			if m.repo.rc == rc {
+		for i, m := range p.matches {
+			if m.repo.rc == rc && p.sources[i].Definition.Text == "" {
 				hits = append(hits, m.hit)
 			}
 		}
@@ -162,12 +171,48 @@ func (p *passagePool) read(ctx context.Context) error {
 		}
 		p.spent += spent
 		for i, m := range p.matches {
-			if m.repo.rc == rc {
+			if m.repo.rc == rc && p.sources[i].Definition.Text == "" {
 				p.sources[i].Definition = defs[m.hit.Ref()]
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+// A body read for the original page is also valid for an outgoing
+// call only under the same repository and versioned reference.
+func (p passagePool) indexOf(m taskMatch) int {
+	ref := m.hit.Ref()
+	return slices.IndexFunc(p.matches, func(other taskMatch) bool {
+		return m.repo.rc == other.repo.rc && ref != "" && other.hit.Ref() == ref
+	})
+}
+
+// Look up one bounded set of direct calls in the selected passage.
+// Reuse bodies from the initial ranking. Charge new reads to the
+// remaining evidence budget for this request.
+func (p passagePool) visibleCalls(ctx context.Context, shown retrieval.Passage) passagePool {
+	root := p.matches[shown.Index]
+	rc := root.repo.rc
+	sites, more, err := rc.Graph.CalleeSites(ctx, rc.Git.Worktree, root.hit, 8)
+	if err != nil || more {
+		return passagePool{}
+	}
+	sites = slices.DeleteFunc(sites, func(site graph.CalleeSite) bool {
+		return !shown.Contains(retrieval.Call{Line: site.Line, StartByte: site.StartByte})
+	})
+	calls := passagePool{spent: p.spent}
+	calls.addCallees(root, sites)
+	for i, m := range calls.matches {
+		if j := p.indexOf(m); j >= 0 {
+			calls.sources[i].Origin = retrieval.Ranked
+			calls.sources[i].Definition = p.sources[j].Definition
+		}
+	}
+	if err := calls.read(ctx); err != nil {
+		return passagePool{}
+	}
+	return calls
 }
 
 // memorySubjects decouples recall from the ranked shortlist. Include all

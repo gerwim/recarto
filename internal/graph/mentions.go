@@ -46,15 +46,31 @@ func ParseTaskRequest(req terms.Request) TaskHints {
 	h.topicName = h.topicMention(text)
 	if h.ExcludeTests {
 		h.WantsTests = false
+	} else if len(h.Names) > 0 && h.Direction == "" && !h.TypeQuestion() && intentOf(text) == testSearch {
+		// A question about tests covering a named subject need not ask for
+		// a direct call or a definition. Keep the tests in task evidence.
+		h.WantsTests = true
 	}
 	return h
 }
 
 var processQuestion = regexp.MustCompile(`(?i)` + terms.RequestLead + `(?:how|where|what|when|which|why)\s+`)
+var howQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `how\s+`)
+
+func (h TaskHints) unscoped(intent searchIntent) bool {
+	return intent == implementationSearch && len(h.Files) == 0 && !h.Definition && !h.TypeQuestion() &&
+		h.Direction == "" && !h.WantsTests
+}
 
 func (h TaskHints) process(text string, intent searchIntent) bool {
-	return intent == implementationSearch && len(h.Files) == 0 && !h.Definition && !h.TypeQuestion() &&
-		h.Direction == "" && !h.WantsTests && processQuestion.MatchString(text)
+	return h.unscoped(intent) && processQuestion.MatchString(text)
+}
+
+// AllowsSuggestions keeps possible spellings supplied by an agent
+// separate from an explicit subject, relation, or test request.
+func (h TaskHints) AllowsSuggestions(text string) bool {
+	return (len(h.Names) == 0 || h.topicName) && len(strings.Fields(text)) > 1 &&
+		h.unscoped(intentOf(text))
 }
 
 // A product or protocol name can look like an identifier. In an
@@ -74,7 +90,7 @@ func (h TaskHints) topicMention(text string) bool {
 		}
 	}
 	n := 0
-	for _, word := range searchWords(strings.ReplaceAll(text, name, " "), 24) {
+	for _, word := range queryWords(strings.ReplaceAll(text, name, " "), 24) {
 		if !graphFiller(word) {
 			n++
 		}

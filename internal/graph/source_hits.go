@@ -5,22 +5,20 @@ import (
 	"database/sql"
 	"encoding/json"
 	"slices"
-	"strings"
 
-	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/store"
-	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Read the file hashes and declaration extents in one snapshot. Release
 // the database before consulting Git or reading any source bytes.
-func (e *Engine) sourceHits(ctx context.Context, wt, lang string, q conceptQuery, minimum int) ([]conceptHit, error) {
+func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang string, ranking sourceRanking) ([]conceptHit, error) {
+	wt := checkout.worktree
 	var files []sourceCandidate
 	var paths []string
 	var byFile map[string][]conceptHit
 	err := e.st.ReadTx(ctx, func(c store.Conn) error {
 		var err error
-		files, err = q.sourceFiles(ctx, c, wt, lang)
+		files, err = ranking.lexical.query.sourceFiles(ctx, c, wt, lang)
 		if err != nil || len(files) == 0 {
 			return err
 		}
@@ -34,33 +32,10 @@ func (e *Engine) sourceHits(ctx context.Context, wt, lang string, q conceptQuery
 		return nil, err
 	}
 
-	// This is an optional expansion. If the current checkout can't be
-	// verified, keep just the declaration results.
-	listed, err := liveGitPaths(ctx, wt, paths...)
-	if err != nil {
-		return nil, ctx.Err()
-	}
-	root, err := openWorktree(wt)
-	if err != nil {
-		return nil, ctx.Err()
-	}
-	defer root.Close()
-	reader := evidenceReader{root: root, remaining: MaxEvidenceBytes}
 	// Nested declarations can overlap. Bound work separately from file IO.
 	remaining := 2 * MaxEvidenceBytes
-	ranker := newConceptRanker(q, nil)
 	var hits []conceptHit
-	for _, file := range files {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if len(byFile[file.path]) == 0 || listed != nil && !listed[file.path] {
-			continue
-		}
-		src, ok := reader.read(file.path, file.hash)
-		if !ok {
-			continue
-		}
+	err = checkout.scan(ctx, files, func(file sourceCandidate, src []byte) {
 		location := locationTerms(file.path)
 		for _, h := range byFile[file.path] {
 			if h.start >= h.end || h.end > uint(len(src)) || h.end-h.start > uint(min(maxEvidenceBody, remaining)) {
@@ -69,53 +44,41 @@ func (e *Engine) sourceHits(ctx context.Context, wt, lang string, q conceptQuery
 			remaining -= int(h.end - h.start)
 			h.location = location
 			h.result.fileHash = file.hash
-			if ranker.scoreSource(&h, src[h.start:h.end], minimum) {
+			fileScore := file.score / files[0].score
+			match := ranking.score(&h, src[h.start:h.end], fileScore)
+			if match.direct {
 				hits = append(hits, h)
 			}
+			if ranking.passages != nil && match.words != 0 {
+				ranking.passages.consider(h, src, fileScore, match)
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ranking.passages != nil {
+		hits, err = ranking.passages.rank(ctx, ranking.semantic, hits)
+		if err != nil {
+			return nil, err
 		}
 	}
 	slices.SortStableFunc(hits, func(a, b conceptHit) int { return compareConcepts(&a, &b) })
-	return hits[:min(questionWindow, len(hits))], ctx.Err()
-}
-
-// One matching word in an unrelated file doesn't establish a subject.
-// A single-statement wrapper also needs a match beyond its own name.
-func (r *conceptRanker) scoreSource(h *conceptHit, src []byte, minimum int) bool {
-	body := r.matchSource(src)
-	if body == 0 {
-		return false
-	}
-	b := r.describe(h)
-	if h.result.form == parse.BodySimple && body&^b.name == 0 {
-		return false
-	}
-	covered := (body | b.scope).count()
-	if covered < minimum || b.scope == 0 && body.count() < 3 {
-		return false
-	}
-	h.behavior = b
-	// Favour coverage first, with extra credit for direct mentions
-	// in the operation and in its name. Repetitions get no bonus.
-	score := float64(covered) + .45*float64(body.count()) + .4*float64(b.name.count())
-	if h.result.form == parse.BodyCompound {
-		score *= 1.25
-	}
-	h.result.Score = score
-	return true
-}
-
-func (r *conceptRanker) matchSource(src []byte) topicWords {
-	var matched topicWords
-	for _, word := range terms.Words(string(src)) {
-		if len(word) < 2 || len(word) > 64 {
-			continue
-		}
-		word = strings.ToLower(terms.SingularAcronym(word))
-		if !graphFiller(word) {
-			matched |= r.matching([]string{word})
+	// Overloads must not fill the short window before different
+	// locations have a chance to enter rank fusion.
+	seen := make(map[string]bool)
+	kept := hits[:0]
+	for i := range hits {
+		k := navigationKey(hits[i].result)
+		if !seen[k] {
+			seen[k] = true
+			kept = append(kept, hits[i])
+			if len(kept) == questionWindow {
+				break
+			}
 		}
 	}
-	return matched
+	return kept, ctx.Err()
 }
 
 // Interleave files by declaration order. Large files cannot consume

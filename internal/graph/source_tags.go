@@ -68,7 +68,7 @@ func sourceTags(path string, src []byte) string {
 	// Tests and fixtures remain searchable for exact literals above.
 	if !isTestPath(path) && !isFixturePath(path) {
 		for _, raw := range []string{path, string(src)} {
-			for _, w := range terms.Words(raw) {
+			for _, w := range terms.IndexWords(raw) {
 				if len(w) < 2 || len(w) > 64 {
 					continue
 				}

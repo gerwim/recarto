@@ -139,7 +139,10 @@ func classifySentence(s string) sentenceRole {
 	if content == 0 {
 		return framing
 	}
-	if questionWord(first) {
+	// A yes/no question can supply the subject of a follow-up.
+	// Require two content words before a question mark can promote
+	// a sentence that otherwise looks like a request for help.
+	if questionWord(first) || content >= 2 && strings.HasSuffix(s, "?") {
 		if content+guidance >= 2 {
 			return question
 		}

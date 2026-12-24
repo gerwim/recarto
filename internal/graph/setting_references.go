@@ -32,8 +32,7 @@ func (e *Engine) SettingReferences(ctx context.Context, wt string, settings []co
 		if (r.IsTest() && !tests) || (!r.IsTest() && !readers) {
 			continue
 		}
-		switch r.Kind {
-		case "function", "method", "constructor":
+		if isOperationKind(r.Kind) {
 			candidates = append(candidates, r)
 			if !slices.Contains(paths, r.Path) {
 				paths = append(paths, r.Path)
@@ -53,7 +52,7 @@ func (e *Engine) SettingReferences(ctx context.Context, wt string, settings []co
 	if listed != nil {
 		candidates = slices.DeleteFunc(candidates, func(r SearchResult) bool { return !listed[r.Path] })
 	}
-	bodies, _, err := e.ReadEvidence(ctx, wt, candidates, MaxEvidenceBytes)
+	bodies, _, err := e.readEvidence(ctx, wt, candidates, MaxEvidenceBytes, verifiedText)
 	if err != nil {
 		return nil, err
 	}

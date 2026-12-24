@@ -44,7 +44,7 @@ func isTestPath(p string) bool {
 	}
 	base := path.Base(p)
 	if (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) || base == "conftest.py" || base == "tests.py" ||
-		base == "test.cs" || base == "tests.cs" || base == "runtests.jl" {
+		base == "test.cs" || base == "tests.cs" || base == "tests.rs" || base == "runtests.jl" {
 		return true
 	}
 	return slices.ContainsFunc(testFileSuffixes, func(suf string) bool {

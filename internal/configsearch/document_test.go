@@ -67,3 +67,31 @@ func TestDoNotInterpretDataOrReferencesAsDeclarations(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateContainersCannotExposeOrdinaryChildNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+	}{
+		{"build.props", `<Project>
+<Credentials><Group><Region>private</Region></Group></Credentials>
+<PropertyGroup Label="api_keys"><Region>private</Region></PropertyGroup>
+<Region>public</Region>
+</Project>`},
+		{"pyproject.toml", `[credentials]
+dependencies = ["private==42"]
+[project]
+region = "public"`},
+		{"app.yml", `store: &credentials
+  region: private
+location: !vault private
+name: &auth_token private
+region: public`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, ok := parse(tc.name, []byte(tc.input))
+			if !ok || len(rows) != 1 || !strings.EqualFold(rows[0].key, "region") || !strings.Contains(rows[0].text, "public") {
+				t.Fatalf("want only the public sibling, got %d declarations, parsed=%v", len(rows), ok)
+			}
+		})
+	}
+}

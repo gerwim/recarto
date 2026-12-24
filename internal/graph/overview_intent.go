@@ -53,7 +53,7 @@ func (q conceptQuery) overviewTerms(worktree string) []string {
 		if strings.HasPrefix(topic, "i ") || strings.ContainsAny(topic, "?!.,:;/") || testsCue.MatchString(topic) {
 			return nil
 		}
-		words := searchWords(topic, 5)
+		words := queryWords(topic, 5)
 		if len(words) == 0 || len(words) > 4 || slices.ContainsFunc(words, func(w string) bool {
 			// A noun can be part of a feature name, as in "code review".
 			return w != "code" && w != "tool" && graphFiller(w)
@@ -74,10 +74,10 @@ func (q conceptQuery) overviewPlan(worktree string, explicit bool) (conceptQuery
 		topic := q.text
 		if len(q.hints.Names) == 0 {
 			// Treat acronym plurals as prose. Keep mixed-case identifiers
-			// intact until searchWords can split their components.
+			// intact until queryWords can split their components.
 			topic = strings.ToLower(topic)
 		}
-		words = searchWords(topic, maxConceptTerms)
+		words = queryWords(topic, maxConceptTerms)
 	}
 	if len(words) == 0 {
 		return conceptQuery{}, false

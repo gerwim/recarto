@@ -26,9 +26,16 @@ func (e *Engine) SetEmbedder(emb Embedder) {
 // SemanticEnabled reports whether local semantic embeddings are active on e.
 func (e *Engine) SemanticEnabled() bool { return e.emb != nil }
 
+// Keep a reference to each shortlisted vector so that a borderline
+// result can be checked without reloading the note or the full snapshot.
+type semanticEvidence struct {
+	cosine float64
+	vector []float32
+}
+
 type semanticHits struct {
-	ranked []string
-	cos    map[string]float64
+	ranked  []string
+	matches map[string]semanticEvidence
 }
 
 func (e *Engine) semanticArm(ctx context.Context, q RecallQuery, n int, lex []LexResult) *semanticHits {
@@ -39,7 +46,9 @@ func (e *Engine) semanticArm(ctx context.Context, q RecallQuery, n int, lex []Le
 	if qv == nil {
 		return nil
 	}
-	vecs, err := e.memoryVectors(ctx, q.Kind)
+	vecs, err := e.loadMemoryVectors(ctx, q.Kind, vectorRequest{
+		persist: true, query: qv, limit: n, lexical: lex,
+	})
 	if err != nil {
 		return nil
 	}
@@ -73,6 +82,20 @@ func (h *vectorHeap) Pop() any {
 	return v
 }
 
+// Keep the best k matches. Screening uses the same heap with conservative
+// lower bounds, then the final ranking uses the original dot products.
+func (h *vectorHeap) offer(hit vectorMatch, k int) {
+	if len(*h) < k {
+		*h = append(*h, hit)
+		if len(*h) == k {
+			heap.Init(h)
+		}
+	} else if compareVectorMatch(hit, (*h)[0]) < 0 {
+		(*h)[0] = hit
+		heap.Fix(h, 0)
+	}
+}
+
 func rankSemantic(query []float32, vectors map[string][]float32, limit int, lex []LexResult) *semanticHits {
 	k := min(limit, len(vectors))
 	if limit < 0 {
@@ -83,29 +106,23 @@ func rankSemantic(query []float32, vectors map[string][]float32, limit int, lex 
 		if k == 0 || len(v) != len(query) {
 			continue
 		}
-		hit := vectorMatch{id, dotProduct(query, v)}
-		if len(best) < k {
-			best = append(best, hit)
-			if len(best) == k && k < len(vectors) {
-				heap.Init(&best)
-			}
-		} else if compareVectorMatch(hit, best[0]) < 0 {
-			best[0] = hit
-			heap.Fix(&best, 0)
-		}
+		best.offer(vectorMatch{id, dotProduct(query, v)}, k)
 	}
 	slices.SortFunc(best, compareVectorMatch)
-	hits := &semanticHits{ranked: make([]string, len(best)), cos: make(map[string]float64, len(best)+len(lex))}
+	hits := &semanticHits{
+		ranked:  make([]string, len(best)),
+		matches: make(map[string]semanticEvidence, len(best)+len(lex)),
+	}
 	for i, hit := range best {
 		hits.ranked[i] = hit.id
-		hits.cos[hit.id] = hit.score
+		hits.matches[hit.id] = semanticEvidence{cosine: hit.score, vector: vectors[hit.id]}
 	}
 	// The relevance floor also tests lexical candidates outside the
 	// semantic shortlist. Retain their scores without ranking them twice.
 	for _, match := range lex {
-		if _, ok := hits.cos[match.ID]; !ok {
+		if _, ok := hits.matches[match.ID]; !ok {
 			if v := vectors[match.ID]; len(v) == len(query) {
-				hits.cos[match.ID] = dotProduct(query, v)
+				hits.matches[match.ID] = semanticEvidence{cosine: dotProduct(query, v), vector: v}
 			}
 		}
 	}

@@ -11,7 +11,10 @@ import (
 	"github.com/gerwim/recarto/internal/embedding/minilm"
 )
 
-const questionWindow = 12
+const (
+	questionWindow = 12
+	questionPage   = 5 // default number of locations in task context
+)
 
 // Use the same order during shortlisting and after reranking. A score
 // improvement cannot move generated code ahead of handwritten results.
@@ -38,7 +41,7 @@ func (e *Engine) rankQuestion(ctx context.Context, q conceptQuery, ranked []*con
 		return nil
 	}
 	top := ranked[:min(questionWindow, len(ranked))]
-	query, docs := e.descriptions.encode(ctx, model, q.text, top)
+	query, docs := e.descriptions.encode(ctx, model, q.text, top, questionDocument)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -60,7 +63,7 @@ type encodedDescription struct {
 	vector []float32
 }
 
-func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prompt string, hits []*conceptHit) ([]float32, [][]float32) {
+func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prompt string, hits []*conceptHit, document func(*conceptHit) string) ([]float32, [][]float32) {
 	type missing struct {
 		index int
 		key   [sha256.Size]byte
@@ -69,7 +72,7 @@ func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prom
 	inputs := []string{prompt}
 	var pending []missing
 	for i, h := range hits {
-		text := questionDocument(h)
+		text := document(h)
 		key := sha256.Sum256([]byte(text))
 		if cached := c[key[0]].Load(); cached != nil && cached.key == key {
 			docs[i] = cached.vector

@@ -85,3 +85,44 @@ func TestIdentifierChain(t *testing.T) {
 		}
 	}
 }
+
+func TestNumberedSearchTerms(t *testing.T) {
+	for _, tt := range []struct {
+		text         string
+		query, index []string
+	}{
+		{"parseIPv4Header/IPv6.Unmarshal", []string{"parse", "IPv4", "Header", "IPv6", "Unmarshal"}, []string{"parse", "IPv", "IPv4", "Header", "IPv", "IPv6", "Unmarshal"}},
+		{"x86_64/foo_u32.go", []string{"x86", "64", "foo", "u32", "go"}, nil},
+		{"loadS3Bucket(S3Client)", []string{"load", "S3", "Bucket", "S3", "Client"}, nil},
+		{"OAuth2Server HTTP2Client", []string{"OAuth2", "Server", "HTTP2", "Client"}, []string{"OAuth", "OAuth2", "Server", "HTTP", "HTTP2", "Client"}},
+		{"render3DModel enable2FA", []string{"render", "3D", "Model", "enable", "2FA"}, nil},
+		{"K8s 3DModel i18n 2FA P2P", []string{"K8s", "3D", "Model", "i18n", "2FA", "P2P"}, nil},
+		{"HTTPServer 404.18 URL IDs", []string{"HTTP", "Server", "404", "18", "URL", "IDs"}, nil},
+		{"🦀 caféV2V2Client", []string{"café", "V2", "V2", "Client"}, nil},
+	} {
+		check := func(iter func(func(int, string) bool), want []string) {
+			t.Helper()
+			var got []string
+			for i, w := range iter {
+				if tt.text[i:i+len(w)] != w {
+					t.Errorf("%q at %d in %q", w, i, tt.text)
+				}
+				got = append(got, w)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%q got %q want %q", tt.text, got, want)
+			}
+		}
+		check(CodeWords(tt.text), tt.query)
+		if tt.index == nil {
+			tt.index = tt.query
+		}
+		check(IndexWords(tt.text), tt.index)
+	}
+	for i, w := range IndexWords("UTF8Parser") {
+		if i != 0 || w != "UTF" {
+			t.Fatal(i, w)
+		}
+		break
+	}
+}

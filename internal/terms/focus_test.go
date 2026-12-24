@@ -66,3 +66,23 @@ func TestFocusRemovesOnlyAFramingLead(t *testing.T) {
 		}
 	}
 }
+
+func TestFocusKeepsTheSubjectOfAFollowUp(t *testing.T) {
+	for _, prompt := range []string{
+		"Does the suffix of a filesystem path include the period? What if the only dot is the first character?",
+		"Can a project change its default timezone? Which value wins?",
+		"Are edits to an invoice included in the release? What about cancellations?",
+		"Should a review include discounts on the order? Who approves them?",
+	} {
+		got := Focus("Quick question. " + prompt + " Please include file names and line numbers.")
+		if got != prompt || Focus(got) != got {
+			t.Errorf("Focus lost a question: got %q, want %q", got, prompt)
+		}
+	}
+	const main = "What happens to payments?"
+	for _, extra := range []string{"Can you please explain the current behavior?", "Could you please help me figure something out?"} {
+		if got := Focus(main + " " + extra); got != main {
+			t.Errorf("retained framing: %q", got)
+		}
+	}
+}

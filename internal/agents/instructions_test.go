@@ -10,7 +10,7 @@ import (
 
 func TestInstructionsCoachesCandidateSymbols(t *testing.T) {
 	if !strings.Contains(Instructions(nil), "candidate_symbols") {
-		t.Error("Instructions block should coach agents to pass candidate_symbols to search_graph")
+		t.Error("Instructions should distinguish suggested names from the original question")
 	}
 }
 
@@ -21,7 +21,7 @@ func TestInstructionsOfferSeparateSourceOptions(t *testing.T) {
 		t.Error("guide should present the source options as alternatives")
 	}
 	off := Instructions(features.Set{features.GraphTools: false})
-	if strings.Contains(off, "include_snippet") || strings.Contains(off, "passages_v1") || strings.Contains(off, "auto_v1") {
+	if strings.Contains(off, "include_snippet") || strings.Contains(off, "passages_v1") || strings.Contains(off, "auto_v1") || strings.Contains(off, "candidate_symbols") {
 		t.Error("source options require graph tools")
 	}
 }

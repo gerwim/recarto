@@ -127,3 +127,35 @@ func TestStatementListPreservesMethodWideHandlers(t *testing.T) {
 		}
 	}
 }
+
+func TestStatementFlowRecognizesMultiwayBranches(t *testing.T) {
+	for _, tc := range []struct{ lang, code, kind string }{
+		{"go", "func f(x int){ switch x { case 1: use(x) } }", "expression_switch_statement"},
+		{"go", "func f(x any){ switch x.(type) { case int: use(x) } }", "type_switch_statement"},
+		{"go", "func f(){ select { default: use() } }", "select_statement"},
+		{"kotlin", "fun f(x: Int) { when(x) {1 -> use(x)} }", "when_expression"},
+		{"rust", "fn f(x:i32){ match x { 1 => use_x(x), _ => () } }", "match_expression"},
+		{"ruby", "def f(x)\n case x\n when 1 then use(x)\n end\nend", "case"},
+		{"python", "def f(x):\n    match x:\n        case 1:\n            use(x)\n", "match_statement"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			tree := grammar.ParseFragment(tc.lang, []byte(tc.code))
+			if tree == nil {
+				t.Fatal("missing tree")
+			}
+			defer tree.Close()
+			root := tree.RootNode()
+			stmts := StatementList(CallableBody(root.NamedChild(0)))
+			if stmts == nil || stmts.NamedChildCount() == 0 {
+				t.Fatalf("missing statements: %v", root.ToSexp())
+			}
+			n := StatementNode(stmts.NamedChild(0))
+			if n == nil || n.Kind() != tc.kind {
+				t.Fatalf("missing branch: %v", root.ToSexp())
+			}
+			if control, exit := StatementFlow(n); !control || exit {
+				t.Errorf("want control, got control=%v, exit=%v", control, exit)
+			}
+		})
+	}
+}

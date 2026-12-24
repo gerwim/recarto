@@ -53,9 +53,23 @@ const (
 
 // ReadEvidence requires a fresh scope from the caller. It resolves exact
 // versions in a short snapshot and reads each file at most once outside
-// the transaction. Missing entries are unavailable
-// for source delivery. The caller shares the remaining byte limit across repos.
+// the transaction. Missing entries are unavailable for source delivery.
+// The caller shares the remaining byte limit across repos.
 func (e *Engine) ReadEvidence(ctx context.Context, worktree string, hits []SearchResult, byteLimit int) (map[string]SourceDefinition, int, error) {
+	return e.readEvidence(ctx, worktree, hits, byteLimit, withStatements)
+}
+
+// Text-only consumers need the same identity, revision and source checks
+// as excerpts. Avoid parsing bodies and collecting adjacent documentation
+// they cannot use.
+type definitionDetail uint8
+
+const (
+	verifiedText definitionDetail = iota
+	withStatements
+)
+
+func (e *Engine) readEvidence(ctx context.Context, worktree string, hits []SearchResult, byteLimit int, detail definitionDetail) (map[string]SourceDefinition, int, error) {
 	if len(hits) == 0 || byteLimit <= 0 {
 		return nil, 0, ctx.Err()
 	}
@@ -89,7 +103,7 @@ func (e *Engine) ReadEvidence(ctx context.Context, worktree string, hits []Searc
 			return nil, reader.spent, err
 		}
 		if src, ok := reader.read(path, files[path][0].fileHash); ok {
-			e.collectDefinitions(ctx, src, files[path], out)
+			e.collectDefinitions(ctx, src, files[path], detail, out)
 		}
 	}
 	return out, reader.spent, ctx.Err()
@@ -177,7 +191,7 @@ func adjacentDocumentation(before []byte, language string) string {
 	return text
 }
 
-func (e *Engine) collectDefinitions(ctx context.Context, src []byte, defs []SnippetCandidate, out map[string]SourceDefinition) {
+func (e *Engine) collectDefinitions(ctx context.Context, src []byte, defs []SnippetCandidate, detail definitionDetail, out map[string]SourceDefinition) {
 	var tree *sitter.Tree
 	triedFile := false
 	for _, d := range defs {
@@ -195,9 +209,12 @@ func (e *Engine) collectDefinitions(ctx context.Context, src []byte, defs []Snip
 			Text: text, StartByte: d.startByte, StartLine: bytes.Count(src[:d.startByte], []byte("\n")) + 1,
 			usage: SnippetUsage{ledger: e.led, path: d.Path, file: ledger.EstimateTokensBytes(len(src))},
 		}
-		if IsTypeKind(d.Kind) {
-			body.Documentation = adjacentDocumentation(src[:d.startByte], d.language)
-		} else {
+		if detail == verifiedText {
+			out[d.Ref] = body
+			continue
+		}
+		body.Documentation = adjacentDocumentation(src[:d.startByte], d.language)
+		if !IsTypeKind(d.Kind) {
 			// Parse just the declaration when possible. A method that
 			// needs its enclosing type can share one file-level fallback.
 			if tree == nil {

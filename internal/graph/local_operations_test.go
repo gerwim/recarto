@@ -1,0 +1,200 @@
+package graph
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/gerwim/recarto/internal/embedding"
+	"github.com/gerwim/recarto/internal/parse"
+)
+
+func operationSeeds(t *testing.T, e *Engine, wt string, names ...string) []*conceptHit {
+	t.Helper()
+	var seeds []*conceptHit
+	for _, name := range names {
+		got, err := e.SymbolsNamed(t.Context(), wt, []string{name}, 1)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("seed %s: %v, %v", name, got, err)
+		}
+		seeds = append(seeds, &conceptHit{result: got[0]})
+	}
+	return seeds
+}
+
+func TestLocalOperationsRequireResolvedCallsInTheSameRevision(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"send.go": []byte(`package sending
+func Dispatch(){ Encode(); Encode(); Dispatch(); Flush() }
+func Encode(){}
+func Observe(){Dispatch()}
+func Replay(){Encode()}
+func Maybe(){}`),
+		"other.go": []byte("package sending\nfunc Flush(){}\nfunc Other(){Dispatch()}"),
+	})
+	seeds := operationSeeds(t, e, wt, "Dispatch", "Replay")
+	ctx := t.Context()
+	check := func(root string, want int) map[string]*linkedOperation {
+		t.Helper()
+		ops, err := e.localOperations(ctx, root, seeds)
+		byName := map[string]*linkedOperation{}
+		for i := range ops {
+			byName[ops[i].result.Name] = &ops[i]
+		}
+		if err != nil || len(ops) != want || len(byName) != want {
+			t.Fatalf("%d operations: %v %v", len(ops), byName, err)
+		}
+		return byName
+	}
+	check(t.TempDir(), 0)
+	ops := check(wt, 4)
+	if a, b, c := ops["Dispatch"], ops["Encode"], ops["Observe"]; a == nil || a.links() != 0 || b == nil || b.callers != 3 || b.callees != 0 || c == nil || c.callees != 1 || c.callers != 0 {
+		t.Fatalf("recursion, repetition or cross-file link changed votes: %v", ops)
+	}
+	// Both call sites now have another plausible resolution.
+	if _, err := e.st.DB.ExecContext(ctx, `INSERT INTO edge_candidates(edge_id,dst_node_id,confidence,method)
+ SELECT e.id,n.id,0.4,'test' FROM edges e CROSS JOIN nodes n
+ WHERE e.src_node_id=? AND e.dst_node_id=? AND n.name='Maybe'`, seeds[0].result.NodeID, ops["Encode"].result.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	if op := check(wt, 4)["Encode"]; op == nil || op.callers != 2 {
+		t.Fatalf("ambiguous vote: %+v", op)
+	}
+	seeds[1].result.fileHash = "different"
+	if check(wt, 2)["Encode"] != nil {
+		t.Fatal("stale seed supplied a vote")
+	}
+}
+
+func TestNeighborSelectionRetainsTopicsAndDocumentedActions(t *testing.T) {
+	const a, b, c = 1, 2, 4
+	op := func(score float64, name, body topicWords) *linkedOperation {
+		return &linkedOperation{conceptHit: conceptHit{result: SearchResult{Score: score}, behavior: &behaviorEvidence{name: name, scope: name}}, body: body, callers: 1}
+	}
+	page := operationPage{op(0, a, a), op(0, b, b), op(1, c, c), op(3, a, a), op(3, b, b)}
+	extra := op(2, a, a|b)
+	check := func(want bool) {
+		t.Helper()
+		i, got := page.selectNeighbor([]*linkedOperation{extra})
+		if (got != nil) != want || got != nil && (i != 2 || got != extra) {
+			t.Fatalf("replacement at %d: %+v, want selected=%t", i, got, want)
+		}
+	}
+	check(false) // Would lose topic c.
+	extra.body |= c
+	check(true)
+	page[2].behavior.doc = a | b | c
+	check(false) // Would drop the documented action.
+	page[2].behavior.doc = 0
+	extra.callers = 1 << 2
+	check(false) // Only link is to the operation being removed.
+	extra.callers, extra.callees, extra.result.form = 0, 1, parse.BodySimple
+	check(false) // Only wraps the first operation.
+	extra.behavior.name = c
+	check(true)
+}
+
+func TestNeighborReviewRequiresCurrentVisibleSource(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "1")
+	const src = `package handling
+func ProcessPackets(){RetryExpiredPackets()}
+func DropPacket(){}
+func ShowPacket(){}
+func ReadPacket(){}
+func ListPackets(){}
+func RetryExpiredPackets(){ for _, packet := range expired {retry(packet)} }`
+	const path = "packets.go"
+	e, wt := indexedWorktree(t, map[string][]byte{path: []byte(src)})
+	gitInit(t, wt)
+	q := conceptQuery{words: []string{"retry", "expired", "packets"}, question: true, explain: true}
+	r := newConceptRanker(q, embedding.Default())
+	seeds := operationSeeds(t, e, wt, "ProcessPackets", "DropPacket", "ShowPacket", "ReadPacket", "ListPackets")
+	review := func(ctx context.Context) ([]*conceptHit, error) {
+		return e.reviewNeighbors(ctx, &sourceCheckout{worktree: wt}, r, slices.Clone(seeds))
+	}
+	check := func(want bool) {
+		t.Helper()
+		got, err := review(t.Context())
+		if err != nil || len(got) < 5 || got[0] != seeds[0] || got[1] != seeds[1] || (got[4].result.Name == "RetryExpiredPackets") != want {
+			t.Fatalf("selected=%t: %v %v", want, got, err)
+		}
+		if want && (len(got) != 6 || got[5] != seeds[2] || got[4].result.fileHash != seeds[0].result.fileHash) {
+			t.Fatal("lost definition or wrong revision")
+		}
+	}
+	check(true)
+	writeFile(t, wt, ".gitignore", path+"\n")
+	check(false)
+	writeFile(t, wt, ".gitignore", "")
+	writeFile(t, wt, path, src+" ")
+	check(false)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := review(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation lost: %v", err)
+	}
+}
+
+func TestNeighborSelectionKeepsDocumentedTopicsWithoutCodeMatches(t *testing.T) {
+	const a, b, c = 1, 2, 4
+	op := func(name, scope, doc topicWords, similarity float64) *linkedOperation {
+		behavior := &behaviorEvidence{name: name, scope: scope, doc: doc}
+		return &linkedOperation{conceptHit: conceptHit{behavior: behavior}, semantic: similarity}
+	}
+	leader := op(a, a, 0, 0)
+	out := op(0, b, c, .30)
+	page := operationPage{leader, leader, out, leader, leader}
+	in := op(0, a, b|c, .45)
+	in.callees = 1
+	in.result.Score = .20
+	check := func(want bool) {
+		t.Helper()
+		i, got := page.selectNeighbor([]*linkedOperation{in})
+		if (got != nil) != want || got != nil && (i != 2 || got != in) {
+			t.Fatalf("replacement at %d: %+v, want selected=%t", i, got, want)
+		}
+	}
+	check(true)
+	in.semantic = .35
+	check(false) // Weak similarity despite covering the terms.
+	in.semantic = .45
+	out.semantic = .46
+	check(false) // The incumbent is a better contextual match.
+	out.semantic = .30
+	out.behavior.name = b
+	check(false)
+	out.behavior.name = 0
+	in.behavior.doc = a | b
+	check(false) // Would lose a term found only in the documentation.
+	leader.behavior.doc = c
+	check(true)
+	out.body = b
+	check(false) // A documented delegate cannot replace matching code.
+}
+
+func TestNeighborSelectionRequiresNewTermAndStrongestMatchForSmallGains(t *testing.T) {
+	const a, b = 1, 2
+	op := func(score, similarity float64, name topicWords) *linkedOperation {
+		return &linkedOperation{
+			conceptHit: conceptHit{result: SearchResult{Score: score}, behavior: &behaviorEvidence{name: name, scope: name}},
+			body:       a, callers: 1, semantic: similarity,
+		}
+	}
+	leader := op(2, 0, a)
+	other := op(2, .5, a)
+	page := operationPage{leader, leader, op(1, .4, a), other, other}
+	extra := op(1.05, .49, b)
+	check := func(want bool) {
+		t.Helper()
+		i, got := page.selectNeighbor([]*linkedOperation{extra})
+		if (got != nil) != want || got != nil && (i != 2 || got != extra) {
+			t.Fatalf("replacement at %d: %+v, want selected=%t", i, got, want)
+		}
+	}
+	check(false)
+	extra.semantic = .55
+	check(true)
+	leader.behavior.scope |= b
+	check(false)
+}

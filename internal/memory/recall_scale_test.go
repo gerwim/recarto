@@ -15,7 +15,7 @@ import (
 func BenchmarkRankedAtCacheBoundary(b *testing.B) {
 	b.Setenv("RECARTO_SEMANTIC", "1")
 	fixture := readRecallFixture(b)
-	for _, size := range []int{maxCachedVectors, maxCachedVectors + 1, 2 * maxCachedVectors} {
+	for _, size := range []int{maxCachedVectors, maxCachedVectors + 1, 2 * maxCachedVectors, maxBoundedVectors, maxBoundedVectors + 1} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			e := benchmarkRecallEngine(b, fixture, len(fixture.Memories))
 			if !e.SemanticEnabled() {

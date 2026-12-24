@@ -15,6 +15,7 @@ const (
 	// the suffix whenever tokenization, pooling or quantization changes.
 	ModelID   = "potion-base-8M@" + Revision + "/int8/v1"
 	modelRows = 29528
+	maxPieces = 2048
 	modelDim  = 256
 )
 
@@ -88,16 +89,28 @@ type Buffer struct {
 // Embed returns a vector valid until the next call on this buffer.
 // Use Model.Embed when the result needs to outlive the next call.
 func (b *Buffer) Embed(m *Model, text string) []float32 {
-	if m == nil {
+	inv := b.pool(m, text)
+	if inv == 0 {
 		return nil
+	}
+	for i := range b.vector {
+		b.vector[i] *= inv
+	}
+	return b.vector
+}
+
+// pool retains the tokens and the unnormalized sum until the next call.
+func (b *Buffer) pool(m *Model, text string) float32 {
+	if m == nil {
+		return 0
 	}
 	m.load()
 	if m.failed {
-		return nil
+		return 0
 	}
-	b.ids = m.tokenizer.encode(b.ids[:0], text, 2048, -1)
+	b.ids = m.tokenizer.encode(b.ids[:0], text, maxPieces, -1)
 	if len(b.ids) == 0 {
-		return nil
+		return 0
 	}
 	if b.vector == nil {
 		b.vector = make([]float32, modelDim)
@@ -117,11 +130,7 @@ func (b *Buffer) Embed(m *Model, text string) []float32 {
 		norm2 += float64(x) * float64(x)
 	}
 	if norm2 == 0 {
-		return nil
+		return 0
 	}
-	inv := float32(1 / math.Sqrt(norm2))
-	for i := range vec {
-		vec[i] *= inv
-	}
-	return vec
+	return float32(1 / math.Sqrt(norm2))
 }

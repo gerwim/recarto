@@ -39,17 +39,17 @@ const (
 // writer needs, alongside the files-row metadata; the source bytes are not
 // retained past construction, keeping the in-flight queue light.
 type parsedFile struct {
-	path         string
-	lang         string
-	graph        fileGraph
-	write        indexWrite
-	refreshWords bool // the tokenizer changed for this path or source
-	hash         string
-	anchorHash   string
-	mtime, size  int64
-	readFrom     int64 // when Read of the version began, Unix ns
-	readTo       int64 // when it returned, Unix ns
-	listed       listedVersion
+	path        string
+	lang        string
+	graph       fileGraph
+	write       indexWrite
+	refresh     documentRefresh
+	hash        string
+	anchorHash  string
+	mtime, size int64
+	readFrom    int64 // when Read of the version began, Unix ns
+	readTo      int64 // when it returned, Unix ns
+	listed      listedVersion
 }
 
 // graphTokenKey prefixes the meta key holding a worktree's freshness token.
@@ -113,7 +113,7 @@ func (e *Engine) clearResolvePending(ctx context.Context, worktree string) error
 
 // indexedFile is a file's stored content hash and stat.
 type indexedFile struct {
-	refreshTerms  bool
+	refreshTerms  termRefresh
 	missingSource bool
 	reparse       parserRefresh
 	hash          string
@@ -153,7 +153,7 @@ func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[stri
 	for _, fe := range entries {
 		seen[fe.Path] = true
 		prev, known := have[fe.Path]
-		if known && !prev.missingSource && !prev.refreshTerms && prev.reparse == 0 && prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0 {
+		if known && !prev.missingSource && prev.refreshTerms == 0 && prev.reparse == 0 && prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0 {
 			continue
 		}
 		worklist = append(worklist, fe)
@@ -276,15 +276,22 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	}
 	worklist, seen := worklistOf(entries, have, edits)
 
-	// Only small updates to a complete index have a trustworthy baseline.
-	// Capture names and inheritance before writing or deleting any files.
+	// Capture names and inheritance once, immediately before the first
+	// write. A migration or checkout can touch many files and change few.
+	// Include deletions and every path the workers have yet to check.
 	dirty := changedPaths(worklist, have, seen)
 	var before dirtyState
-	if !pending && len(have) != 0 && len(dirty) != 0 && len(dirty) <= maxIncrementalDirty {
-		before, err = e.captureDirty(ctx, worktree, dirty)
-		if err != nil {
-			return err
+	capture := func(touched []parsedFile) error {
+		if pending || len(have) == 0 {
+			return nil
 		}
+		paths := incrementalPaths(dirty, touched)
+		if len(paths) == 0 {
+			return nil
+		}
+		var err error
+		before, err = e.captureDirty(ctx, worktree, paths)
+		return err
 	}
 
 	// Set the pending marker durably BEFORE the first destructive step (the bulk
@@ -303,13 +310,9 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	}
 
 	o.progress.Start(len(worklist))
-	mutated := false
-	if len(worklist) > 0 {
-		wrote, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt, have, o.progress)
-		if err != nil {
-			return err
-		}
-		mutated = wrote
+	mutated, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt, have, o.progress, capture)
+	if err != nil {
+		return err
 	}
 
 	removed, err := e.removeVanished(ctx, worktree, have, seen, listedAt)
@@ -343,6 +346,10 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 			return err
 		}
 	}
+	refreshed, err := e.refreshSemantic(ctx, worktree, o.progress)
+	if err != nil {
+		return err
+	}
 	// Semantic tier (no-op unless an embedder is set): bring the vector index up
 	// to date. Best-effort — a model error must not fail reconciliation, since
 	// the lexical graph is already written and fully usable on its own.
@@ -354,7 +361,7 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	// lands AFTER the last in-loop checkpoint; without this, every completed
 	// index leaves all of that in the WAL. Best-effort: TRUNCATE yields to
 	// concurrent readers, and the Stop hook retries at the next idle boundary.
-	if mutated || pending {
+	if mutated || pending || refreshed {
 		_ = e.st.Checkpoint(ctx)
 	}
 	o.progress.Done()
@@ -366,7 +373,10 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 // Report changes to the graph separately from stat and search-only updates.
 // Only graph changes need reference resolution.
 func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
-	worklist []FileEntry, listedAt int64, have map[string]indexedFile, prog Progress) (bool, error) {
+	worklist []FileEntry, listedAt int64, have map[string]indexedFile, prog Progress, capture func([]parsedFile) error) (bool, error) {
+	if len(worklist) == 0 {
+		return false, capture(nil) // deletions only
+	}
 
 	// outcome is a worker's result for one file: a parsed graph to write, a skip
 	// (content unchanged / unparseable), or an error.
@@ -403,7 +413,9 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			}
 			return outcome{skip: true, touch: true, pf: pf}
 		}
-		if unchanged && !prev.refreshTerms && prev.reparse == 0 {
+		refresh := unchanged && prev.refreshTerms.required(fe.Path, content)
+		reparse := unchanged && prev.reparse.needsParse(fe.Path, content)
+		if unchanged && !refresh && !reparse {
 			return touch()
 		}
 		lang, ok := parse.LangForExt(fe.Path)
@@ -414,11 +426,10 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		if err != nil {
 			return outcome{err: err}
 		}
-		if unchanged && prev.reparse != 0 {
-			if !prev.refreshTerms && !prev.reparse.affects(res, content) {
-				return touch()
-			}
+		if reparse && prev.reparse.affects(res, content) {
 			unchanged = false
+		} else if unchanged && !refresh {
+			return touch()
 		}
 		// Build the full graph here, in the parse worker, so the serial writer only
 		// binds and inserts (graph construction is otherwise the writer's CPU floor).
@@ -433,7 +444,10 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		}
 		if unchanged {
 			pf.write = refreshSearch
-			pf.refreshWords = changedTokenization(content, fe.Path)
+			pf.refresh = prev.refreshTerms.documents(fe.Path, content, res, pf.graph.nodes)
+			if !pf.refresh.forms && len(pf.refresh.rows) == 0 {
+				pf.write = refreshSource
+			}
 		}
 		return outcome{pf: pf}
 	}
@@ -483,7 +497,14 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	batch := make([]parsedFile, 0, indexBatchSize)
 	sinceCheckpoint := 0
 	wrote := false
+	var touched []parsedFile
 	flush := func() error {
+		if capture != nil {
+			if err := capture(touched); err != nil {
+				return err
+			}
+			capture = nil
+		}
 		if len(batch) == 0 {
 			return nil
 		}
@@ -512,7 +533,6 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	}
 
 	var indexErr error
-	var touched []parsedFile
 	for out := range results {
 		if out.err != nil {
 			if indexErr == nil {
@@ -594,10 +614,14 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 		return nil
 	}
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		stmt, err := c.PrepareContext(ctx,
+			`UPDATE files SET mtime=?, size=?, refresh_terms=0, reparse=0 WHERE worktree=? AND path=?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
 		for _, pf := range touched {
-			if _, err := c.ExecContext(ctx,
-				`UPDATE files SET mtime=?, size=?, refresh_terms=0, reparse=0 WHERE worktree=? AND path=?`,
-				pf.mtime, pf.size, worktree, pf.path); err != nil {
+			if _, err := stmt.ExecContext(ctx, pf.mtime, pf.size, worktree, pf.path); err != nil {
 				return err
 			}
 		}
@@ -633,7 +657,7 @@ func (e *Engine) ReconcileIfStale(ctx context.Context, worktree string, src Sour
 	o.resolve(opts)
 	// A matching token alone is not proof of health: a reconcile that died
 	// mid-recovery leaves the pending marker (or physically missing indexes)
-	// behind a token an earlier run stamped, so graphFresh checks all three.
+	// behind a token an earlier run stamped. A migration can also queue documents.
 	// Each is a microsecond point lookup, keeping the per-query check cheap.
 	if !o.force && e.graphFresh(ctx, worktree, token) {
 		return nil
@@ -697,8 +721,23 @@ func (e *Engine) finishLocked(ctx context.Context, worktree string, src Source, 
 // reconcileLocked is ReconcileIfStale's work under worktree's index lock.
 func (e *Engine) reconcileLocked(ctx context.Context, worktree string, src Source, token string, force bool, opts ...ReconcileOption) error {
 	// The process this one waited for may have just indexed this same state.
-	if !force && e.graphFresh(ctx, worktree, token) {
-		return nil
+	if !force {
+		if s, current := e.currentIndex(ctx, worktree, token); current {
+			if !s.needsDocuments() {
+				return nil
+			}
+			// A schema upgrade or a switch from fast mode needs only
+			// the graph already on disk. Avoid even listing the checkout.
+			var o reconcileOptions
+			o.resolve(opts)
+			o.progress.Start(0)
+			if _, err := e.refreshSemantic(ctx, worktree, o.progress); err != nil {
+				return err
+			}
+			_ = e.st.Checkpoint(ctx)
+			o.progress.Done()
+			return nil
+		}
 	}
 	// A lost count only understates the runs; the index itself goes ahead.
 	_ = e.led.Incr(ctx, "lifetime", "graph_index_runs", 1)

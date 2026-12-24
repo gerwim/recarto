@@ -37,12 +37,12 @@ func Separator(r rune) bool {
 // Camel yields the byte offset and original spelling of each component
 // of one identifier field. HTTPServer2 becomes HTTP, Server, 2.
 func Camel(s string) iter.Seq2[int, string] {
-	return parts(s, false)
+	return parts(s, identifier)
 }
 
 // Words also separates punctuation and whitespace in free text.
 func Words(s string) iter.Seq2[int, string] {
-	return parts(s, true)
+	return parts(s, freeText)
 }
 
 // SingularAcronym drops a written plural only when capitalization supplies
@@ -66,12 +66,20 @@ func SingularAcronym(word string) string {
 	return stem
 }
 
-func parts(s string, text bool) iter.Seq2[int, string] {
+type splitMode int
+
+const (
+	identifier splitMode = iota
+	freeText
+	codeText
+)
+
+func parts(s string, mode splitMode) iter.Seq2[int, string] {
 	return func(yield func(int, string) bool) {
 		start := -1
 		var prev rune
 		for i, r := range s {
-			if text && !unicode.IsLetter(r) && !unicode.IsNumber(r) {
+			if mode != identifier && !unicode.IsLetter(r) && !unicode.IsNumber(r) {
 				if start >= 0 && !yield(start, s[start:i]) {
 					return
 				}
@@ -80,7 +88,7 @@ func parts(s string, text bool) iter.Seq2[int, string] {
 			}
 			if start < 0 {
 				start = i
-			} else if boundary(prev, r, s[i:]) {
+			} else if boundary(prev, r, s[i:]) && !(mode == codeText && numberedBoundary(s[start:i], s[i:])) {
 				if !yield(start, s[start:i]) {
 					return
 				}

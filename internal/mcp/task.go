@@ -16,12 +16,13 @@ import (
 )
 
 type TaskContextInput struct {
-	Evidence       string `json:"evidence,omitempty" jsonschema:"auto_v1 or passages_v1 (source). Omit include_snippet."`
-	Overview       bool   `json:"overview,omitempty" jsonschema:"map a feature and its calls"`
-	IncludeSnippet bool   `json:"include_snippet,omitempty" jsonschema:"whole top definition if unique and it fits"`
-	Task           string `json:"task" jsonschema:"question, symbol or file"`
-	TokenBudget    int    `json:"token_budget,omitempty"`
-	Repo           string `json:"repo,omitempty"`
+	CandidateSymbols []string `json:"candidate_symbols,omitempty" jsonschema:"up to 8 likely API names for prose"`
+	Evidence         string   `json:"evidence,omitempty" jsonschema:"auto_v1 or passages_v1 (source). Omit include_snippet."`
+	Overview         bool     `json:"overview,omitempty" jsonschema:"map a feature and its calls"`
+	IncludeSnippet   bool     `json:"include_snippet,omitempty" jsonschema:"whole top definition if unique and it fits"`
+	Task             string   `json:"task" jsonschema:"question, symbol or file"`
+	TokenBudget      int      `json:"token_budget,omitempty"`
+	Repo             string   `json:"repo,omitempty"`
 }
 
 type TaskSymbol struct {
@@ -135,6 +136,11 @@ func taskTests(ctx context.Context, matches []taskMatch) ([]TaskTest, bool) {
 	return tests, more
 }
 
+func taskLocation(repo repoState, r graph.SearchResult) TaskSymbol {
+	return TaskSymbol{Repo: repo.label, Symbol: r.QualifiedName, Kind: r.Kind, Path: r.Path,
+		Line: r.Line, Relation: r.Relation, Match: r.Match}
+}
+
 // taskLocations annotates only matching definitions. It never includes a
 // general change log or source bodies in a task response.
 func taskLocations(ctx context.Context, a *app.App, matches []taskMatch) ([]TaskSymbol, bool) {
@@ -143,8 +149,7 @@ func taskLocations(ctx context.Context, a *app.App, matches []taskMatch) ([]Task
 	changes := map[*app.RepoContext][]graph.Delta{}
 	for _, m := range matches {
 		rc, r := m.repo.rc, m.hit
-		s := TaskSymbol{Repo: m.repo.label, Symbol: r.QualifiedName, Kind: r.Kind, Path: r.Path,
-			Line: r.Line, Relation: r.Relation, Match: r.Match}
+		s := taskLocation(m.repo, r)
 		if r.NodeID == "" && r.NameOnly() {
 			if s.Symbol == "" {
 				s.Symbol = r.Name
@@ -276,6 +281,11 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 	if secretfilter.CheckText("task", in.Task) != nil {
 		return out, fmt.Errorf("remove credentials from the task description")
 	}
+	names, err := taskCandidates(in.CandidateSymbols)
+	if err != nil {
+		return out, err
+	}
+	in.CandidateSymbols = names
 	budget, err := tokenBudget(in.TokenBudget, 550)
 	if err != nil {
 		return out, err
@@ -303,6 +313,10 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 	search := in
 	search.Task = request.code
 	matches, err := taskMatches(ctx, rs, search, clues)
+	if err != nil {
+		return out, err
+	}
+	request.candidate, err = request.suggestion(ctx, rs, matches)
 	if err != nil {
 		return out, err
 	}
@@ -356,7 +370,7 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 			return out, err
 		}
 	}
-	if (enabled || len(clues.Files) != 0) && len(matches) == 0 && (clues.Definition || len(notes) == 0) && evidence.note == "" {
+	if request.candidate == nil && (enabled || len(clues.Files) != 0) && len(matches) == 0 && (clues.Definition || len(notes) == 0) && evidence.note == "" {
 		evidence.note = "No supported match in the index."
 		if len(clues.Files) > 0 {
 			evidence.note = "No matching definition in the named files."
@@ -383,7 +397,16 @@ func GetTaskContext(ctx context.Context, a *app.App, in TaskContextInput) (TaskC
 			}
 		}
 	}
-	return out.finish(ctx, budget, delivered, usage)
+	var extra []graph.SnippetUsage
+	if policy.expand == callsOrMembers && len(matches) > 0 && matches[0].ambiguous &&
+		(!policy.adaptive || request.needsSource(matches[0])) {
+		extra, err = request.explainAlternatives(ctx, &out, matches, budget)
+		if err != nil {
+			return TaskContextOutput{}, err
+		}
+	}
+	request.addSuggestion(&out, budget)
+	return out.finish(ctx, budget, delivered, append(extra, usage)...)
 }
 
 // Record only the evidence that survived the final wire budget.

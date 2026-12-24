@@ -126,6 +126,7 @@ func (e *Engine) reindexFile(ctx context.Context, worktree, path string, src []b
 // driver) — don't reintroduce it.
 type writeStmts struct {
 	id       int64
+	semantic semanticWriter
 	node     *sql.Stmt
 	nodeUpd  *sql.Stmt
 	formUpd  *sql.Stmt
@@ -185,6 +186,9 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 		 WHERE id=?`)
 	s.formUpd = prep(`UPDATE nodes SET body_form=? WHERE id=?`)
 	s.source = prep(`INSERT INTO source_fts(tags) VALUES (?)`)
+	if searchMode() == contextualSimilarity {
+		s.semantic.stmt = prep(storeDocuments)
+	}
 	s.ftsRow = prep(`INSERT INTO node_fts_rows(node_id) VALUES (?)`)
 	// OR REPLACE: a mapping rowid may land on an orphaned FTS row (its node deleted
 	// before node_fts_rows existed); overwrite it instead of failing.
@@ -211,7 +215,7 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 
 // Close releases the prepared statements (safe on a partially-prepared set).
 func (s *writeStmts) Close() {
-	for _, st := range []*sql.Stmt{s.node, s.nodeUpd, s.formUpd, s.source, s.ftsRow, s.fts, s.ftsStem, s.ftsTri, s.edge, s.argument, s.result, s.member, s.binding, s.contains} {
+	for _, st := range []*sql.Stmt{s.node, s.nodeUpd, s.formUpd, s.source, s.semantic.stmt, s.ftsRow, s.fts, s.ftsStem, s.ftsTri, s.edge, s.argument, s.result, s.member, s.binding, s.contains} {
 		if st != nil {
 			_ = st.Close()
 		}
@@ -483,7 +487,7 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 	var fileID string
 	var refreshTerms, parserUpgrade bool
 	err = c.QueryRowContext(ctx,
-		`SELECT id, refresh_terms, reparse AND content_hash=? FROM files WHERE worktree=? AND path=?`, hash, worktree, path).Scan(&fileID, &refreshTerms, &parserUpgrade)
+		`SELECT id, refresh_terms<>0, reparse AND content_hash=? FROM files WHERE worktree=? AND path=?`, hash, worktree, path).Scan(&fileID, &refreshTerms, &parserUpgrade)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		fileID = st.nextID()
@@ -554,6 +558,8 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 	}
 
 	location := locationTerms(path)
+	documents := semanticFile{path: path}
+	encode := st.semantic.stmt != nil && !isGeneratedPath(path)
 	for i := range g.nodes {
 		n := &g.nodes[i]
 		rowID, exists := kept[n.id]
@@ -573,6 +579,14 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		// Comments and parameter names can change even when a declaration
 		// retains its identity and its body hash.
 		if err := st.writeDocument(ctx, rowID, n, location, exists && refreshTerms); err != nil {
+			return err
+		}
+		if encode {
+			st.semantic.add(&documents, rowID, n, location)
+		}
+	}
+	if st.semantic.stmt != nil {
+		if err := st.semantic.write(ctx, worktree, documents); err != nil {
 			return err
 		}
 	}

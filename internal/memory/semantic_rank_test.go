@@ -30,7 +30,7 @@ func TestSemanticRankingMatchesFullSort(t *testing.T) {
 			t.Errorf("wrong semantic order or size for limit %d", limit)
 		}
 		for _, id := range append(slices.Clone(hits.ranked), "0") {
-			if score, ok := hits.cos[id]; !ok || score != float64(vectors[id][0]) {
+			if match, ok := hits.matches[id]; !ok || match.cosine != float64(vectors[id][0]) || !slices.Equal(match.vector, vectors[id]) {
 				t.Fatalf("limit %d: missing or incorrect similarity for %s", limit, id)
 			}
 		}

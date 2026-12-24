@@ -65,3 +65,24 @@ func endPoint(src []byte) sitter.Point {
 		Column: uint(len(src) - bytes.LastIndexByte(src, '\n') - 1),
 	}
 }
+
+// Count each damaged span once, even if it contains nested error nodes.
+// A missing token has no width but still costs one unit.
+func syntaxDamage(tree *sitter.Tree) uint {
+	c := tree.Walk()
+	defer c.Close()
+	var cost uint
+	for {
+		n := c.Node()
+		if n.IsError() || n.IsMissing() {
+			cost += max(1, n.EndByte()-n.StartByte())
+		} else if n.HasError() && c.GotoFirstChild() {
+			continue
+		}
+		for !c.GotoNextSibling() {
+			if !c.GotoParent() {
+				return cost
+			}
+		}
+	}
+}

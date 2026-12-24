@@ -27,7 +27,7 @@ const (
 	wBranch        = 0.0005
 	rrfK           = 60
 
-	recencyHalfLifeMs   = float64(14 * 24 * 60 * 60 * 1000) // 14 days
+	recencyScaleMs      = float64(14 * 24 * 60 * 60 * 1000) // 14 days
 	DefaultRecallBudget = 1500
 	defaultLimit        = 50
 
@@ -182,6 +182,13 @@ func (e *Engine) Ranked(ctx context.Context, q RecallQuery) ([]RecallResult, err
 	return out, nil
 }
 
+// Timestamps on imported or synced notes may be ahead of this machine.
+// Never give them more recency credit than a note written now. Subtract
+// as floats so even extreme timestamps cannot overflow an int64.
+func recency(now, updated int64) float64 {
+	return math.Exp(-max(0, float64(now)-float64(updated)) / recencyScaleMs)
+}
+
 type textRank struct{ lexical, semantic float64 }
 
 type textMatches struct {
@@ -316,7 +323,7 @@ func (e *Engine) scoreRecord(ctx context.Context, q RecallQuery, r *Record, now 
 	sig := map[string]float64{
 		"lexical":       text.lexical,
 		"structural":    structural,
-		"recency":       math.Exp(-float64(now-r.UpdatedAt) / recencyHalfLifeMs),
+		"recency":       recency(now, r.UpdatedAt),
 		"reinforcement": math.Min(1, math.Log1p(float64(r.ReinforcementCount))/math.Log(11)),
 		"branch":        0,
 	}
@@ -501,12 +508,14 @@ func (e *Engine) addRefMatches(ctx context.Context, refs queryRefs, kind Kind, i
 	return found, nil
 }
 
+// The kind is usually much more selective than the active status.
+const visiblePinsSQL = `SELECT id FROM memories
+		  WHERE pinned=1 AND likely(status='active') AND kind='do_not_repeat'
+		    AND (branch IS NULL OR branch=?)`
+
 // pinnedIDs returns active pinned do_not_repeat ids visible on branch (or repo-global).
 func (e *Engine) pinnedIDs(ctx context.Context, branch string) ([]string, error) {
-	rows, err := e.st.DB.QueryContext(ctx,
-		`SELECT id FROM memories
-		  WHERE pinned=1 AND status='active' AND kind='do_not_repeat'
-		    AND (branch IS NULL OR branch=?)`, branch)
+	rows, err := e.st.DB.QueryContext(ctx, visiblePinsSQL, branch)
 	if err != nil {
 		return nil, err
 	}

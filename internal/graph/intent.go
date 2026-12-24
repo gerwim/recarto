@@ -29,8 +29,14 @@ func intentOf(query string) searchIntent {
 			}
 		case "class", "classes", "struct", "structs", "interface", "interfaces", "enum", "trait", "type":
 			switch prev {
-			case "which", "what", "the", "a", "an", "find", "list", "show":
+			case "which", "what", "find", "list", "show":
 				return typeSearch
+			case "the", "a", "an":
+				// Asking how an operation works on a type still calls for
+				// the operation. Only a direct request prefers type definitions.
+				if !howQuestion.MatchString(strings.TrimSpace(query)) {
+					return typeSearch
+				}
 			}
 		case "method", "function", "routine":
 			return implementationSearch
@@ -69,11 +75,14 @@ func (intent searchIntent) kindWeight(kind string) float64 {
 		}
 		return .85
 	}
-	switch kind {
-	case "function", "method", "constructor":
+	if isOperationKind(kind) {
 		return 1
 	}
 	return .75
+}
+
+func isOperationKind(kind string) bool {
+	return kind == "function" || kind == "method" || kind == "constructor"
 }
 
 func (intent searchIntent) priority(r SearchResult) int {

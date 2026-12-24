@@ -31,7 +31,7 @@ func Interpret(task string, resolved []string) Query {
 		task, q.explain = terms.Explanation(task)
 	}
 	task = graph.WithoutSubjects(task, resolved)
-	for raw, numeric := range evidenceWords(task) {
+	for raw, numeric := range evidenceWords(task, terms.CodeWords(task)) {
 		word := strings.ToLower(raw)
 		if len(word) > 64 || terms.IsPromptWord(word) || slices.Contains(q.residual, word) {
 			continue
@@ -50,15 +50,15 @@ func Interpret(task string, resolved []string) Query {
 // Keep a number intact across decimal separators. A digit inside
 // an identifier or part of a longer literal does not establish that
 // the requested value occurs in a statement.
-func evidenceWords(text string) iter.Seq2[string, bool] {
+func evidenceWords(text string, parts iter.Seq2[int, string]) iter.Seq2[string, bool] {
 	return func(yield func(string, bool) bool) {
 		through := 0
-		for i, word := range terms.Words(text) {
+		for i, word := range parts {
 			if i < through {
 				continue
 			}
 			first, _ := utf8.DecodeRuneInString(word)
-			numeric := unicode.IsNumber(first)
+			numeric := unicode.IsNumber(first) && strings.IndexFunc(word, unicode.IsLetter) < 0
 			if numeric {
 				through = numberEnd(text, i+len(word))
 				before, _ := utf8.DecodeLastRuneInString(text[:i])
@@ -115,7 +115,7 @@ func (m matcher) match(text string) coverage {
 		return 0
 	}
 	var result coverage
-	for raw, numeric := range evidenceWords(text) {
+	for raw, numeric := range evidenceWords(text, terms.IndexWords(text)) {
 		if len(raw) > 64 {
 			continue
 		}

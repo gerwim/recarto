@@ -113,16 +113,15 @@ func codeAliases(word string) []string {
 // Code often joins words into a single token (deepcopy, filename).
 // Search for these pairs only in names so incidental words elsewhere
 // in a long description do not swamp direct hits.
-func conceptMatch(words []string) string {
-	original := orMatch(withSynonyms(words))
+func compoundNames(words []string) string {
 	if len(words) < 2 {
-		return original
+		return ""
 	}
 	pairs := make([]string, 0, len(words)-1)
 	for i := 1; i < len(words); i++ {
 		pairs = append(pairs, words[i-1]+words[i])
 	}
-	return original + " OR name: (" + orMatch(pairs) + ")"
+	return "name: (" + orMatch(pairs) + ")"
 }
 
 // MatchesTerm applies the lexical rules used for ranking code to a pair

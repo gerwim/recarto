@@ -202,7 +202,10 @@ func StatementNode(n *sitter.Node) *sitter.Node {
 // level. Some grammars omit a field name for the condition or return.
 func StatementFlow(n *sitter.Node) (control, terminal bool) {
 	switch n.Kind() {
-	case "if", "unless", "if_expression", "if_statement", "guard_statement":
+	case "if", "unless", "if_expression", "if_statement", "guard_statement",
+		"expression_switch_statement", "type_switch_statement", "select_statement",
+		"switch_expression", "switch_statement", "when_expression", "match_expression",
+		"match_statement", "case_statement", "case", "case_match":
 		return true, false
 	case "return", "return_statement", "return_expression", "raise_statement",
 		"throw_statement", "throw_expression", "control_transfer_statement", "flow_control_statement":

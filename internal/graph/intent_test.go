@@ -4,17 +4,20 @@ import "testing"
 
 func TestSearchIntent(t *testing.T) {
 	for query, want := range map[string]searchIntent{
-		"Which tests cover cancellation?":                     testSearch,
-		"Where are the unit tests for partial writes?":        testSearch,
-		"Tests for decimal parsing":                           testSearch,
-		"List integration tests that exercise event replay":   testSearch,
-		"Which function tests whether a path is absolute?":    implementationSearch,
-		"Where does TestRunner save coverage reports?":        implementationSearch,
-		"How is the content type determined?":                 implementationSearch,
-		"How do I test whether a document is valid?":          implementationSearch,
-		"Which interface describes storage?":                  typeSearch,
-		"Find the class that serializes a delivery receipt":   typeSearch,
-		"Locate the struct implementing a doubly linked list": typeSearch,
+		"Which tests cover cancellation?":                         testSearch,
+		"Where are the unit tests for partial writes?":            testSearch,
+		"Tests for decimal parsing":                               testSearch,
+		"List integration tests that exercise event replay":       testSearch,
+		"Which function tests whether a path is absolute?":        implementationSearch,
+		"Where does TestRunner save coverage reports?":            implementationSearch,
+		"How is the content type determined?":                     implementationSearch,
+		"How do I test whether a document is valid?":              implementationSearch,
+		"How is a request routed to a type handler?":              implementationSearch,
+		"How does a class loader resolve paths?":                  implementationSearch,
+		"How does the serializer choose a class for each record?": implementationSearch,
+		"Which interface describes storage?":                      typeSearch,
+		"Find the class that serializes a delivery receipt":       typeSearch,
+		"Locate the struct implementing a doubly linked list":     typeSearch,
 	} {
 		if got := intentOf(query); got != want {
 			t.Errorf("%q got intent %d, want %d", query, got, want)

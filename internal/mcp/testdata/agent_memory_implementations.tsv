@@ -1,0 +1,57 @@
+title	body	task
+Django cookie sessions	The signed session store calls signing.loads on the key with the configured serializer. Its maximum age comes from get_session_cookie_age.	What limits the age of a session when we read it back from a signed cookie?
+?	?	How often is the cookie signing key rotated?
+SQLite startup	Django's SQLite backend calls Database.connect, registers functions and enables foreign key enforcement on the new connection.	Why are foreign key constraints active on a freshly opened Django connection?
+?	?	What is the SQLite busy timeout for a new connection?
+Compression middleware	Django keeps the original response when the gzip result is at least as large as the input.	Can compression make our Django response bigger or will the server fall back to plain bytes?
+?	?	What compression level does Django set for gzip?
+Multipart upload handlers	In Django's multipart loop a handler can return None to keep the current chunk from being passed down the chain.	Can a handler consume a piece of an upload without passing it to the next handler?
+?	?	Does Django write large uploads to a specific temporary directory?
+Gin credentials	Gin's BasicAuthForRealm looks up the Authorization header. An unknown credential results in a challenge and a 401.	What happens if the login details supplied to Gin's basic auth middleware are wrong?
+?	?	Which password hashing algorithm does the Gin login use?
+Gin request binding	YAML decoding has to succeed before the object reaches Gin's validator. A decoder error returns immediately.	Is a partially parsed request still validated when the YAML parser fails?
+?	?	How do we configure the YAML parser to reject unknown keys?
+XML responses	Gin renders XML using the standard library encoder directly on the response writer.	Does the Gin handler have to build the entire XML reply in memory first?
+?	?	Which indentation setting does Gin use for pretty printed XML?
+Gin file persistence	SaveUploadedFile uses io.Copy to stream from the input to the output and returns the copy error.	Where does a write error go if Gin fails while saving an upload?
+?	?	How much disk space can a single Gin upload consume?
+Bash completions	Clap's Bash generator emits a complete command with the -F option naming the shell function.	How is a completion function attached to a command in Bash?
+?	?	Where should users install the Bash completion file?
+Clap usage template	Clap selects the no-arguments template only when positional arguments, options and subcommands are all absent from the help view.	Why does adding a visible subcommand change the layout of our CLI help?
+?	?	Which help template controls the colour of the command name?
+Subcommand inference	Clap's prefix lookup checks that the iterator has no second match. Exact names get another chance if the prefix is ambiguous.	What keeps a short command name from selecting one of two possible completions?
+?	?	Do subcommand aliases get converted to lowercase before matching?
+Terminal layout	The Unicode-aware display_width implementation accumulates the widths returned by ch_width for individual characters.	How is the width of the text in terminal columns calculated?
+?	?	Which fonts are available for drawing Unicode characters in help?
+Vite WebSocket setup	The token check uses timingSafeEqual on buffers containing the submitted token and the configured WebSocket token.	Which operation compares the client and server tokens during a Vite socket handshake?
+?	?	How long is the WebSocket token valid before it expires?
+Secure server memory	Vite creates its HTTP/2 server with maxSessionMemory set to 1000 to accommodate many requests.	Why did we raise the HTTP/2 memory allowance in Vite?
+?	?	Where does the HTTP/2 server load its private key?
+Vite environment discovery	loadEnv calls getEnvFilesForMode with the active mode and environment directory before reading the files.	What determines the list of dotenv files Vite tries to read?
+?	?	Can users change the syntax for variable expansion inside dotenv files?
+Asset embedding	Vite's default inline decision requires fewer bytes than the configured limit. Git LFS placeholder files are excluded.	Why can a very small Git LFS file still be left out of the bundle?
+?	?	Does Vite embed a copyright notice when it inlines an asset?
+Dapper tuple mapping	The value tuple deserializer examines declared public instance fields and gives Rest separate treatment.	Which field of a nested tuple does Dapper handle separately?
+?	?	How does Dapper map a JSON array to a tuple?
+Dapper asynchronous connections	TryOpenAsync forwards the cancellation token to DbConnection.OpenAsync.	Can my cancellation request reach the database driver while Dapper is still opening the connection?
+?	?	How many times does Dapper retry a failed connection attempt?
+Type handler registration	Dapper's AddTypeHandlerCore calls PurgeQueryCache so the query cache can no longer reuse the old mapping.	Do we need to clear cached queries ourselves after installing a Dapper handler?
+?	?	What limit does Dapper impose on the number of registered handlers?
+Dapper parameter expansion	PackListParameters calculates how many additional parameters to add using GetListPaddingExtraCount.	What decides how much padding a SQL list receives?
+?	?	Which database engines support arrays instead of expanding a list into parameters?
+Jackson response lifetime	Retrofit's Jackson converter reads the byte stream and closes the response in a finally block.	If converting the network reply to an object fails, who releases the body?
+?	?	How do I change Jackson's date format for API responses?
+Retrofit cancellation	Once an OkHttp call exists the cancel path forwards cancellation to that call.	Does stopping a Retrofit operation affect the active transport request?
+?	?	How do I set the default network request timeout?
+Outgoing query strings	In the ordinary unencoded case Retrofit uses the URL builder's addQueryParameter method to append the name and value.	What operation puts an unescaped parameter into the request URL?
+?	?	How are sensitive query parameters hidden in the access log?
+Service method initialization	Retrofit uses putIfAbsent to install a lock in the service method cache. The winning thread populates the entry before unlocking.	What prevents two threads from building the same service method at startup?
+?	?	Can callers evict a cached Retrofit service method explicitly?
+Redis channel fanout	Redis relays a publication to other cluster nodes through clusterPropagatePublish with the channel, message and sharding flag.	What function forwards a published message across the Redis cluster?
+?	?	How long does Redis retain channel messages for disconnected subscribers?
+Snapshot trailer	Redis uses rioWrite to append an eight-byte checksum to the RDB output stream.	How many bytes does the integrity check occupy at the end of the snapshot?
+?	?	Which scheduler decides when to take a database snapshot?
+Redis point distance	GEODIST divides the result of geohashGetDistance by the conversion factor for the requested unit.	Where is the distance between two saved points converted to the units the caller requested?
+?	?	What precision does Redis use to store longitude and latitude?
+HyperLogLog estimate	The final count in hllCount uses llroundl to round the estimate derived from the register histogram.	How is the approximate unique count turned into an integer?
+?	?	How many bits are allocated for each HyperLogLog register?

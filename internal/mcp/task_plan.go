@@ -14,6 +14,7 @@ type taskRequest struct {
 	in                  TaskContextInput
 	clues               graph.TaskHints
 	settings            *configsearch.Query
+	candidate           *TaskSymbol
 	code, literal       string
 	history, cause, fix bool
 }

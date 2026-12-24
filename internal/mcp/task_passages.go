@@ -12,6 +12,8 @@ import (
 	"github.com/gerwim/recarto/internal/retrieval"
 )
 
+const sourceOversize = "Source exceeds budget. Use ref with get_code_snippet."
+
 type passagePolicy struct {
 	adaptive       bool
 	expand         expansion
@@ -120,6 +122,10 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 	if policy.adaptive && len(notes) == 0 {
 		chosen = view.continueCall(ctx, a, &out, chosen, budget)
 	}
+	if len(chosen) == 1 && len(notes) == 0 && len(clues.Names)+len(clues.Files) == 0 &&
+		policy.expand != locationsOnly && !clues.Definition && !plan.history && plan.needsSource(matches[0]) {
+		chosen = view.support(ctx, a, &out, chosen, budget)
+	}
 	usage := view.addSource(&out, chosen, topIndex, budget)
 	for _, note := range notes {
 		addNote(note)
@@ -132,6 +138,14 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 		// expand memory scope or earn credit for delivered source.
 		out.addTaskSymbol(symbols[location], budget)
 	}
+	if policy.expand == callsOrMembers {
+		member, err := plan.addTypeMember(ctx, &out, matches, budget, pool.spent)
+		if err != nil {
+			return TaskContextOutput{}, err
+		}
+		usage = append(usage, member)
+	}
+	plan.addSuggestion(&out, budget)
 	return out.finish(ctx, budget, delivered, usage...)
 }
 
@@ -188,7 +202,7 @@ func (v passageView) addSource(out *TaskContextOutput, chosen []retrieval.Passag
 		if !appendWithin(&out.Symbols, top, out, &out.BudgetUsed, budget) {
 			out.addTaskSymbol(v.symbols[topIndex], budget)
 		}
-		reason := "Source exceeds budget. Use ref with get_code_snippet."
+		reason := sourceOversize
 		if v.pool.sources[topIndex].Definition.Text == "" {
 			reason = "No verified source available for the leading match."
 		}
@@ -206,7 +220,7 @@ func (v passageView) addSource(out *TaskContextOutput, chosen []retrieval.Passag
 }
 
 func (v passageView) addConnection(out *TaskContextOutput, chosen []retrieval.Passage, budget int) {
-	if len(chosen) != 2 {
+	if len(chosen) != 2 || len(out.Calls) != 0 {
 		return
 	}
 	site, reverse, ok := v.pool.sources[chosen[1].Index].Connection(chosen[0], chosen[1])
