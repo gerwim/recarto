@@ -17,6 +17,25 @@ type topicWords uint16
 
 func (m topicWords) count() int { return bits.OnesCount16(uint16(m)) }
 
+// Source scans need only a bit per term to record direct matches.
+// Keep the full scores only when semantic ranking needs them.
+func (r *conceptRanker) wordCoverage(word string) topicWords {
+	if matched, ok := r.lexical[word]; ok {
+		return matched
+	}
+	scores := r.word(word)
+	var matched topicWords
+	for i, s := range scores[:len(r.words)] {
+		if s >= .75 {
+			matched |= 1 << i
+		}
+	}
+	if r.lexical != nil {
+		r.lexical[word] = matched
+	}
+	return matched
+}
+
 func (r *conceptRanker) matching(words []string) topicWords {
 	matched, _ := r.coverage(words)
 	return matched
@@ -29,13 +48,7 @@ func (r *conceptRanker) coverage(words []string) (topicWords, bool) {
 	var matched topicWords
 	all := len(words) > 0
 	for _, word := range words {
-		scores := r.word(word)
-		var current topicWords
-		for i, score := range scores[:len(r.words)] {
-			if score >= .75 {
-				current |= 1 << i
-			}
-		}
+		current := r.wordCoverage(word)
 		all = all && current != 0
 		matched |= current
 	}
@@ -70,10 +83,10 @@ func (r *conceptRanker) longestRun(words []string, skip topicWords) int {
 		if graphFiller(word) {
 			continue
 		}
-		scores := r.word(word)
+		current := r.wordCoverage(word) &^ skip
 		// Traverse backwards to extend only runs ending on the previous word.
 		for j := len(r.words) - 1; j >= 0; j-- {
-			if skip&(1<<j) != 0 || scores[j] < .75 {
+			if current&(1<<j) == 0 {
 				runs[j] = 0
 				continue
 			}

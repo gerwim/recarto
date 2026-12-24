@@ -125,7 +125,8 @@ func (r *conceptRanker) memberScore(lexical *conceptRanker, h *conceptHit, body 
 
 // Require containment for nested methods. A detached receiver can also
 // establish ownership when the type is unique in this exact file and
-// the fully qualified name agrees.
+// the fully qualified name agrees. An inherent impl is a separate
+// container. Its unqualified receiver, scope and file must all agree.
 func memberHits(ctx context.Context, c store.Conn, worktree string, o SearchResult, limit int, hits *[]conceptHit) error {
 	return store.ReadRows(ctx, c, `
 SELECT n.id,n.name,n.qualified_name,n.kind,n.start_line,n.is_test,n.signature,n.body_form,
@@ -139,9 +140,18 @@ SELECT n.id,n.name,n.qualified_name,n.kind,n.start_line,n.is_test,n.signature,n.
  WHERE o.id=? AND o.kind=? AND o.qualified_name=? AND f.worktree=? AND f.path=? AND f.content_hash=?
    AND n.kind IN ('method','function','constructor')
    AND (parent.src_node_id=o.id OR (
-        parent.src_node_id IS NULL AND n.kind='method' AND n.parent_name=o.name
+        n.kind='method' AND n.parent_name=o.name
         AND n.qualified_name=o.qualified_name || '.' || n.name
-        AND NOT EXISTS (SELECT 1 FROM nodes other WHERE other.file_id=o.file_id AND other.name=o.name AND other.id<>o.id)))
+        AND (
+            (parent.src_node_id IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM nodes other WHERE other.file_id=o.file_id AND other.name=o.name AND other.id<>o.id))
+            OR (o.kind IN ('struct','enum') AND EXISTS (
+                 SELECT 1 FROM nodes block WHERE block.id=parent.src_node_id AND block.file_id=o.file_id
+                   AND block.kind='impl' AND block.dispatch='inherent' AND block.qualified_name=o.qualified_name)
+                AND NOT EXISTS (
+                 SELECT 1 FROM nodes other WHERE other.file_id=o.file_id AND other.id<>o.id
+                   AND other.qualified_name=o.qualified_name AND other.kind IN ('type','trait','struct','enum')))
+        )))
  ORDER BY n.start_byte,n.id LIMIT ?`,
 		func(rows *sql.Rows) error {
 			for rows.Next() {

@@ -27,3 +27,19 @@
 (var_spec name: (identifier) @bind.local type: (_) @bind.type)
 (short_var_declaration) @go.values
 (var_spec !type value: (expression_list)) @go.values
+
+; Unqualified calls may bind to another file in the same package.
+; Keep value names even when they have no useful type information.
+(package_clause (package_identifier) @go.package)
+(import_spec name: [(dot) (package_identifier)] @go.binding)
+[(var_spec name: (identifier) @go.binding)
+ (const_spec (identifier) @go.binding)
+ (type_spec name: (type_identifier) @go.binding)
+ (type_alias name: (type_identifier) @go.binding)
+ (parameter_declaration name: (identifier) @go.binding)
+ (variadic_parameter_declaration name: (identifier) @go.binding)
+ (type_parameter_declaration name: (identifier) @go.binding)
+ (short_var_declaration left: (expression_list (identifier) @go.binding))
+ (range_clause left: (expression_list (identifier) @go.binding))
+ (receive_statement left: (expression_list (identifier) @go.binding))
+ (type_switch_statement alias: (expression_list (identifier) @go.binding))]

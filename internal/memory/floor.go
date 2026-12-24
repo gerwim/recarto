@@ -150,3 +150,48 @@ func coverage(query []string, text string, weights map[string]float64) float64 {
 	}
 	return matched / total
 }
+
+// With embeddings off, one or two recorded words can have much less
+// IDF than the rest of a question, especially in small stores. If the
+// normal floor found nothing, look for a single short note covering
+// at least half the subject. A lone word must cover it completely.
+func (m *textMatches) recoverKeywords(q RecallQuery, tokens []string, hits []LexResult, docs map[string]textEvidence) {
+	if q.LexicalOnly || q.Baseline || len(q.Files)+len(q.Symbols) != 0 || !prose(q.TaskHint) || terms.HasLiteral(q.TaskHint) {
+		return
+	}
+	var subject []string
+	for _, word := range tokens {
+		if !terms.IsPromptWord(word) {
+			subject = append(subject, word)
+		}
+	}
+	if len(subject) == 0 || len(subject) == len(tokens) {
+		return
+	}
+	unit := make(map[string]float64, len(subject))
+	for _, word := range subject {
+		unit[word] = 1
+	}
+	minimum := .5
+	if len(subject) <= 2 {
+		minimum = 1
+	}
+	var best float64
+	winner := -1
+	for i, hit := range hits {
+		score := coverage(subject, docs[hit.ID].shortText, unit)
+		if score < minimum {
+			continue
+		}
+		switch {
+		case score > best:
+			winner, best = i, score
+		case score == best:
+			winner = -1
+		}
+	}
+	if winner >= 0 {
+		m.ranks[hits[winner].ID] = textRank{lexical: reciprocalRank(winner)}
+		m.related = true
+	}
+}

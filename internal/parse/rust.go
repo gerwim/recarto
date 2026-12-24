@@ -96,12 +96,36 @@ func rustReceiverName(name string) string {
 	return strings.ReplaceAll(name, "::", ".")
 }
 
+// An inherent impl can supply members for an unqualified local type.
+// A scoped path such as other::Queue loses its qualifier in rustType,
+// so check the original syntax here, before names enter the graph.
+func rustInherentImpl(n *sitter.Node) bool {
+	if n.HasError() || n.ChildByFieldName("trait") != nil {
+		return false
+	}
+	scope := n.Parent()
+	if scope != nil && scope.Kind() == "declaration_list" {
+		scope = scope.Parent()
+	}
+	if scope == nil || scope.Kind() != "source_file" && scope.Kind() != "mod_item" {
+		return false
+	}
+	receiver := n.ChildByFieldName("type")
+	if receiver != nil && receiver.Kind() == "generic_type" {
+		receiver = receiver.ChildByFieldName("type")
+	}
+	return receiver != nil && receiver.Kind() == "type_identifier" && !receiver.IsMissing()
+}
+
 // A Rust associated function has no receiver. It can be named through
 // Type::method or Self::method but cannot answer value.method().
 func (f *extraction) rustDeclaration(n *sitter.Node, s *Symbol) []*sitter.Node {
 	nodes := withAttributes(n, "attribute_item")
 	if s.Kind == "impl" {
 		s.Name = rustReceiverName(s.Name)
+		if rustInherentImpl(n) {
+			s.Dispatch = "inherent"
+		}
 	}
 	if s.Kind == "impl" || s.Kind == "trait" {
 		// A leading const is a sibling. A modifier after pub is already

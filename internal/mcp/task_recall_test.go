@@ -40,8 +40,13 @@ func memoryTaskRows(t *testing.T, file string, columns [3]string) [][]string {
 // not recorded about a topic that is present in the collection.
 func memoryTaskFixture(t *testing.T, file string) (*app.App, []memoryTaskCase) {
 	t.Helper()
+	return memoryTasksInMode(t, file, "1")
+}
+
+func memoryTasksInMode(t *testing.T, file, mode string) (*app.App, []memoryTaskCase) {
+	t.Helper()
 	t.Setenv("RECARTO_RECALL_FLOOR", "1")
-	t.Setenv("RECARTO_SEMANTIC", "1")
+	t.Setenv("RECARTO_SEMANTIC", mode)
 	a := newTestApp(t, "main")
 	ctx := t.Context()
 	a.Git.Worktree = t.TempDir()
@@ -67,6 +72,29 @@ func memoryTaskFixture(t *testing.T, file string) (*app.App, []memoryTaskCase) {
 		cases[i].id = id
 	}
 	return a, cases
+}
+
+// Supplying the title models a caller that knows the subject of a
+// decision but uses an ordinary question around it. This is a separate
+// check from paraphrase retrieval with the local models enabled.
+func TestTaskMemoryKeywordQuestions(t *testing.T) {
+	for _, file := range []string{
+		"agent_memory.tsv", "agent_memory_transfer.tsv",
+		"agent_memory_implementations.tsv", "agent_memory_neighbors.tsv",
+	} {
+		t.Run(file, func(t *testing.T) {
+			a, cases := memoryTasksInMode(t, file, "0")
+			for i := range cases {
+				if cases[i].id != "" {
+					cases[i].task = "What did we decide about " + strings.ToLower(cases[i].title) + "?"
+				}
+			}
+			got := evaluateTaskMemories(t, a, cases)
+			if got.positive == 0 || got.first != got.positive || got.empty != got.negative {
+				t.Errorf("keyword question results: %+v", got)
+			}
+		})
+	}
 }
 
 func TestTaskMemoryRetrieval(t *testing.T) {
@@ -112,6 +140,17 @@ func TestTaskMemoryImplementationPairs(t *testing.T) {
 	got := evaluateTaskMemories(t, a, cases)
 	if got.positive != 28 || got.nearby != 28 || got.first < 22 || got.found < 23 || got.withheld < 4 {
 		t.Errorf("implementation note quality regressed: %+v", got)
+	}
+}
+
+// These synthetic teams record a policy or an incident, then ask for
+// that fact and a different detail about the same topic. Measure nearby
+// suggestions separately from answers supported by a recorded note.
+func TestTaskMemoryNeighbors(t *testing.T) {
+	a, cases := memoryTaskFixture(t, "agent_memory_neighbors.tsv")
+	got := evaluateTaskMemories(t, a, cases)
+	if got.positive != 24 || got.nearby != 24 || got.found != got.positive {
+		t.Fatalf("a recorded fact was lost from the memory pairs: %+v", got)
 	}
 }
 

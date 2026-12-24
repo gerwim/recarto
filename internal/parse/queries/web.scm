@@ -35,3 +35,18 @@
   (member_expression property: (property_identifier) @name)
   (call_expression function: [(identifier) @name (member_expression property: (property_identifier) @name)])
 ]) @reference.annotation
+
+; Imported functions can be shadowed without another function declaration.
+; Check binding patterns and assignments before attributing a bare call.
+(formal_parameters) @web.binding
+(arrow_function parameter: (identifier) @web.binding)
+(variable_declarator name: (_) @web.binding)
+(catch_clause parameter: (_) @web.binding)
+(function_expression name: (identifier) @web.binding)
+(generator_function name: (identifier) @web.binding)
+(for_in_statement left: (_) @web.write)
+(assignment_expression left: (_) @web.write)
+(augmented_assignment_expression left: (_) @web.write)
+(update_expression argument: (_) @web.write)
+(with_statement) @web.write
+(namespace_import (identifier) @web.binding)

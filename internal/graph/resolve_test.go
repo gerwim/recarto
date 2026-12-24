@@ -299,12 +299,12 @@ func TestResolveDenormalizeFoldMatchesTierOrder(t *testing.T) {
 	}
 	// Edge 2 (S5-only, same-file beats cross-dir): two funcs named Pick; the caller
 	// shares a file with one of them, so locality must pick the same-file target.
-	sameFile := []byte("package p\nfunc Caller(){ Pick() }\nfunc Pick(){}\n")
-	if err := e.IndexFile(ctx, "/wt", "pkg/local.go", sameFile, 1, int64(len(sameFile))); err != nil {
+	sameFile := []byte("void Pick(){}\nvoid Caller(){ Pick(); }\n")
+	if err := e.IndexFile(ctx, "/wt", "pkg/local.c", sameFile, 1, int64(len(sameFile))); err != nil {
 		t.Fatal(err)
 	}
-	crossDir := []byte("package p\nfunc Pick(){}\n")
-	if err := e.IndexFile(ctx, "/wt", "other/remote.go", crossDir, 1, int64(len(crossDir))); err != nil {
+	crossDir := []byte("void Pick(){}\n")
+	if err := e.IndexFile(ctx, "/wt", "other/remote.c", crossDir, 1, int64(len(crossDir))); err != nil {
 		t.Fatal(err)
 	}
 	// Edge 3 (S6-only): new Gadget() with no explicit ctor binds to the class.
@@ -333,8 +333,8 @@ SELECT n.qualified_name, COALESCE(ec.method,''), f.path
 	if qn, method, _ := winnerOf("Run", ""); qn != "N.Svc.Run" || method != "self" {
 		t.Errorf("edge1 winner = %q via %q, want N.Svc.Run via self (highest confidence)", qn, method)
 	}
-	if _, method, path := winnerOf("Pick", ""); path != "pkg/local.go" || method != "name" {
-		t.Errorf("edge2 winner path = %q via %q, want pkg/local.go via name (same-file locality)", path, method)
+	if _, method, path := winnerOf("Pick", ""); path != "pkg/local.c" || method != "name" {
+		t.Errorf("edge2 winner path = %q via %q, want pkg/local.c via name (same-file locality)", path, method)
 	}
 	if qn, method, _ := winnerOf("Gadget", ""); qn != "G.Gadget" || method != "ctor" {
 		t.Errorf("edge3 winner = %q via %q, want G.Gadget via ctor", qn, method)

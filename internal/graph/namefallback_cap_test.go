@@ -18,7 +18,9 @@ func TestNameFallbackSkipsHyperCommonNames(t *testing.T) {
 	for i := 0; i < 51; i++ { // 51 > 50 -> hyper-common
 		writeFile(t, wt, fmt.Sprintf("u%02d.go", i), "package p\nfunc Ubiquitous(){}")
 	}
-	writeFile(t, wt, "caller.go", "package p\nfunc Rare(){}\nfunc Caller(){ Ubiquitous(); Rare() }")
+	// No package match, so both calls reach the name fallback.
+	writeFile(t, wt, "other/rare.go", "package p\nfunc Rare(){}")
+	writeFile(t, wt, "caller.go", "package p\nfunc Caller(){ Ubiquitous(); Rare() }")
 	if err := e.Reconcile(ctx, wt, FSSource{Root: wt}); err != nil {
 		t.Fatal(err)
 	}

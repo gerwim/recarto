@@ -12,18 +12,25 @@ import (
 // compared to the query only once. No repository vocabulary or prompt text
 // is retained between calls.
 type conceptRanker struct {
-	query  conceptQuery
-	model  *embedding.Model
-	words  []queryWord
-	pooled []float32
-	cache  map[string]wordScores
-	buffer embedding.Buffer
+	query   conceptQuery
+	model   *embedding.Model
+	words   []queryWord
+	pooled  []float32
+	scores  map[string]wordScores
+	lexical map[string]topicWords
+	buffer  embedding.Buffer
+	fields  wordBuffer
 }
 
 type wordScores [maxConceptTerms]float64
 
 func newConceptRanker(q conceptQuery, model *embedding.Model) *conceptRanker {
-	r := &conceptRanker{query: q, model: model, cache: make(map[string]wordScores)}
+	r := &conceptRanker{query: q, model: model}
+	if model == nil {
+		r.lexical = make(map[string]topicWords)
+	} else {
+		r.scores = make(map[string]wordScores)
+	}
 	for _, word := range q.words {
 		r.words = append(r.words, queryWord{word, codeAliases(word), model.Embed(word)})
 	}
@@ -75,7 +82,7 @@ func (q queryWord) match(word string, vector []float32, explain bool) float64 {
 }
 
 func (r *conceptRanker) word(word string) wordScores {
-	if s, ok := r.cache[word]; ok {
+	if s, ok := r.scores[word]; ok {
 		return s
 	}
 	var out wordScores
@@ -91,7 +98,9 @@ func (r *conceptRanker) word(word string) wordScores {
 			out[i] = max(out[i], .95)
 		}
 	}
-	r.cache[word] = out
+	if r.scores != nil {
+		r.scores[word] = out
+	}
 	return out
 }
 
@@ -133,12 +142,13 @@ func (r *conceptRanker) scoreFields(h *conceptHit, lexical float64) conceptRank 
 			}
 		}
 	}
-	add(searchWords(h.result.Name, 24), 1)
+	name := searchWords(h.result.Name, 24)
+	add(name, 1)
 	title := similarity(r.pooled, r.buffer.Embed(r.model, text.String()))
 	if i := lastDot(h.result.QualifiedName); i >= 0 {
 		add(searchWords(h.result.QualifiedName[:i], 24), .75)
 	}
-	add(strings.Fields(h.declaration), .7)
+	add(strings.Fields(r.declaration(h, name)), .7)
 	add(strings.Fields(h.location), .75)
 	add(strings.Fields(h.documentation), .82)
 	if h.behavior != nil {
@@ -187,4 +197,34 @@ func (r *conceptRanker) evidence(strong int, coverage, pooled float64) matchEvid
 		return strongMatch
 	}
 	return partialMatch
+}
+
+// declarationTerms ends at the first assignment to avoid indexing
+// initializer values. A function supplied by assignment can still have
+// a parameter list there. Recover it only to corroborate a requested
+// operation already in the candidate set. An incidental parameter like
+// "user" must not put every handler on a page about user registration.
+func (r *conceptRanker) declaration(h *conceptHit, name []string) string {
+	s := h.result
+	if !isOperationKind(s.Kind) || len(r.words) < 3 || !r.query.openQuestion() {
+		return h.declaration
+	}
+	i := strings.IndexAny(s.Signature, "(={\"'`")
+	if i < 0 || s.Signature[i] != '=' {
+		return h.declaration
+	}
+	if _, full := r.coverage(name); !full {
+		return h.declaration
+	}
+	// As for other declarations, stop at a default, literal or body.
+	tail := strings.TrimSpace(s.Signature[i+1:])
+	tail = strings.TrimSpace(strings.TrimPrefix(tail, "async"))
+	tail = strings.TrimSpace(strings.TrimPrefix(tail, "function"))
+	if !strings.HasPrefix(tail, "(") {
+		return h.declaration
+	}
+	if end := strings.IndexByte(tail, ')'); end >= 0 {
+		tail = tail[:end+1]
+	}
+	return declarationTerms(s.Signature[:i] + tail)
 }

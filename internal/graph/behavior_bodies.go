@@ -234,5 +234,8 @@ func coversOperation(impl, other *conceptHit) bool {
 		return false
 	}
 	x, y := impl.behavior, other.behavior
-	return x != nil && y != nil && y.name != 0 && y.scope&^x.scope == 0 && y.doc&^(x.doc|x.scope) == 0
+	// A matching name and path cannot replace a process whose calls
+	// account for additional parts of the question.
+	return x != nil && y != nil && y.name != 0 && y.scope&^x.scope == 0 &&
+		y.via&^(x.via|x.scope) == 0 && y.doc&^(x.doc|x.scope) == 0
 }

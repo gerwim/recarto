@@ -7,38 +7,96 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"hash"
+	"io"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
 )
 
-// bodyHasher reuses one digest and buffer for a file. Buffering the small
-// token tags avoids a heap allocation and a hash call per string or byte.
-// The only writer is SHA-256, whose writes cannot fail.
+// Hash every declaration's syntax without formatting or comments. A
+// declaration can contain several more (a class and its methods). Capture
+// the bytes of a nested declaration during the enclosing walk and feed
+// them to both digests. The SHA-256 input for each stays identical to
+// walking its own declaration in isolation.
 type bodyHasher struct {
-	digest hash.Hash
+	lang    string
+	src     []byte
+	symbols []Symbol
+	nested  map[uintptr]int
+}
+
+// Siblings share one writer. Each depth has its own digest and forwards
+// the same bytes to the parent in source order.
+type bodyWriter struct {
+	*bodyHasher
 	buffer *bufio.Writer
+	digest hash.Hash
+	child  *bodyWriter
 }
 
-// hashSymbolNodes computes a 64-bit (16 lowercase hex char) SHA-256 prefix
-// over the symbol's syntax, excluding formatting and comments.
-func (h *bodyHasher) hashSymbolNodes(lang string, nodes []*sitter.Node, src []byte) string {
-	if h.digest == nil {
-		h.digest = sha256.New()
-		h.buffer = bufio.NewWriter(h.digest)
-	} else {
-		h.digest.Reset()
+func (h *bodyHasher) writer(parent *bufio.Writer) *bodyWriter {
+	d := sha256.New()
+	var dst io.Writer = d
+	if parent != nil {
+		dst = io.MultiWriter(d, parent)
 	}
-	for _, n := range nodes {
-		walkCode(h.buffer, lang, n, src)
-	}
-	_ = h.buffer.Flush()
-	return hex.EncodeToString(h.digest.Sum(nil)[:8])
+	return &bodyWriter{bodyHasher: h, digest: d, buffer: bufio.NewWriter(dst)}
 }
 
-func walkCode(h *bufio.Writer, lang string, n *sitter.Node, src []byte) {
+func (f *extraction) hashBodies() {
+	if len(f.bodies) == 0 {
+		return
+	}
+	h := bodyHasher{lang: f.Language, src: f.src, symbols: f.Symbols}
+	var end uint
+	for i, nodes := range f.bodies {
+		// Only a single node can be reused inside an enclosing walk.
+		// Multipart declarations can skip intervening siblings. The
+		// range check avoids a lookup table in files with flat scopes.
+		if s := f.Symbols[i]; s.EndByte > end {
+			end = s.EndByte
+		} else if len(nodes) == 1 {
+			if h.nested == nil {
+				h.nested = make(map[uintptr]int)
+			}
+			h.nested[nodes[0].Id()] = i
+		}
+	}
+	w := h.writer(nil)
+	for i, nodes := range f.bodies {
+		if h.symbols[i].BodyHash != "" {
+			continue
+		}
+		if len(nodes) == 1 {
+			delete(h.nested, nodes[0].Id())
+		}
+		w.hash(i, nodes)
+	}
+}
+
+func (w *bodyWriter) hash(index int, nodes []sitter.Node) {
+	w.digest.Reset()
+	for i := range nodes {
+		w.walkCode(&nodes[i])
+	}
+	_ = w.buffer.Flush()
+	w.symbols[index].BodyHash = hex.EncodeToString(w.digest.Sum(nil)[:8])
+}
+
+func (w *bodyWriter) walkCode(n *sitter.Node) {
 	if n == nil {
 		return
 	}
+	if len(w.nested) > 0 {
+		if i, ok := w.nested[n.Id()]; ok {
+			delete(w.nested, n.Id())
+			if w.child == nil {
+				w.child = w.writer(w.buffer)
+			}
+			w.child.hash(i, []sitter.Node{*n})
+			return
+		}
+	}
+	h, lang, src := w.buffer, w.lang, w.src
 	kind := n.Kind()
 	if lang == "rust" && kind == "block_comment" {
 		if word := recoveredRustKeyword(n, src); word != "" {
@@ -62,7 +120,7 @@ func walkCode(h *bufio.Writer, lang string, n *sitter.Node, src []byte) {
 	}
 	if isLiteralContainer(lang, kind) {
 		writeTag(h, "\x01L:", kind)
-		walkLiteral(h, lang, n, src)
+		w.literal(n)
 		_ = h.WriteByte('\x02')
 		return
 	}
@@ -83,12 +141,13 @@ func walkCode(h *bufio.Writer, lang string, n *sitter.Node, src []byte) {
 	}
 	writeTag(h, "\x01", kind)
 	for i := uint(0); i < count; i++ {
-		walkCode(h, lang, n.Child(i), src)
+		w.walkCode(n.Child(i))
 	}
 	_ = h.WriteByte('\x02')
 }
 
-func walkLiteral(h *bufio.Writer, lang string, n *sitter.Node, src []byte) {
+func (w *bodyWriter) literal(n *sitter.Node) {
+	h, lang, src := w.buffer, w.lang, w.src
 	cursor := n.StartByte()
 	var scan func(*sitter.Node)
 	scan = func(cur *sitter.Node) {
@@ -97,9 +156,9 @@ func walkLiteral(h *bufio.Writer, lang string, n *sitter.Node, src []byte) {
 			if isInterpolationExpr(lang, c.Kind()) {
 				writeLitSlice(h, src[cursor:c.StartByte()])
 				if isPythonDebugInterpolation(lang, c) {
-					walkPythonDebugInterpolation(h, lang, c, src)
+					w.debugInterpolation(c)
 				} else {
-					walkCode(h, lang, c, src)
+					w.walkCode(c)
 				}
 				cursor = c.EndByte()
 				continue
@@ -113,7 +172,8 @@ func walkLiteral(h *bufio.Writer, lang string, n *sitter.Node, src []byte) {
 	writeLitSlice(h, src[cursor:n.EndByte()])
 }
 
-func walkPythonDebugInterpolation(h *bufio.Writer, lang string, n *sitter.Node, src []byte) {
+func (w *bodyWriter) debugInterpolation(n *sitter.Node) {
+	h, src := w.buffer, w.src
 	writeTag(h, "\x01L:", "debug_interpolation")
 	var fs *sitter.Node
 	for i, count := uint(0), n.ChildCount(); i < count; i++ {
@@ -124,7 +184,7 @@ func walkPythonDebugInterpolation(h *bufio.Writer, lang string, n *sitter.Node, 
 	}
 	if fs != nil {
 		writeLitSlice(h, src[n.StartByte():fs.StartByte()])
-		walkLiteral(h, lang, fs, src)
+		w.literal(fs)
 		writeLitSlice(h, src[fs.EndByte():n.EndByte()])
 	} else {
 		writeLitSlice(h, src[n.StartByte():n.EndByte()])

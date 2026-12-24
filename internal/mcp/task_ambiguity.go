@@ -63,5 +63,8 @@ func (r taskRequest) explainAlternatives(ctx context.Context, out *TaskContextOu
 			usage = append(usage, pool.sources[p.Index].Definition.Usage(p.Text))
 		}
 	}
+	for _, p := range chosen {
+		out.includeInput(p.Index, q.WithInput(p, pool.sources[p.Index].Definition), budget, false)
+	}
 	return usage, nil
 }

@@ -576,3 +576,27 @@ trait Super: Send {}
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+func TestRustInherentImplDispatch(t *testing.T) {
+	parse := rustParser(t)
+	for _, tc := range []struct{ source, want string }{
+		{`impl Queue { fn drain(&mut self) {} }`, "inherent"},
+		{`mod jobs { impl<T> Queue<T> where T: Sync { fn next(&self) {} } }`, "inherent"},
+		{`impl<T> other::Queue<T> { fn new() {} }`, ""},
+		{`impl other::Run for Queue { fn run(&self) {} }`, ""},
+		{`impl<T> Read for &Queue<T> {}`, ""},
+		{`impl !Send for Queue {}`, ""},
+		{`fn scoped() { impl Queue { fn drain(&mut self) {} } }`, ""},
+		{`impl dyn Queue { fn drain(&self) {} }`, ""},
+	} {
+		var got []string
+		for _, s := range parse(tc.source).Symbols {
+			if s.Kind == "impl" {
+				got = append(got, s.Dispatch)
+			}
+		}
+		if len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%s: dispatch %q, want %q", tc.source, got, tc.want)
+		}
+	}
+}

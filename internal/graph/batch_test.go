@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gerwim/recarto/internal/store"
@@ -106,4 +107,82 @@ func TestGraphIDsCoverAllRowsAcrossBatches(t *testing.T) {
 	if total != distinct || total != last || total != reserved {
 		t.Fatalf("rows=%d distinct=%d max=%d reserved=%d", total, distinct, last, reserved)
 	}
+}
+
+type duplicateListing struct{ memSource }
+
+func (s duplicateListing) List() ([]FileEntry, error) {
+	files, err := s.memSource.List()
+	return append(files, files...), err
+}
+
+func TestBatchRollsBackSourcesFilesAndGraphsTogether(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	wt := t.TempDir()
+	src := duplicateListing{memSource{files: map[string]string{
+		"a.go": "package p\nfunc Retained() {}\nfunc Former() {}\n",
+	}}}
+	if err := e.Reconcile(ctx, wt, src); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := e.st.DB.QueryRow("SELECT id FROM nodes WHERE name='Retained'").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	check := func(files, deltas, calls int, names map[string]string) {
+		t.Helper()
+		for q, want := range map[string]int{
+			"SELECT count(*) FROM files":          files,
+			"SELECT count(*) FROM source_fts":     files,
+			"SELECT count(*) FROM semantic_files": files,
+			"SELECT count(*) FROM nodes":          len(names) + 1,
+			"SELECT count(*) FROM nodes_fts":      len(names) + 1,
+			"SELECT count(*) FROM graph_deltas":   deltas,
+			"SELECT count(*) FROM module_calls":   calls,
+		} {
+			var got int
+			if err := e.st.DB.QueryRow(q).Scan(&got); err != nil || got != want {
+				t.Errorf("%s = %d, %v, want %d", q, got, err, want)
+			}
+		}
+		var current string
+		if err := e.st.DB.QueryRow("SELECT id FROM nodes WHERE name='Retained'").Scan(&current); err != nil || current != id {
+			t.Errorf("retained id = %q, %v, want %q", current, err, id)
+		}
+		for name, path := range names {
+			for q, arg := range map[string]string{
+				`SELECT files.path FROM source_fts JOIN files ON files.source_rowid=source_fts.rowid
+				   WHERE source_fts MATCH ?`: sourceWordQuery(name),
+				`SELECT f.path FROM nodes_fts JOIN node_fts_rows m ON nodes_fts.rowid=m.fts_rowid
+				   JOIN nodes n ON n.id=m.node_id JOIN files f ON f.id=n.file_id
+				   WHERE nodes_fts MATCH ?`: "name:" + name,
+			} {
+				var got string
+				if err := e.st.DB.QueryRow(q, arg).Scan(&got); err != nil || got != path {
+					t.Errorf("%s [%s]: %q, %v, want %q", q, name, got, err, path)
+				}
+			}
+		}
+	}
+	src.files["a.go"] = "package p\nfunc Retained() {}\nfunc Replacement() {}\n"
+	src.files["b.go"] = "package p\nfunc Addition() { Retained() }\n"
+	// Force failures in both the declaration and relationship passes.
+	for _, target := range []string{"nodes WHEN new.name='Addition'", "module_calls WHEN new.name='Retained'"} {
+		if _, err := e.st.DB.Exec(`CREATE TRIGGER stop_batch BEFORE INSERT ON ` + target + `
+			BEGIN SELECT RAISE(ABORT,'stop graph insert'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Reconcile(ctx, wt, src); err == nil || !strings.Contains(err.Error(), "stop graph insert") {
+			t.Fatalf("batch error on %s = %v", target, err)
+		}
+		check(1, 0, 0, map[string]string{"former": "a.go"})
+		if _, err := e.st.DB.Exec("DROP TRIGGER stop_batch"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Reconcile(ctx, wt, src); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 2, 1, map[string]string{"replacement": "a.go", "addition": "b.go"})
 }

@@ -15,7 +15,7 @@ func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang 
 	wt := checkout.worktree
 	var files []sourceCandidate
 	var paths []string
-	var byFile map[string][]conceptHit
+	var byFile map[string][]*conceptHit
 	err := e.st.ReadTx(ctx, func(c store.Conn) error {
 		var err error
 		files, err = ranking.lexical.query.sourceFiles(ctx, c, wt, lang)
@@ -45,12 +45,12 @@ func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang 
 			h.location = location
 			h.result.fileHash = file.hash
 			fileScore := file.score / files[0].score
-			match := ranking.score(&h, src[h.start:h.end], fileScore)
+			match := ranking.score(h, src[h.start:h.end], fileScore)
 			if match.direct {
-				hits = append(hits, h)
+				hits = append(hits, *h)
 			}
 			if ranking.passages != nil && match.words != 0 {
-				ranking.passages.consider(h, src, fileScore, match)
+				ranking.passages.consider(*h, src, fileScore, match)
 			}
 		}
 	})
@@ -83,12 +83,12 @@ func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang 
 
 // Interleave files by declaration order. Large files cannot consume
 // the whole window before the next selected file gets a turn.
-func sourceSpans(ctx context.Context, c store.Conn, wt string, paths []string) (map[string][]conceptHit, error) {
+func sourceSpans(ctx context.Context, c store.Conn, wt string, paths []string) (map[string][]*conceptHit, error) {
 	data, err := json.Marshal(paths)
 	if err != nil {
 		return nil, err
 	}
-	hits := make(map[string][]conceptHit)
+	hits := make(map[string][]*conceptHit)
 	err = store.ReadRows(ctx, c, `
 SELECT n.id,n.name,n.qualified_name,n.kind,f.language,f.path,n.start_line,n.start_byte,n.end_byte,n.signature,n.body_form
  FROM json_each(?) j
@@ -103,7 +103,7 @@ SELECT n.id,n.name,n.qualified_name,n.kind,f.language,f.path,n.start_line,n.star
 			if err := rows.Scan(&r.NodeID, &r.Name, &r.QualifiedName, &r.Kind, &r.Language, &r.Path, &r.Line, &h.start, &h.end, &r.Signature, &r.form); err != nil {
 				return err
 			}
-			hits[r.Path] = append(hits[r.Path], h)
+			hits[r.Path] = append(hits[r.Path], &h)
 		}
 		return nil
 	}, string(data), wt)

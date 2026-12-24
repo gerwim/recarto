@@ -198,3 +198,49 @@ func TestNeighborSelectionRequiresNewTermAndStrongestMatchForSmallGains(t *testi
 	leader.behavior.scope |= b
 	check(false)
 }
+
+func TestPageProtectsDistinctOperationsFromRepeatedNames(t *testing.T) {
+	op := func(name string, score float64) *linkedOperation {
+		return &linkedOperation{conceptHit: conceptHit{result: SearchResult{QualifiedName: name, Path: "events.rs", Score: score, form: parse.BodyCompound}, behavior: &behaviorEvidence{name: 1, scope: 3}}, body: 3}
+	}
+	page := operationPage{op("queue_event", 4), op("validate", 4), op("parse", 4), op("persist", 4), op("notify", 1)}
+	page[2].behavior.name, page[4].behavior.name = 2, 2
+	// The candidate narrowly clears the margin for replacing code. It
+	// already occurs as a delegate with exactly the same topical evidence.
+	next := op("queue_event_with_retry", 1.56)
+	next.callers = 1
+	check := func(want bool) {
+		t.Helper()
+		at, got := page.selectNeighbor([]*linkedOperation{next})
+		if (got != nil) != want || got != nil && at != 4 {
+			t.Fatalf("selected %v at %d, want replacement %t", got, at, want)
+		}
+	}
+	check(false)
+	next.result.QualifiedName = "QueueEvent"
+	check(false)
+	next.result.QualifiedName = "queue_event_with_retry"
+	next.body |= 4
+	check(true) // The delegate explains another part of the task.
+	next.body = 3
+	next.result.QualifiedName = "queue_response"
+	check(true) // A matching verb alone is insufficient.
+	next.result.QualifiedName = "QueueEvent"
+	next.callers = 2
+	check(true) // The link is to an unrelated operation.
+}
+
+func TestCoversOperationRetainsCalleeEvidence(t *testing.T) {
+	op := func(scope, via topicWords) *conceptHit {
+		return &conceptHit{result: SearchResult{Name: "dispatch", Kind: "function", Language: "python", form: parse.BodyCompound}, behavior: &behaviorEvidence{name: 1, scope: scope, via: via}}
+	}
+	lead := op(1, 6)
+	candidate := op(3, 0)
+	if coversOperation(candidate, lead) {
+		t.Fatal("the namesake omits a step supported by a call")
+	}
+	candidate.behavior.via = 4
+	if !coversOperation(candidate, lead) {
+		t.Fatal("scope and verified calls together cover the lead")
+	}
+}

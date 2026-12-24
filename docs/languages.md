@@ -86,6 +86,15 @@ Language filters stay exact even when a call crosses one of these boundaries.
   results. Alias expansion is file-local. Project-wide imports, generic
   substitution and overloads that differ only by parameter type can still
   require compiler context.
+- For unqualified Go calls, `package` identifies a unique function in
+  the same package and directory. A local binding, another declaration
+  or a different package can prevent that link.
+- For JavaScript, TypeScript and Python, `import` can identify a direct
+  call through an explicit import, including an alias. Recarto checks
+  local bindings and requires an unambiguous module and export. It can
+  follow relative script imports and local Python modules. Re-exports,
+  dynamic imports, dependencies and custom loaders can leave calls
+  unresolved.
 - Go type questions use an offline method-set check on indexed source
   with the host's default build constraints. The checkout must be available.
   The check excludes `_test.go`, generic roots, aliases as separate results,
@@ -99,7 +108,11 @@ Language filters stay exact even when a call crosses one of these boundaries.
   calls inside common macro arguments without expanding macros, evaluating
   conditional compilation or running build scripts. A negative trait impl
   such as `impl !Send for Handle` appears as a reference to the trait and
-  is excluded from implementation results.
+  is excluded from implementation results. For a question about a
+  struct or enum, task context can show a method from an inherent `impl`
+  with a direct receiver in the same file and qualified scope. This
+  lookup skips trait implementations, external paths and duplicate types.
+  A file named `tests.rs` counts as test code.
 - For C# and Rust, capitalization can rule out a weak match to an unrelated
   function. For example, `Arc::new()` needs stronger evidence than a free
   function named `new`. Explicit types and qualified matches take priority.
@@ -121,6 +134,15 @@ Language filters stay exact even when a call crosses one of these boundaries.
 Schema 39 invalidates the derived code graph once, including worktrees with
 unchanged source files. The next index discovers newly supported files and
 rebuilds the graph. Memories, bugs and todos remain in the store.
+
+From schema 49 through 58, Recarto queues incremental refreshes on
+existing graphs. The next index builds compact semantic descriptions,
+updates numbered words, checks C and C++ loop macros, changes Rust test
+classification and refreshes module information for JavaScript, TypeScript,
+Python and Go. A Go parser refresh covers `new(value)`. Schema 58 adds
+receiver metadata for Rust files with `impl` blocks. The normal refresh
+preserves the graph change history and memories. Run `recarto index` in
+each checkout before an agent session to pay this cost up front.
 
 The parser accepts incomplete source during edits. It limits repeated
 reads and time spent in native error recovery. If it cannot recover within

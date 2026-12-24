@@ -289,11 +289,36 @@ func TestSourcesDoNotReadThroughAnExternalLink(t *testing.T) {
 		if err != nil || len(files) != 0 {
 			t.Errorf("%T listed %v, %v", src, files, err)
 		}
+		read, done, err := openWorklistReader(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
 		for _, path := range []string{"file.go", "dir/private.go", "../private.go"} {
+			if data, err := read(path); err == nil || len(data) != 0 {
+				t.Errorf("%T worklist read %q from outside the worktree", src, path)
+			}
 			if data, err := src.Read(path); err == nil || len(data) != 0 {
 				t.Errorf("%T read %q from outside the worktree", src, path)
 			}
 		}
+	}
+}
+
+type virtualSource struct{ FSSource }
+
+func (virtualSource) Read(path string) ([]byte, error) {
+	return []byte("virtual " + path), nil
+}
+
+func TestWorklistReaderKeepsReadOverrides(t *testing.T) {
+	read, done, err := openWorklistReader(virtualSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if got, err := read("a.go"); err != nil || string(got) != "virtual a.go" {
+		t.Fatalf("read = %q, %v", got, err)
 	}
 }
 

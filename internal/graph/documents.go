@@ -27,8 +27,27 @@ func queryWords(s string, limit int) []string {
 }
 
 func splitWords(parts iter.Seq2[int, string], limit int, normalize func(string) string) []string {
-	var words []string
-	seen := make(map[string]bool)
+	return collectWords(nil, make(map[string]bool), parts, limit, normalize)
+}
+
+// A wordBuffer collects the distinct words of one field at a time.
+// A search owns its buffer. The next call overwrites the returned slice.
+type wordBuffer struct {
+	words []string
+	seen  map[string]bool
+}
+
+func (b *wordBuffer) search(s string, limit int) []string {
+	if b.seen == nil {
+		b.seen = make(map[string]bool)
+	} else {
+		clear(b.seen)
+	}
+	b.words = collectWords(b.words[:0], b.seen, terms.IndexWords(s), limit, terms.SingularAcronym)
+	return b.words
+}
+
+func collectWords(words []string, seen map[string]bool, parts iter.Seq2[int, string], limit int, normalize func(string) string) []string {
 	for _, raw := range parts {
 		if normalize != nil {
 			raw = normalize(raw)

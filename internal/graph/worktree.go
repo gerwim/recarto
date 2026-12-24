@@ -43,6 +43,30 @@ func (root portableWorktree) open(name string) (sourceFile, int64, error) {
 	return f, info.Size(), nil
 }
 
+// openWorklistReader pins one root for all parse workers. Each call opens
+// and verifies the file again, and returns independently owned bytes. Match
+// only the built-in sources so a wrapper's Read is never bypassed.
+func openWorklistReader(src Source) (read func(string) ([]byte, error), done func(), err error) {
+	var dir string
+	switch s := src.(type) {
+	case gitSource:
+		dir = s.root
+	case FSSource:
+		dir = s.Root
+	case *FSSource:
+		dir = s.Root
+	default:
+		return src.Read, func() {}, nil
+	}
+	root, err := openWorktree(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	return func(path string) ([]byte, error) {
+		return readRegular(root, path, &bytes.Buffer{})
+	}, func() { _ = root.Close() }, nil
+}
+
 func readSourceFile(worktree, path string) ([]byte, error) {
 	root, err := openWorktree(worktree)
 	if err != nil {

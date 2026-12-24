@@ -40,7 +40,7 @@ type CallNode struct {
 	Kind          string // node kind (method, class, interface, …); set on the root
 	Path          string
 	Line          int
-	Resolution    string // local|self|typed|static|iface|name|ctor ("" for root)
+	Resolution    string // local|self|import|typed|static|iface|name|ctor ("" for root)
 	Confidence    string // high|medium|low ("" for root)
 	Receiver      string // receiver expression for an ambiguous hop, else ""
 }

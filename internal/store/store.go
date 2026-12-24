@@ -206,9 +206,9 @@ func openRepairSource(path string) (*sql.DB, error) {
 // optional proactive integrity check. Every error it returns is classified by
 // IsCorrupt, so openWith can route damage to Repair.
 func prepare(db *sql.DB, path string, cfg openConfig) error {
-	if err := db.Ping(); err != nil {
-		return err
-	}
+	// Migrate acquires the first connection inside its busy retry loop.
+	// A separate Ping can fail while another opener enables WAL on a
+	// new file, before SQLite can use the configured busy timeout.
 	if err := Migrate(db); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}

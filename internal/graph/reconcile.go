@@ -29,9 +29,13 @@ const checkpointEvery = 2000
 type indexWrite uint8
 
 const (
-	replaceGraph  indexWrite = iota
-	refreshSearch            // unchanged source, refresh derived search data
-	refreshSource            // backfill just the file index, no syntax tree needed
+	// Unchanged files may need more than one independent backfill.
+	replaceGraph     indexWrite = 0
+	refreshSource    indexWrite = 1 // backfill the file index, no syntax tree needed
+	refreshSearch    indexWrite = 2 // declaration documents and body forms
+	refreshModules   indexWrite = 4 // relative imports and exports
+	refreshReceivers indexWrite = 8 // ownership of separate implementation blocks
+	refreshDerived              = refreshSearch | refreshModules | refreshReceivers
 )
 
 // parsedFile is a file whose graph has been fully built (in a parse worker) and
@@ -151,6 +155,11 @@ func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[stri
 	// total, and reading + hashing happens in pass 2.
 	seen = map[string]bool{}
 	for _, fe := range entries {
+		// A conflicted Git path can appear once per stage.
+		// Each file gets one source row and graph per transaction.
+		if seen[fe.Path] {
+			continue
+		}
 		seen[fe.Path] = true
 		prev, known := have[fe.Path]
 		if known && !prev.missingSource && prev.refreshTerms == 0 && prev.reparse == 0 && prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0 {
@@ -310,7 +319,7 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	}
 
 	o.progress.Start(len(worklist))
-	mutated, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt, have, o.progress, capture)
+	changes, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt, have, o.progress, capture)
 	if err != nil {
 		return err
 	}
@@ -319,12 +328,13 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	if err != nil {
 		return err
 	}
-	mutated = mutated || removed
+	changes.graph = changes.graph || removed
 	// Resolution depends only on the stored nodes/edges. If this reconcile changed
 	// nothing (e.g. the freshness token moved but no source file did), the existing
 	// resolution is still correct — skip the full-worktree re-resolve. A pending
 	// recovery (or WithForce) overrides that: the store's resolution is suspect, so
 	// resolve even with an empty worklist.
+	mutated := changes.graph || changes.modules != 0
 	if mutated || pending {
 		// Ensure the secondary indexes exist before resolving (Resolve keys on
 		// idx_nodes_name / idx_type_bindings_file_name / ...). After a bulk first
@@ -334,7 +344,13 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 		if err := e.createGraphSecondaryIndexes(ctx); err != nil {
 			return err
 		}
-		if err := e.resolveChanges(ctx, worktree, before, o.progress); err != nil {
+		if changes.modules != 0 && !changes.graph && !pending {
+			o.progress.Phase("resolving module calls")
+			err = e.resolveModuleRefresh(ctx, worktree, changes.modules)
+		} else {
+			err = e.resolveChanges(ctx, worktree, before, o.progress)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -368,15 +384,26 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	return nil
 }
 
+type indexChanges struct {
+	graph   bool           // replaced or removed a file graph
+	modules moduleFamilies // added metadata to existing call sites
+}
+
 // indexWorklist reads, parses, and writes every file in worklist, parsing in a
 // worker pool and writing from a single goroutine in batched transactions.
 // Report changes to the graph separately from stat and search-only updates.
 // Only graph changes need reference resolution.
 func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
-	worklist []FileEntry, listedAt int64, have map[string]indexedFile, prog Progress, capture func([]parsedFile) error) (bool, error) {
+	worklist []FileEntry, listedAt int64, have map[string]indexedFile, prog Progress, capture func([]parsedFile) error) (indexChanges, error) {
 	if len(worklist) == 0 {
-		return false, capture(nil) // deletions only
+		return indexChanges{}, capture(nil) // deletions only
 	}
+
+	read, done, err := openWorklistReader(src)
+	if err != nil {
+		return indexChanges{}, err
+	}
+	defer done() // results is drained after the last worker exits
 
 	// outcome is a worker's result for one file: a parsed graph to write, a skip
 	// (content unchanged / unparseable), or an error.
@@ -388,7 +415,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	}
 	readParse := func(fe FileEntry) outcome {
 		from := e.clk.Now().UnixNano()
-		content, err := src.Read(fe.Path)
+		content, err := read(fe.Path)
 		to := e.clk.Now().UnixNano()
 		if err != nil {
 			return outcome{err: err}
@@ -426,9 +453,12 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		if err != nil {
 			return outcome{err: err}
 		}
+		// An older pending grammar upgrade may also supply module data.
+		modules := reparse && (lang == "go" || len(moduleSpecifiers(fe.Path)) != 0)
+		receivers := reparse && prev.reparse == receiverRefresh && lang == "rust"
 		if reparse && prev.reparse.affects(res, content) {
 			unchanged = false
-		} else if unchanged && !refresh {
+		} else if unchanged && !refresh && !modules && !receivers {
 			return touch()
 		}
 		// Build the full graph here, in the parse worker, so the serial writer only
@@ -443,10 +473,20 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			listed: listed,
 		}
 		if unchanged {
-			pf.write = refreshSearch
-			pf.refresh = prev.refreshTerms.documents(fe.Path, content, res, pf.graph.nodes)
-			if !pf.refresh.forms && len(pf.refresh.rows) == 0 {
-				pf.write = refreshSource
+			if modules {
+				pf.write |= refreshModules
+			}
+			if receivers {
+				pf.write |= refreshReceivers
+			}
+			if refresh || prev.missingSource {
+				pf.write |= refreshSource
+			}
+			if refresh {
+				pf.refresh = prev.refreshTerms.documents(fe.Path, content, res, pf.graph.nodes)
+				if pf.refresh.forms || len(pf.refresh.rows) > 0 {
+					pf.write |= refreshSearch
+				}
 			}
 		}
 		return outcome{pf: pf}
@@ -496,7 +536,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	// statements reused across the batch) and truncate the WAL periodically.
 	batch := make([]parsedFile, 0, indexBatchSize)
 	sinceCheckpoint := 0
-	wrote := false
+	var changes indexChanges
 	var touched []parsedFile
 	flush := func() error {
 		if capture != nil {
@@ -513,11 +553,11 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			// A mismatched parser or incomplete old graph needs a regular
 			// reindex. The refresh transaction has already rolled back.
 			for i := range batch {
-				if batch[i].write == refreshSearch {
+				if batch[i].write&refreshDerived != 0 {
 					batch[i].write = replaceGraph
 				}
 			}
-			wrote = true
+			changes.graph = true
 			err = e.writeIndexBatch(ctx, worktree, batch)
 		}
 		if err != nil {
@@ -549,7 +589,10 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			continue
 		}
 		batch = append(batch, out.pf)
-		wrote = wrote || out.pf.write == replaceGraph
+		changes.graph = changes.graph || out.pf.write == replaceGraph
+		if out.pf.write&refreshModules != 0 {
+			changes.modules |= moduleFamily(out.pf.lang)
+		}
 		if len(batch) >= indexBatchSize {
 			if err := flush(); err != nil {
 				indexErr = err
@@ -561,19 +604,19 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	if indexErr != nil {
 		for range results { // unblock any in-flight workers so they can exit
 		}
-		return false, indexErr
+		return indexChanges{}, indexErr
 	}
 	if err := flush(); err != nil {
-		return false, err
+		return indexChanges{}, err
 	}
-	return wrote, e.touchFiles(ctx, worktree, touched)
+	return changes, e.touchFiles(ctx, worktree, touched)
 }
 
 // writeIndexBatch applies all parsed graphs in one writer transaction. Only
 // after it commits can the corresponding deferred edits be acknowledged.
 func (e *Engine) writeIndexBatch(ctx context.Context, worktree string, batch []parsedFile) error {
 	now := e.clk.Now().UnixMilli()
-	ats, done, err := e.creditBatch(worktree, batch, now)
+	stamps, done, err := e.creditBatch(worktree, batch, now)
 	if err != nil {
 		return err
 	}
@@ -589,19 +632,7 @@ func (e *Engine) writeIndexBatch(ctx context.Context, worktree string, batch []p
 			return err
 		}
 		defer st.Close()
-		for i, pf := range batch {
-			if pf.write != replaceGraph {
-				if err := st.refreshFile(ctx, c, worktree, pf); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := e.writeFileGraph(ctx, c, st, worktree, pf.path, pf.lang,
-				pf.graph, pf.hash, pf.anchorHash, pf.mtime, pf.size, stamp{at: ats[i], seen: msOf(pf.readFrom), now: now}); err != nil {
-				return err
-			}
-		}
-		return nil
+		return st.writeFiles(ctx, c, worktree, batch, stamps)
 	}); err != nil {
 		return err
 	}

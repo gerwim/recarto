@@ -67,14 +67,14 @@ start and lexical hooks skip the extra pass.
 - Set `RECARTO_SEMANTIC=0` to disable local embeddings.
 - Set `RECARTO_RECALL_FLOOR=0` to disable the memory relevance floor.
 
-Long-running MCP servers reuse one snapshot of first-pass embeddings per store
-(up to 16,384 vectors). Larger stores still search every active note. They
-keep the bounded snapshot and load the remaining vectors on each lookup.
-The revision check and remaining reads use the same SQLite snapshot, so
-edits from other processes invalidate cached results.
-Restarting a server reuses the embeddings saved in SQLite. The cache holds
-only note vectors. Query vectors live for one request. Code search has a
-separate in-memory cache for up to 256 encoded symbol descriptions.
+Long-running MCP servers cache up to 16,384 full first-pass vectors per
+store. For larger stores the default model can keep compact bounds for up
+to 57,344 notes. Recarto skips a full vector only when it cannot change the
+shortlist. It scores contenders, text matches and any remaining notes using
+the original vectors. The revision check and reads share a SQLite snapshot
+so edits from other processes invalidate the cache. Restarting a server
+reuses embeddings saved in SQLite. Query vectors live for one request.
+Code search separately caches up to 256 encoded symbol descriptions.
 
 ## Install
 
@@ -184,6 +184,13 @@ Vue, Svelte and GraphQL parsers. The next index reads unchanged files once
 to build a sparse text index. It stores fingerprints for candidate lookup.
 Returned code still has to match the current file. Run `recarto index`
 before a session to keep this first pass off the agent's critical path.
+
+Upgrading from schema 49 to 58 adds compact search records for
+declarations, updates identifier splitting and refreshes language metadata
+for the [affected files](docs/languages.md#indexing-and-upgrades). Run
+`recarto index` once in each active checkout. A checkout indexed with
+`RECARTO_SEMANTIC=fast` or `0` can finish building semantic records
+from the stored graph when the default mode is enabled again.
 
 ### Releasing
 
@@ -356,13 +363,17 @@ For Go, `match=methods` means `T` implements the interface and
 For behavior questions, Recarto searches names, declarations, paths and
 nearby documentation. BM25 finds candidates. Recarto scores how much of
 the question each one covers, including common abbreviations and compound
-names. For longer questions it also compares up to 12 short symbol descriptions
-with the question using MiniLM. This runs locally without a persistent
-per-symbol vector index. When an explanation lacks support in declarations
-and calls, Recarto can also use its file index to check up to 24 relevant
-files. It verifies the current file hashes, then combines the ranks of
-matching function bodies and declarations. Prompt hooks use code-shaped
-names and paths.
+names. For longer questions MiniLM can rerank 12 short descriptions.
+If the question has little overlap with the code, Recarto can also search
+the checkout by meaning. It scores compact records built from names, owners,
+paths and documentation, then checks up to 32 candidates with MiniLM.
+Both passes run locally. Recarto stores token IDs and normalization data
+for that search. It keeps prompts out of the index.
+
+When declarations and calls give a weak explanation, Recarto can use its
+file index to check up to 24 relevant files. It verifies the current file
+hashes, then combines the ranks of matching function bodies and declarations.
+Prompt hooks use code-shaped names and paths.
 
 If the vocabulary differs too much, a search can miss relevant code. Try
 the names you expect, or use `search_content` for a string in a function
@@ -454,6 +465,15 @@ recarto graph context 'Why does `Response.ok` return false for a 404 and which e
   inferring a runtime connection. In `auto_v1`, if a short entry point
   delegates to a wrapper, Recarto can show one more operation when the
   calling statement matches the question and both call sites fit.
+- When you name a type, `relation="member"` can point to an operation
+  that explains the behavior. For example, try “What does `Vec` return when I
+  pop an empty vector?” with the Rust standard library indexed. Check
+  the call site separately if the question is about a caller.
+- For a name with several definitions, Recarto can show short passages
+  from all of them together. Check the file, signature and `ref` before
+  choosing one. If the set is incomplete, narrow the request.
+- An excerpt can include a nearby assignment used in the next condition.
+  This is a syntactic clue. Check the surrounding code for other bindings.
 - For a location question with one quoted message, check `matches`.
   This scan has time, file and byte limits. Use `search_content` directly
   when you already know the literal or need a wider search.
@@ -467,9 +487,11 @@ recarto graph context 'Why does `Response.ok` return false for a 404 and which e
 Omit `include_snippet` with either evidence mode. Without these flags,
 task context favors locations for code questions. A ranked alternative
 alone cannot bring in unrelated memories. Named subjects, overview entries
-and selected passages can each have their own history. Compare the
-source coverage checks with
-one-call answers and token use in agents.
+and selected passages can each have their own history. A note on the
+same topic may leave the requested detail unanswered. Read it with
+`get_memory` when you need the original wording. Compare the
+source coverage and follow-up costs
+with the earlier agent trials.
 
 ## Working within a token budget
 

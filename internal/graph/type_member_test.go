@@ -98,3 +98,87 @@ func TestTypeMemberAbstainsWhenUnsafeOrIncomplete(t *testing.T) {
 		})
 	}
 }
+
+func TestTypeMemberInherentImplAndRefresh(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"src/lib.rs": []byte(`
+struct Queue<T>(T);
+impl<T> Queue<T> { fn drain_jobs(&self) -> u32 { 3 } }
+impl<T> Queue<T> { fn open_port() -> u32 { 7 } }
+impl<T> Worker for Queue<T> { fn read_payload(&self) -> u32 { 13 } }
+impl<T> other::Queue<T> { fn rename_topic(&self) -> u32 { 19 } }
+mod inner {
+    pub struct Queue;
+    impl Queue { fn remove_prefix() -> u32 { 23 } }
+}
+`),
+	})
+	ctx := t.Context()
+	matches, err := e.TaskSubjects(ctx, wt, TaskHints{Names: []string{"Queue"}}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var owners []SearchResult
+	for _, m := range matches {
+		if m.QualifiedName == "Queue" && m.Kind == "struct" {
+			owners = append(owners, m)
+		}
+	}
+	if len(owners) != 1 {
+		t.Fatalf("owners %v", matches)
+	}
+	check := func(query, want string) {
+		t.Helper()
+		hit, body, err := e.TypeMember(ctx, wt, owners, query, MaxEvidenceBytes)
+		if err != nil || hit.QualifiedName != want || (want != "") != (body.Text != "") {
+			t.Fatalf("%q: got %q %q, %v, want %q", query, hit.QualifiedName, body.Text, err, want)
+		}
+	}
+	check("drain jobs", "Queue.drain_jobs")
+	check("open port", "Queue.open_port")
+	check("read payload", "")
+	check("rename topic", "")
+	check("remove prefix", "")
+	if _, err := e.st.DB.Exec(`UPDATE nodes SET dispatch='' WHERE kind='impl';
+ UPDATE files SET reparse=5;
+ CREATE TRIGGER keep_symbols BEFORE UPDATE ON nodes WHEN old.kind<>'impl'
+  BEGIN SELECT RAISE(ABORT,'rewrote symbol'); END;
+ CREATE TRIGGER keep_edges BEFORE DELETE ON edges BEGIN SELECT RAISE(ABORT,'removed edge'); END;
+ CREATE TRIGGER keep_source BEFORE UPDATE OF source_rowid ON files BEGIN SELECT RAISE(ABORT,'rewrote source'); END;
+ CREATE TRIGGER no_journal BEFORE INSERT ON graph_deltas BEGIN SELECT RAISE(ABORT,'recorded edit'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	check("drain jobs", "")
+	if err := e.Reconcile(ctx, wt, FSSource{Root: wt}); err != nil {
+		t.Fatal(err)
+	}
+	check("drain jobs", "Queue.drain_jobs")
+	check("read payload", "")
+	var pending int
+	if err := e.st.DB.QueryRow(`SELECT sum(reparse) FROM files`).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("pending: %d %v", pending, err)
+	}
+}
+
+func TestTypeMemberRejectsAmbiguousImplOwner(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": []byte(`
+#[cfg(unix)] struct Socket(u32);
+#[cfg(windows)] struct Socket(u64);
+impl Socket {
+    fn open_channel(&self) -> bool { true }
+}
+`)})
+	ctx := t.Context()
+	owners, err := e.TaskSubjects(ctx, wt, TaskHints{Names: []string{"Socket"}}, 5)
+	if err != nil || len(owners) != 2 {
+		t.Fatalf("owners %v, %v", owners, err)
+	}
+	for _, o := range owners {
+		hit, body, err := e.TypeMember(ctx, wt, []SearchResult{o}, "open channel", MaxEvidenceBytes)
+		if err != nil || hit.Ref() != "" || body.Text != "" {
+			t.Errorf("claimed ambiguous ownership: %+v %q %v", hit, body.Text, err)
+		}
+	}
+}

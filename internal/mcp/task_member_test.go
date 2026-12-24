@@ -127,3 +127,24 @@ func TestTaskTypeMemberCannotRecruitMemory(t *testing.T) {
 		t.Errorf("role of an extra method: %+v %v", got, err)
 	}
 }
+
+func TestTaskTypeMemberRustImpl(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	a := passageApp(t, map[string]string{"src/lib.rs": `pub enum Color { Green, Blue }
+impl Color {
+    pub fn parse_channel(channel: u8) -> Color {
+        if channel == 5 { Color::Green } else { Color::Blue }
+    }
+}`})
+	for _, mode := range []string{"passages_v1", "auto_v1"} {
+		out, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: "How does `Color` parse a channel number?", Evidence: mode, TokenBudget: 320})
+		if err != nil || len(out.Symbols) != 2 || out.Symbols[0].Symbol != "Color" || len(out.Calls) > 0 {
+			t.Fatalf("%s: %+v %v", mode, out, err)
+		}
+		m := out.Symbols[1]
+		if m.Symbol != "Color.parse_channel" || m.Relation != "member" || !strings.Contains(m.Snippet, "channel == 5") {
+			t.Errorf("%s: member %+v", mode, m)
+		}
+		checkBudget(t, out, out.BudgetUsed, 320)
+	}
+}

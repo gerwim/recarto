@@ -282,24 +282,24 @@ func unnamedListed(edits []pendingEdit, l int, listed listedVersion) bool {
 // msOf returns Unix ns time t in the journal's Unix ms.
 func msOf(t int64) int64 { return t / int64(time.Millisecond) }
 
-// creditBatch returns the time each version in batch counts at, and the
+// creditBatch returns journal times for each version, and the
 // records the versions include, to remove once the batch commits. now must be
 // read before the call: a version no record names counts at now, and an edit
 // whose hook records it after this load came before the read, so before now,
 // while its hook comes after now, so now lies in its session.
-func (e *Engine) creditBatch(worktree string, batch []parsedFile, now int64) ([]int64, []pendingEdit, error) {
+func (e *Engine) creditBatch(worktree string, batch []parsedFile, now int64) ([]stamp, []pendingEdit, error) {
 	edits, err := e.pendingEdits(worktree)
 	if err != nil {
 		return nil, nil, err
 	}
-	ats := make([]int64, len(batch))
+	stamps := make([]stamp, len(batch))
 	var done []pendingEdit
 	for i, pf := range batch {
 		d, at := creditOf(edits[pf.path], pf.hash, pf.readFrom, pf.readTo, pf.listed, now)
-		ats[i] = at
+		stamps[i] = stamp{at: at, seen: msOf(pf.readFrom), now: now}
 		done = append(done, d...)
 	}
-	return ats, done, nil
+	return stamps, done, nil
 }
 
 // takeInTouched removes the records of the edits that touched includes:

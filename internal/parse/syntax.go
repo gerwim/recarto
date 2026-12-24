@@ -1,6 +1,49 @@
 package parse
 
-import sitter "github.com/tree-sitter/go-tree-sitter"
+import (
+	"slices"
+
+	sitter "github.com/tree-sitter/go-tree-sitter"
+)
+
+// An import may be shadowed in part of a file. Offsets refer to the
+// original source, including for annotated JavaScript.
+type bindingRange struct{ start, end uint }
+
+func bindingRangeOf(n *sitter.Node) bindingRange {
+	return bindingRange{n.StartByte(), n.EndByte()}
+}
+
+type bindingRanges []bindingRange
+
+func (r bindingRanges) covers(pos uint) bool {
+	return slices.ContainsFunc(r, func(s bindingRange) bool { return s.start <= pos && pos < s.end })
+}
+
+// Unsupported syntax (for example a Flow annotation) can damage
+// one declaration without affecting the top-level module bindings.
+// Exclude the whole declaration, including any calls within it. Keep
+// failing closed on errors in imports or the program structure itself.
+func isolatedDeclaration(n *sitter.Node) bool {
+	if n.Kind() == "export_statement" {
+		n = n.ChildByFieldName("declaration")
+		if n == nil {
+			return false
+		}
+	}
+	switch n.Kind() {
+	case "function_declaration", "method_declaration", "generator_function_declaration", "class_declaration", "abstract_class_declaration":
+		body := n.ChildByFieldName("body")
+		if body == nil || body.ChildCount() < 2 || body.Child(0).IsMissing() || body.Child(body.ChildCount()-1).IsMissing() {
+			return false
+		}
+	case "interface_declaration", "type_alias_declaration", "function_signature":
+	default:
+		return false
+	}
+	name := n.ChildByFieldName("name")
+	return name != nil && !name.HasError() && !name.IsMissing()
+}
 
 // A local function can shadow a member or a top-level function. Python uses
 // the enclosing function body, even for defs inside an if. Rust and C# use

@@ -43,6 +43,9 @@ func (e *Engine) refineText(ctx context.Context, q RecallQuery, text string, lex
 	}
 	if e.floor {
 		m.related = applyFloor(m.ranks, evidence, sem)
+		if !m.related && e.emb == nil {
+			m.recoverKeywords(q, terms, lex, evidence)
+		}
 	}
 }
 

@@ -60,3 +60,19 @@
 ; under a class-body if or try counts too
 (function_definition parameters: (parameters . [(identifier) @bind.recv (typed_parameter . (identifier) @bind.recv)])
   (#any-of? @bind.recv "self" "cls"))
+
+; Names that can mask a module-level function or import. Walk binding
+; patterns only, excluding initializer expressions and parameter types.
+(parameters) @python.binding
+(lambda_parameters) @python.binding
+(assignment left: (_) @python.binding)
+(augmented_assignment left: (_) @python.binding)
+(named_expression name: (_) @python.binding)
+(for_statement left: (_) @python.binding)
+(for_in_clause left: (_) @python.binding)
+(as_pattern alias: (_) @python.binding)
+(case_clause (case_pattern) @python.binding)
+(delete_statement) @python.binding
+(wildcard_import) @python.binding
+(global_statement) @python.binding
+(nonlocal_statement) @python.binding

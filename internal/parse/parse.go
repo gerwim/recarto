@@ -117,14 +117,34 @@ type TypeBinding struct {
 	Rooted    bool // lookup starts at the namespace root
 }
 
+// ImportedCall identifies a call through a module or package binding.
+// Name is the target's name. The edge keeps the spelling at the call site.
+type ImportedCall struct {
+	Edge           int // index in Result.Edges
+	Module         string
+	Name           string
+	ThroughPackage bool // a package member used as a module, e.g. from p import m; m.f()
+}
+
+// FunctionExport ties a module or package name to one concrete local implementation.
+type FunctionExport struct {
+	Symbol    int // index in Result.Symbols
+	Name      string
+	Uncertain bool // a later wildcard import might replace this declaration
+}
+
 // Result is the extracted graph for one file.
 type Result struct {
-	Language  string // source language, including C++ headers with a .h suffix
-	Symbols   []Symbol
-	Edges     []Edge
-	Bindings  []TypeBinding
-	Arguments []ArgumentUse
-	Results   []ResultUse
+	Language     string // source language, including C++ headers with a .h suffix
+	Exports      []FunctionExport
+	Imported     []ImportedCall
+	Package      string   // declared Go package
+	PackageNames []string // competing package declarations or Python attributes
+	Symbols      []Symbol
+	Edges        []Edge
+	Bindings     []TypeBinding
+	Arguments    []ArgumentUse
+	Results      []ResultUse
 }
 
 // edgeKind maps a reference.* capture suffix to a graph edge kind.
@@ -197,20 +217,36 @@ func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) 
 	}
 	f := extraction{Result: Result{Language: lang}, path: path, src: src}
 	switch lang {
+	case "javascript", "typescript", "tsx":
+		if len(ranges) == 0 {
+			f.module = webImports(tree.RootNode(), src)
+		}
+	case "go":
+		f.goPkg = &goPackage{declarations: make(map[string]int), hidden: make(map[string]bindingRanges)}
 	case "rust":
 		f.walker = tree.Walk()
 		defer f.walker.Close()
 		f.rust = &rustFile{types: make(rustNames), aliases: make(rustNames)}
 	case "python":
-		f.py = &pyFile{names: map[string][]pyBinding{}, types: map[pyName]string{}}
+		f.py = &pyFile{module: pythonModule(tree.RootNode(), path, &f.Result), names: map[string][]pyBinding{}, types: map[pyName]string{}}
 	}
 	names := q.CaptureNames()
 	matches := cur.Matches(q, tree.RootNode(), src)
 	for m := matches.Next(); m != nil; m = matches.Next() {
 		f.extract(names, m.Captures)
 	}
+	f.hashBodies()
+	if f.goPkg != nil {
+		f.goPkg.finish(path, tree.RootNode(), &f.Result)
+	}
+	if f.module != nil {
+		f.module.finish(&f.Result)
+	}
 	if f.py != nil {
 		f.py.finish(&f.Result)
+		if f.py.module != nil {
+			f.py.module.finish(&f.Result, f.py.names)
+		}
 	}
 	if f.rust != nil {
 		f.rust.finish(tree.RootNode(), &f.Result)
@@ -230,13 +266,15 @@ func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) 
 // An extraction belongs to one ParseFile invocation. Node pointers are only
 // borrowed for the current match and never become part of the returned graph.
 type extraction struct {
-	hasher bodyHasher
+	bodies [][]sitter.Node
 	Result
 	path      string
 	src       []byte
 	walker    *sitter.TreeCursor
 	py        *pyFile
 	rust      *rustFile
+	module    *webModule
+	goPkg     *goPackage
 	scripts   []webScript
 	aliases   map[string][]csharpAlias
 	globalEnd uint // last C# top-level statement, computed on demand
@@ -276,8 +314,20 @@ func (f *extraction) extract(names []string, captures []sitter.QueryCapture) {
 			m.from = n
 		case "import.alias":
 			m.alias = n
+		case "python.binding":
+			if f.py.module != nil {
+				f.py.module.binding(n, f.src)
+			}
+		case "web.binding", "web.write":
+			if f.module != nil {
+				f.module.binding(n, key == "web.write", f.src)
+			}
 		case "csharp.extern":
 			f.addCSharpAlias(n.Parent().Parent(), f.text(n), "", true)
+		case "go.package":
+			f.Package = f.text(n)
+		case "go.binding":
+			f.goPkg.binding(n, f.src)
 		case "go.values":
 			f.Bindings = append(f.Bindings, goValues(n, f.src)...)
 		case "macro.args":
@@ -383,6 +433,9 @@ func (f *extraction) declarationNode(m *match, s *Symbol) *sitter.Node {
 	case "go":
 		n = goDeclaration(n)
 		s.RecvType = goType(m.owner, f.src)
+		if m.owner != nil {
+			f.goPkg.receiver(m.owner, m.node, f.src)
+		}
 	case "csharp":
 		f.csharpDefinition(n, s)
 	case "java", "kotlin", "scala":
@@ -433,7 +486,13 @@ func (f *extraction) emitSymbol(s Symbol, nodes []*sitter.Node) {
 	s.QualifiedName = s.Name
 	s.StartByte, s.EndByte = first.StartByte(), last.EndByte()
 	s.StartLine, s.EndLine = first.StartPosition().Row+1, last.EndPosition().Row+1
-	s.BodyHash = f.hasher.hashSymbolNodes(f.Language, nodes, f.src)
+	// Query captures are borrowed. Copy the lightweight node handles
+	// until the hash pass runs, while the syntax tree is still alive.
+	body := make([]sitter.Node, len(nodes))
+	for i, n := range nodes {
+		body[i] = *n
+	}
+	f.bodies = append(f.bodies, body)
 	switch s.Kind {
 	case "function", "method", "constructor":
 		s.BodyForm = callableForm(last)

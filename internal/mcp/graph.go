@@ -202,7 +202,7 @@ type TraceHop struct {
 	Symbol     string `json:"symbol"`
 	Path       string `json:"path,omitempty"`
 	Line       int    `json:"line,omitempty"`
-	Resolution string `json:"resolution,omitempty"` // self|typed|static|iface|name
+	Resolution string `json:"resolution,omitempty"` // local|self|import|typed|static|iface|name|ctor
 	Confidence string `json:"confidence,omitempty"` // high|medium|low
 	Receiver   string `json:"receiver,omitempty"`   // receiver expr for an ambiguous hop
 	IsTest     bool   `json:"is_test,omitempty"`    // hop lives in test code

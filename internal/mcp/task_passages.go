@@ -146,6 +146,10 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 		usage = append(usage, member)
 	}
 	plan.addSuggestion(&out, budget)
+	for i, p := range chosen {
+		next := query.WithInput(p, view.pool.sources[p.Index].Definition)
+		out.includeInput(i, next, budget, matches[0].source == rankedTask)
+	}
 	return out.finish(ctx, budget, delivered, usage...)
 }
 
@@ -243,4 +247,26 @@ func (out *TaskContextOutput) addPassageCall(from, to TaskSymbol, site retrieval
 	if !appendWithin(&out.Calls, call, out, &out.BudgetUsed, budget) {
 		out.Truncated = true
 	}
+}
+
+// Reserve all selected evidence first. A ranked result can spend its
+// optional signature on source if the versioned reference stays visible.
+// Keep signatures used to distinguish explicit subjects and overloads.
+func (out *TaskContextOutput) includeInput(i int, next retrieval.Passage, budget int, ranked bool) {
+	row := &out.Symbols[i]
+	if !next.Excerpt || len(next.Text) <= len(row.Excerpt) {
+		return
+	}
+	before, used := *row, out.BudgetUsed
+	row.Excerpt, row.StartLine, row.EndLine = next.Text, next.StartLine, next.EndLine
+	if measureBudget(out, &out.BudgetUsed) <= budget {
+		return
+	}
+	if ranked && row.Ref != "" && row.Signature != "" {
+		row.Signature = ""
+		if measureBudget(out, &out.BudgetUsed) <= budget {
+			return
+		}
+	}
+	*row, out.BudgetUsed = before, used
 }

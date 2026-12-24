@@ -8,7 +8,7 @@ import (
 )
 
 // schemaVersion is the number of applied migrations.
-const schemaVersion = 53
+const schemaVersion = 58
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -1059,6 +1059,80 @@ UPDATE files SET source_rowid=NULL WHERE language='rust'
 UPDATE meta SET value='v52:' || value WHERE value<>'' AND key IN (
     SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND source_rowid IS NULL
       AND (lower(path)='tests.rs' OR lower(path) GLOB '*/tests.rs')
+);`},
+	// v54: imports and exports are separate from lexical call names.
+	// Keep every possible file match, even a file with no exports, so
+	// an ambiguous path cannot silently choose one implementation.
+	// Preserve earlier requests to reparse the same file.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_paths(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    specifier TEXT NOT NULL,
+    PRIMARY KEY (file_id, specifier)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_specifier ON module_paths(specifier);
+CREATE TABLE IF NOT EXISTS module_exports(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    PRIMARY KEY (file_id, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_export_node ON module_exports(node_id);
+CREATE TABLE IF NOT EXISTS module_calls(
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    specifier TEXT NOT NULL,
+    name TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_call_specifier ON module_calls(specifier);
+UPDATE files SET reparse=3 WHERE language IN ('javascript','typescript','tsx') AND reparse=0;
+UPDATE meta SET value='v53:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=3
+);`},
+	// v55: a Python package can define an attribute that takes precedence
+	// over a submodule. Track this dependency for receiver calls made
+	// through a from-import. Reuse the call-only backfill introduced in v54.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"module_calls", "package_key", "TEXT NOT NULL DEFAULT ''"},
+			{"module_exports", "uncertain", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_module_call_package ON module_calls(package_key) WHERE package_key<>'';
+CREATE TABLE IF NOT EXISTS module_members(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    PRIMARY KEY (file_id, name)
+) WITHOUT ROWID;
+UPDATE files SET reparse=3 WHERE language='python' AND reparse=0;
+UPDATE meta SET value='v54:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='python' AND reparse=3
+);`)
+		return err
+	}},
+	// v56: unqualified calls to package functions use the existing
+	// module tables. Refresh the bindings without rewriting search terms.
+	{sql: `
+UPDATE files SET reparse=3 WHERE language='go' AND reparse=0;
+UPDATE meta SET value='v55:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='go' AND reparse=3
+);`},
+	// v57: earlier Go grammars can lose complete declarations after
+	// new(value). A pending module pass also checks for this damage.
+	{sql: `
+CREATE INDEX IF NOT EXISTS idx_module_member_name ON module_members(name);
+UPDATE files SET reparse=4 WHERE language='go' AND reparse=0;
+UPDATE meta SET value='v56:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='go' AND reparse=4
+);`},
+	// v58: recover the receiver syntax of Rust impl blocks. No new
+	// search documents, graph edges or journal entries are required.
+	{sql: `
+UPDATE files SET reparse=5 WHERE language='rust' AND reparse=0
+    AND id IN (SELECT file_id FROM nodes WHERE kind='impl');
+UPDATE meta SET value='v57:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND reparse=5
 );`},
 }
 

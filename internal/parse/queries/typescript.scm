@@ -31,3 +31,7 @@
   (variable_declarator name: (identifier) @bind.local type: (type_annotation) @bind.type)
   (public_field_definition name: [(property_identifier) (private_property_identifier)] @bind.this type: (type_annotation) @bind.type)
 ]
+
+; TypeScript also permits local import aliases inside namespaces.
+(import_require_clause (identifier) @web.binding)
+(import_alias . (identifier) @web.binding)

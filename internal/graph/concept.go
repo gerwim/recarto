@@ -71,6 +71,17 @@ func (e *Engine) SearchInFiles(ctx context.Context, worktree, task string, files
 }
 
 func (e *Engine) conceptSearch(ctx context.Context, worktree string, q conceptQuery, kind, lang string, limit int) ([]SearchResult, error) {
+	hits, err := e.rankConcept(ctx, worktree, q, kind, lang, limit)
+	if err != nil || len(hits) != 0 || kind != "" || lang != "" {
+		return hits, err
+	}
+	if topic, ok := q.withoutSamples(); ok {
+		return e.rankConcept(ctx, worktree, topic, kind, lang, limit)
+	}
+	return hits, nil
+}
+
+func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuery, kind, lang string, limit int) ([]SearchResult, error) {
 	if len(q.words) == 0 {
 		return nil, nil
 	}

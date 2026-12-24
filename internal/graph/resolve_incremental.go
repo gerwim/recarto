@@ -14,7 +14,7 @@ import (
 // ResolveIncremental updates references affected by a small edit. The
 // caller captures old before changing the worktree-relative dirtyPaths.
 // Every edge in an edited file needs fresh targets. Unchanged files can
-// depend on that edit in three ways.
+// depend on that edit in several ways.
 //
 //   - A target's simple name, qualified name or C# attribute shorthand
 //     changed. nameSeqs includes declaration identity, order, dispatch,
@@ -23,6 +23,8 @@ import (
 //   - Inheritance or interface membership changed. Include the methods
 //     of affected types and follow moved bases to their callers. A Python
 //     hierarchy edit can require a full resolve (see structureChanged).
+//   - An edited file may supply or obscure a package name or an import,
+//     including when the imported symbol is called under a different name.
 //   - A Python module re-exported a name from a changed file. Refresh
 //     imports of both its previous and current names. Creating or deleting
 //     a module may also change how a dotted path is interpreted.
@@ -104,6 +106,9 @@ INSERT OR IGNORE INTO _resolve_scope(edge_id)
    WHERE f.worktree = ? AND f.path IN (SELECT path FROM _dirty_paths)`, worktree); err != nil {
 			return err
 		}
+		if err := scopeModuleCalls(ctx, c, worktree, dirtyPaths, old.modules); err != nil {
+			return err
+		}
 		// Driven from the name tables (idx_edges_dstname), not the worktree's files.
 		if _, err := c.ExecContext(ctx, `
 INSERT OR IGNORE INTO _resolve_scope(edge_id)
@@ -149,15 +154,11 @@ INSERT OR IGNORE INTO _resolve_scope(edge_id)
 		}
 
 		// Use full resolution's strategy order on the affected calls.
-		if err := resolveChangedCalls(ctx, c, worktree); err != nil {
-			return err
-		}
-		if err := resolveDependentCalls(ctx, c, worktree, false); err != nil {
+		if err := finishCallScope(ctx, c, worktree); err != nil {
 			return err
 		}
 
 		for _, ddl := range []string{
-			dropCallScope,
 			`DROP TABLE IF EXISTS _affected_names`,
 			`DROP TABLE IF EXISTS _affected_imports`,
 			`DROP TABLE IF EXISTS _dirty_paths`,
@@ -179,6 +180,17 @@ const newCallScope = dropCallScope + receiverTypes + `CREATE INDEX recv_types_id
 CREATE TEMP TABLE _resolve_scope(edge_id TEXT PRIMARY KEY);
 CREATE TEMP TABLE _cand(edge_id TEXT NOT NULL, dst_node_id TEXT NOT NULL, confidence REAL NOT NULL,
     method TEXT NOT NULL, PRIMARY KEY (edge_id, dst_node_id)) WITHOUT ROWID;`
+
+func finishCallScope(ctx context.Context, c store.Conn, worktree string) error {
+	if err := resolveChangedCalls(ctx, c, worktree); err != nil {
+		return err
+	}
+	if err := resolveDependentCalls(ctx, c, worktree, false); err != nil {
+		return err
+	}
+	_, err := c.ExecContext(ctx, dropCallScope)
+	return err
+}
 
 func resolveChangedCalls(ctx context.Context, c store.Conn, worktree string) error {
 	if _, err := c.ExecContext(ctx, scopedReceiverTypes, worktree); err != nil {
@@ -245,13 +257,14 @@ const scopedBest = `
 
 // dirtyState is what the dirty files held before a reconcile rewrote them, which
 // ResolveIncremental scopes by: their name sequences (nameSeqs), the names they
-// imported by module (importsForPaths), and the extends edges the rewrite
+// imported (importsForPaths), their module keys and the extends edges the rewrite
 // re-creates or unlinks, with their targets (baseTargets).
 type dirtyState struct {
 	paths     []string
 	structure map[string]struct{}
 	seqs      map[string][]seqElem
 	imports   []string
+	modules   []string
 	bases     map[baseKey]baseTarget
 }
 
@@ -272,6 +285,9 @@ func (e *Engine) captureDirty(ctx context.Context, worktree string, paths []stri
 		return d, err
 	}
 	if d.imports, err = e.importsForPaths(ctx, worktree, paths); err != nil {
+		return d, err
+	}
+	if d.modules, err = moduleKeys(ctx, e.st.DB, worktree, paths); err != nil {
 		return d, err
 	}
 	if d.bases, err = e.baseTargets(ctx, worktree, paths); err != nil {
@@ -546,6 +562,7 @@ SELECT DISTINCT ed.id,ed.dst_name,ef.language,ed.syntax,tb.type_name,ed.file_id,
 var incrementalCallStrategies = []string{
 	stratLocal,
 	stratSelf,
+	changedImportedCalls,
 	typedReceivers("_cand"),
 	inheritedReceivers("_cand", changedCalls),
 	stratStatic,

@@ -31,9 +31,12 @@ static void neon(tile sums, const int8_t *x, const int8_t *w, int cols) {
                 acc[i][j] = vdotq_s32(acc[i][j], a, vld1q_s8(w + j * cols + k));
         }
     }
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j)
-            sums[i][j] = vaddvq_s32(acc[i][j]);
+    for (int i = 0; i < 4; ++i) {
+        // Reduce all four results in order without moving scalar lanes.
+        int32x4_t ab = vpaddq_s32(acc[i][0], acc[i][1]);
+        int32x4_t cd = vpaddq_s32(acc[i][2], acc[i][3]);
+        vst1q_s32(sums[i], vpaddq_s32(ab, cd));
+    }
 }
 #endif
 
@@ -69,8 +72,9 @@ void rc_linear(int kernel, int tokens, int outputs, int inputs,
                const signed char *x, const unsigned char *weights,
                const float *xs, const float *ws, const float *bias, float *restrict dst) {
     const int8_t *w = (const int8_t *)weights;
-    for (int i = 0; i < tokens; i += 4) {
-        for (int j = 0; j < outputs; j += 4) {
+    // Reuse a block of weights across all token rows.
+    for (int j = 0; j < outputs; j += 4) {
+        for (int i = 0; i < tokens; i += 4) {
             tile sums;
             const int8_t *a = x + i * inputs;
             const int8_t *b = w + j * inputs;
@@ -95,8 +99,8 @@ void rc_linear(int kernel, int tokens, int outputs, int inputs,
 // independent lanes so compilers can vectorize the inner products.
 void rc_attention(int tokens, int width, const float *restrict q, const float *restrict k,
                   const float *restrict v, float *restrict dst) {
-    for (int t = 0; t < tokens; ++t) {
-        for (int h = 0; h < width; h += 32) {
+    for (int h = 0; h < width; h += 32) {
+        for (int t = 0; t < tokens; ++t) {
             const float *row = q + t * width + h;
             float peak = -FLT_MAX;
             float scores[tokens];
@@ -113,12 +117,18 @@ void rc_attention(int tokens, int width, const float *restrict q, const float *r
                     peak = scores[i];
             }
 
-            // Stable softmax, fusing value accumulation with normalization.
+            // Compute exponentials before accumulating values so the output
+            // vector can stay in registers across the complete row.
             float sum = 0;
-            float out[32] = {0};
             for (int i = 0; i < tokens; ++i) {
                 float s = expf(scores[i] - peak);
                 sum += s;
+                scores[i] = s;
+            }
+
+            float out[32] = {0};
+            for (int i = 0; i < tokens; ++i) {
+                float s = scores[i];
                 for (int j = 0; j < 32; ++j)
                     out[j] += s * v[i * width + h + j];
             }

@@ -107,10 +107,11 @@ func pythonForwardName(s string) string {
 // class statements bind each name, and each def's parameter and local types, for
 // the bases and self.x bindings found along the way.
 type pyFile struct {
-	names map[string][]pyBinding
-	types map[pyName]string
-	bases []pyBase
-	attrs []pyAttr
+	module *pyModuleInfo
+	names  map[string][]pyBinding
+	types  map[pyName]string
+	bases  []pyBase
+	attrs  []pyAttr
 }
 
 // pyBinding is what binds a name in a scope (the def or class whose body holds
@@ -122,6 +123,7 @@ type pyBinding struct {
 	at           uint
 	module, name string
 	class        bool
+	direct       bool // unconditional module-level import
 }
 
 // pyBase is an extends edge, what qualifies its base ("m" for m.Base), and where
@@ -153,8 +155,8 @@ type pyAttr struct {
 // returns the module a from-import reads (a relative one resolved against
 // path's package), which the edge carries so it resolves to that module's X
 // rather than any X.
-func (py *pyFile) addImport(path, name, from, alias string, isFrom bool, scope uintptr, at uint) string {
-	b := pyBinding{scope: scope, at: at}
+func (py *pyFile) addImport(path, name, from, alias string, isFrom bool, node *sitter.Node, at uint) string {
+	b := pyBinding{scope: pyBindScope(node), at: at, direct: directPythonImport(node, path, from)}
 	if !isFrom { // import a.b [as m]: m, or else a, is a module
 		if alias == "" {
 			name, _, _ = strings.Cut(name, ".")
@@ -405,6 +407,9 @@ func (f *extraction) pythonTextLiteral(n *sitter.Node) bool {
 // A Python def in a class body is a method. Decoration wraps the whole
 // declaration, including the lines needed to attribute @decorator edges.
 func (py *pyFile) declaration(n *sitter.Node, s *Symbol) *sitter.Node {
+	if py.module != nil {
+		py.module.declaration(n, s)
+	}
 	if s.Kind == "function" && pyMethodClass(n) != nil {
 		s.Kind = "method"
 	}
@@ -425,8 +430,12 @@ func (f *extraction) pythonReference(m *match, e *Edge) bool {
 		e.Recv = pyRecv(*m.receiver, f.src, e.Recv)
 	}
 	switch m.reference {
+	case "call":
+		if f.py.module != nil && (m.receiver == nil || m.receiver.Kind() == "identifier") {
+			f.py.module.calls = append(f.py.module.calls, len(f.Edges))
+		}
 	case "import":
-		e.Recv = f.py.addImport(f.path, e.DstName, f.text(m.from), f.text(m.alias), m.from != nil, pyBindScope(m.node), e.StartByte)
+		e.Recv = f.py.addImport(f.path, e.DstName, f.text(m.from), f.text(m.alias), m.from != nil, m.node, e.StartByte)
 	case "extends":
 		if cls := ancestor(m.node, "class_definition"); cls != nil {
 			scopes, defBody := pyLookupScopes(cls)

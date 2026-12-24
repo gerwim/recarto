@@ -368,3 +368,55 @@ func TestBodyHashesForAdditionalLanguages(t *testing.T) {
 		})
 	}
 }
+
+// The byte streams were recorded by hashing each symbol separately. Pin
+// both ancestors and descendants, including multipart declarations and
+// a literal that is longer than the hash writer's buffer.
+func TestNestedBodyHashCompatibility(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, tc := range []struct{ lang, path, source, hashes string }{
+		{
+			"csharp", "c.cs",
+			"class Outer { class Inner { int F(){ return 1; } int G(){ return 2; } } void Done() {} }",
+			"Outer/7fa7b793da807d1c Inner/acad9d2fd5b7c14d F/d44014d04345391c G/bfe403f2d1f1d82c Done/b646f34a4001903c",
+		},
+		{
+			"python", "run.py",
+			"class Runner:\n    @classmethod\n    def outer(cls, x):\n        def inner():\n            return f'{x=}'\n        return inner()\n    def next(self):\n        return 2\n",
+			"Runner/dfac49c2488a2752 outer/54416cd21e50c7aa inner/e39f3991b173e707 next/2cb513d49bf16699",
+		},
+		{
+			"typescript", "mod.ts",
+			"class Dispatcher { @trace() read() { return 'value' } write(){function nested() { return 1; } return nested() } }",
+			"Dispatcher/3146a9bb8bc589bd read/19147a48ae6d79de write/9bcf357a48da1fdb nested/ec661b0f7a8f9027",
+		},
+		{
+			"rust", "mod.rs",
+			"pub struct Value {}\nimpl Value { #[inline]\nfn first()->u32 { 3 }\nfn second(&self)->u32 { Self::first() } }",
+			"Value/8e38a04b0711acc5 Value/e05eb0726e0f5569 first/2bebe7150440c5ce second/1d7901aacbaca0b9",
+		},
+		{
+			"java", "App.java",
+			"class App { String run() { return \"" + strings.Repeat("x", 9000) + "\"; } void stop() {} }",
+			"App/ec0ea9d890a82577 run/7a09dee0f95dd5f3 stop/924f0c1d29e1a7ef",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			res, err := r.ParseFile(tc.lang, tc.path, []byte(tc.source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, s := range res.Symbols {
+				got = append(got, s.Name+"/"+s.BodyHash)
+			}
+			if strings.Join(got, " ") != tc.hashes {
+				t.Errorf("body hashes = %v, want %s", got, tc.hashes)
+			}
+		})
+	}
+}

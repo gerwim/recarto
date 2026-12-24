@@ -38,8 +38,9 @@ func (d SourceDefinition) Usage(text string) SnippetUsage {
 type StatementSpan struct {
 	Start, End   int
 	Line         int
-	Control      bool // includes a conditional, loop, or other nested control flow
-	FollowsGuard bool // a terminal result that depends on a preceding control
+	Control      bool   // includes a conditional, loop, or other nested control flow
+	Input        string // adjacent assignment and use of the same name
+	FollowsGuard bool   // a terminal result that depends on a preceding control
 }
 
 // Bound automatic reads independently of the agent's output budget.
@@ -225,7 +226,7 @@ func (e *Engine) collectDefinitions(ctx context.Context, src []byte, defs []Snip
 				}
 			}
 			if tree != nil {
-				body.Statements = statementSpans(tree.RootNode(), d, 1)
+				body.Statements = statementSpans(tree.RootNode(), src, d, 1)
 			}
 		}
 		out[d.Ref] = body
@@ -249,13 +250,13 @@ func fragmentSpans(src []byte, d SnippetCandidate, firstLine int) []StatementSpa
 	defer tree.Close()
 	d.startByte -= start
 	d.endByte -= start
-	return statementSpans(tree.RootNode(), d, firstLine)
+	return statementSpans(tree.RootNode(), src[start:], d, firstLine)
 }
 
 // Use only declarations with a recognizable statement list. In particular
 // never descend through a control-flow node and lose the condition for a
 // return or throw. Unknown grammars fall back to the full definition.
-func statementSpans(root *sitter.Node, d SnippetCandidate, firstLine int) []StatementSpan {
+func statementSpans(root *sitter.Node, src []byte, d SnippetCandidate, firstLine int) []StatementSpan {
 	body := parse.StatementList(parse.CallableBodyAt(root, uint(d.startByte), uint(d.endByte)))
 	if body == nil || body.StartByte() < uint(d.startByte) || body.EndByte() > uint(d.endByte) {
 		return nil
@@ -264,6 +265,7 @@ func statementSpans(root *sitter.Node, d SnippetCandidate, firstLine int) []Stat
 		return nil
 	}
 	var spans []StatementSpan
+	var previous *sitter.Node
 	for i := uint(0); i < body.NamedChildCount(); i++ {
 		child := body.NamedChild(i)
 		stmt := parse.StatementNode(child)
@@ -271,7 +273,12 @@ func statementSpans(root *sitter.Node, d SnippetCandidate, firstLine int) []Stat
 			continue
 		}
 		control, terminal := parse.StatementFlow(stmt)
-		spans = append(spans, StatementSpan{Start: int(child.StartByte()) - d.startByte,
+		input := ""
+		if control {
+			input = parse.StatementInput(previous, stmt, src)
+		}
+		previous = stmt
+		spans = append(spans, StatementSpan{Input: input, Start: int(child.StartByte()) - d.startByte,
 			End: int(child.EndByte()) - d.startByte, Line: int(child.StartPosition().Row) + firstLine,
 			Control: control, FollowsGuard: terminal && len(spans) > 0 && spans[len(spans)-1].Control})
 	}

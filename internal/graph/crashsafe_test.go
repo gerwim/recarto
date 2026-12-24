@@ -52,6 +52,7 @@ func TestResolveEmitsSubPhaseLabels(t *testing.T) {
 		t.Fatalf("missing base label; saw %v", rec.phases)
 	}
 	for _, want := range []string{
+		"resolving references (1/8: module calls)",
 		"resolving references (2/8: typed receivers)",
 		"resolving references (4/8: name fallback)",
 		"resolving references (6/8: picking best targets)",

@@ -11,6 +11,50 @@ import (
 	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
+// On first use the driver's journal_mode(WAL) can hit SQLITE_BUSY while
+// establishing the connection, before any migration statement runs.
+func TestOpenRetriesContendedWALSetup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	writer, err := sql.Open("sqlite", sqliteURI(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, writer)
+	tx, err := writer.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("CREATE TABLE pending (id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify that this lock blocks the initial connection itself.
+	probe, err := openPool(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, probe)
+	if err := probe.Ping(); !IsBusy(err) {
+		t.Fatalf("expected contention on WAL setup, got %v", err)
+	}
+
+	released := make(chan error, 1)
+	time.AfterFunc(80*time.Millisecond, func() { released <- tx.Rollback() })
+	st, err := open(path, 1)
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if err != nil {
+		t.Fatalf("opening a new store after transient WAL contention: %v", err)
+	}
+	defer storetest.Close(t, st)
+	var mode string
+	if err := st.DB.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("journal mode = %q, err = %v", mode, err)
+	}
+}
+
 // TestMigrateCurrentSchemaSkipsWriteLock is the regression test for the
 // read-path contention that produced intermittent "database is locked"
 // (SQLITE_BUSY) on busy stores: Migrate runs on every Open — every CLI query,

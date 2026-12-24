@@ -48,6 +48,18 @@ SELECT 'RESULT',sf.path,e.start_byte,p.start_byte,r.type_name,r.rooted,r.awaited
  FROM call_results r JOIN edges e ON e.id=r.edge_id JOIN files sf ON sf.id=e.file_id
  JOIN edges p ON p.id=r.producer_id
  WHERE sf.worktree=?`, `
+SELECT 'MODULE', f.path, p.specifier
+ FROM module_paths p JOIN files f ON f.id=p.file_id
+ WHERE f.worktree=?`, `
+SELECT 'IMPORT', f.path, e.start_byte, mc.specifier, mc.name, mc.package_key
+ FROM module_calls mc JOIN edges e ON e.id=mc.edge_id JOIN files f ON f.id=e.file_id
+ WHERE f.worktree=?`, `
+SELECT 'MEMBER', f.path, m.name
+ FROM module_members m JOIN files f ON f.id=m.file_id
+ WHERE f.worktree=?`, `
+SELECT 'EXPORT', f.path, n.start_byte, x.name, x.uncertain
+ FROM module_exports x JOIN nodes n ON n.id=x.node_id JOIN files f ON f.id=x.file_id
+ WHERE f.worktree=?`, `
 SELECT 'ACCESS',sf.path,e.start_byte,r.receiver,r.member
  FROM member_receivers r JOIN edges e ON e.id=r.edge_id JOIN files sf ON sf.id=e.file_id
  WHERE sf.worktree=?`, `

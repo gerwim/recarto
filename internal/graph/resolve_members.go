@@ -113,7 +113,7 @@ func resolveStatic(ctx context.Context, c store.Conn, m *resolveMaps) error {
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, e := range m.calls {
-		if e.syntax == "new" || e.syntax == "member" || e.dstRecv == "" {
+		if e.imported || e.syntax == "new" || e.syntax == "member" || e.dstRecv == "" {
 			continue
 		}
 		parent := e.dstRecv[strings.LastIndexByte(e.dstRecv, '.')+1:]

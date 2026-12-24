@@ -441,7 +441,7 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 
 // ExpectedSchemaVersion pins the on-disk contract for both fresh stores
 // and upgrade tests in the external test package.
-const ExpectedSchemaVersion = 53
+const ExpectedSchemaVersion = 58
 
 func TestSchemaVersion(t *testing.T) {
 	if schemaVersion != ExpectedSchemaVersion {
@@ -1216,6 +1216,169 @@ func TestMigrationV53ClassifiesRustTestModules(t *testing.T) {
 		var got int
 		if err := db.QueryRow(query).Scan(&got); err != nil || got != want {
 			t.Errorf("%s: got %d want %d %v", query, got, want, err)
+		}
+	}
+}
+
+func TestMigrationV54QueuesOnlyScriptModules(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:53]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('js','/repo','x.js','javascript','h',1,1,1,0,0),
+ ('ts','/repo','src/main.ts','typescript','h',1,1,1,2,0),
+ ('jsx','/repo','view.tsx','tsx','h',1,1,1,0,0),
+ ('old','/repo','old.js','javascript','h',1,1,1,0,1),
+ ('next','/other','demo.go','go','h',1,1,1,0,0);
+ INSERT INTO meta VALUES ('graph_token:/repo','clean'),('graph_token:/other','skip');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:54]); err != nil {
+		t.Fatal(err)
+	}
+	for query, want := range map[string]int{
+		`SELECT count(*) FROM files WHERE reparse=3`:                                    3,
+		`SELECT count(*) FROM files WHERE id='ts' AND reparse=3 AND refresh_terms=2`:    1,
+		`SELECT count(*) FROM files WHERE id='old' AND reparse=1`:                       1,
+		`SELECT count(*) FROM files WHERE id='next' AND reparse=0`:                      1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/repo' AND value='v53:clean'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='skip'`:     1,
+	} {
+		if got := scalar(t, db, query); got != want {
+			t.Errorf("%s matched %d, want %d", query, got, want)
+		}
+	}
+}
+
+func TestMigrationV55AddsPythonBindingsWithoutRewritingModules(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:54]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms) VALUES
+ ('py','/repo','pkg/lib.py','python','h',1,1,1,2),
+ ('js','/web','calc.js','javascript','h',1,1,1,0);
+ INSERT INTO nodes(id,file_id,kind,name,qualified_name,start_byte,end_byte,start_line,end_line)
+ VALUES ('n','js','function','sum','sum',0,10,1,1);
+ INSERT INTO module_exports VALUES('js','sum','n');
+ INSERT INTO edges(id,src_node_id,dst_name,kind,file_id,line) VALUES ('e','n','add','calls','js',1);
+ INSERT INTO module_calls VALUES ('e','math','add');
+ INSERT INTO meta VALUES('graph_token:/repo','before'),('graph_token:/web','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:55]); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM files WHERE id='py' AND reparse=3 AND refresh_terms=2`,
+		`SELECT count(*) FROM files WHERE id='js' AND reparse=0`,
+		`SELECT count(*) FROM module_exports WHERE name='sum' AND node_id='n' AND uncertain=0`,
+		`SELECT count(*) FROM module_calls WHERE edge_id='e' AND name='add' AND package_key=''`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/repo' AND value='v54:before'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/web' AND value='ok'`,
+	} {
+		if got := scalar(t, db, q); got != 1 {
+			t.Errorf("%s matched %d, want 1", q, got)
+		}
+	}
+}
+
+func TestGoPackageAndValueMigrations(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:55]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('go','/repo','pkg/lib.go','go','h',1,1,1,2,0),
+ ('old','/repo','old.go','go','h',1,1,1,0,1),
+ ('js','/web','calc.js','javascript','h',1,1,1,0,0);
+ INSERT INTO meta VALUES('graph_token:/repo','before'),('graph_token:/web','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:56]); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM files WHERE id='go' AND reparse=3 AND refresh_terms=2`,
+		`SELECT count(*) FROM files WHERE id='old' AND reparse=1`,
+		`SELECT count(*) FROM files WHERE id='js' AND reparse=0`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/repo' AND value='v55:before'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/web' AND value='ok'`,
+	} {
+		if got := scalar(t, db, q); got != 1 {
+			t.Errorf("%s matched %d, want 1", q, got)
+		}
+	}
+	// One worktree completed the old package refresh, another has
+	// pending work. A syntax-only pass must preserve the older reasons.
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at) VALUES
+ ('done','/done','calc.go','go','h',1,1,1);
+ INSERT INTO meta VALUES('graph_token:/done','finished');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:57]); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM files WHERE id='done' AND reparse=4`,
+		`SELECT count(*) FROM files WHERE id='go' AND reparse=3 AND refresh_terms=2`,
+		`SELECT count(*) FROM files WHERE id='old' AND reparse=1`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/repo' AND value='v55:before'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/done' AND value='v56:finished'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/web' AND value='ok'`,
+	} {
+		if got := scalar(t, db, q); got != 1 {
+			t.Errorf("%s matched %d, want 1", q, got)
+		}
+	}
+}
+
+func TestRustReceiverMigration(t *testing.T) {
+	db, err := openPool(filepath.Join(t.TempDir(), "store.db"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := migrateOnce(t.Context(), db, migrations[:57]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('lib','/lib','lib.rs','rust','h',1,1,1,2,0),
+ ('old','/lib','old.rs','rust','h',1,1,1,0,1),
+ ('flat','/cli','main.rs','rust','h',1,1,1,0,0),
+ ('py','/cli','other.py','python','h',1,1,1,0,0);
+ INSERT INTO nodes(id, file_id,kind,name,start_byte,end_byte,start_line,end_line)
+ VALUES ('a','lib','impl','Thing',0,10,1,1),('b','old','impl','Box',0,10,1,1),
+        ('c','flat','struct','Only',0,10,1,1),('d','py','class','Other',0,10,1,1);
+ INSERT INTO meta VALUES('graph_token:/lib','current'),('graph_token:/cli','ok');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateOnce(t.Context(), db, migrations[:58]); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM files WHERE id='lib' AND reparse=5 AND refresh_terms=2`,
+		`SELECT count(*) FROM files WHERE id='old' AND reparse=1`,
+		`SELECT count(*) FROM files WHERE id='flat' AND reparse=0`,
+		`SELECT count(*) FROM files WHERE id='py' AND reparse=0`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v57:current'`,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/cli' AND value='ok'`,
+	} {
+		if got := scalar(t, db, q); got != 1 {
+			t.Errorf("%s matched %d, want 1", q, got)
 		}
 	}
 }

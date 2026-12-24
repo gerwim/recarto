@@ -55,12 +55,42 @@ func (e *Engine) rankQuestion(ctx context.Context, q conceptQuery, ranked []*con
 // A search and a subsequent task lookup often consider the same code.
 // Cache at most 256 immutable document vectors (384 KiB of floats) per
 // engine. A digest covers every input to the encoder, including comments.
-// Collisions in the first byte only evict an entry. Never cache prompts.
+// Never cache prompts.
 type descriptionCache [256]atomic.Pointer[encodedDescription]
 
 type encodedDescription struct {
 	key    [sha256.Size]byte
 	vector []float32
+}
+
+// Use a few independent bytes of the digest as alternate slots. The
+// original slot is the victim if all are occupied. Readers always
+// check the complete key, even when writers race to fill a slot.
+const descriptionSlots = 8
+
+func (c *descriptionCache) lookup(key [sha256.Size]byte) []float32 {
+	for _, i := range key[:descriptionSlots] {
+		item := c[i].Load()
+		if item == nil {
+			break // slots fill but are never cleared
+		}
+		if item.key == key {
+			return item.vector
+		}
+	}
+	return nil
+}
+
+func (c *descriptionCache) remember(item *encodedDescription) {
+	for _, i := range item.key[:descriptionSlots] {
+		if c[i].CompareAndSwap(nil, item) {
+			return
+		}
+		if cached := c[i].Load(); cached != nil && cached.key == item.key {
+			return
+		}
+	}
+	c[item.key[0]].Store(item)
 }
 
 func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prompt string, hits []*conceptHit, document func(*conceptHit) string) ([]float32, [][]float32) {
@@ -74,8 +104,8 @@ func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prom
 	for i, h := range hits {
 		text := document(h)
 		key := sha256.Sum256([]byte(text))
-		if cached := c[key[0]].Load(); cached != nil && cached.key == key {
-			docs[i] = cached.vector
+		if v := c.lookup(key); v != nil {
+			docs[i] = v
 			continue
 		}
 		inputs = append(inputs, text)
@@ -85,7 +115,7 @@ func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prom
 	for i, item := range pending {
 		if vec := v[i+1]; vec != nil {
 			docs[item.index] = vec
-			c[item.key[0]].Store(&encodedDescription{item.key, vec})
+			c.remember(&encodedDescription{item.key, vec})
 		}
 	}
 	return v[0], docs

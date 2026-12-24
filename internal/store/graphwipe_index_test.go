@@ -116,6 +116,8 @@ func newAgedStore(t *testing.T) *agedStore {
 		}
 	}
 	sources[wtA].set("Orders.cs", "record Order() { public void Save() {} } record Request(Order Value); class App { Order Lookup() => new(); void Run(){ var x = new Request(new()); x.Value.Save(); var o = Lookup(); o.Save(); } }")
+	sources[wtA].set("bridge/api.ts", "export function lift(x:number){return x+1}")
+	sources[wtA].set("bridge/view.ts", "import {lift} from './api'; export function show(){return lift(1)}")
 	sources[wtA].set("solo/solo.go", "package solo\nfunc Zanzibar() {}\nfunc Keep() {}\n")
 	tokens := map[string]string{wtA: "a0", wtB: ""}
 	for _, wt := range []string{wtA, wtB} {
@@ -377,7 +379,7 @@ func seedMemoryRecords(t *testing.T, st *store.Store) (*memory.Engine, []memoryT
 func assertWipePreservedState(t *testing.T, st *store.Store) map[string][]string {
 	t.Helper()
 	for _, table := range []string{
-		"files", "nodes", "edges", "edge_candidates", "call_arguments", "member_receivers", "call_results", "type_bindings", "node_fts_rows",
+		"files", "nodes", "edges", "edge_candidates", "call_arguments", "member_receivers", "call_results", "module_paths", "module_calls", "module_exports", "type_bindings", "node_fts_rows",
 		"nodes_fts", "nodes_fts_stem", "nodes_fts_tri",
 	} {
 		if count := rowCount(t, st.DB, table); count == 0 {
@@ -427,7 +429,7 @@ func assertWipeEmptiedCodeGraph(t *testing.T, st, baseline *store.Store, preciou
 			}
 		}
 	}
-	for _, table := range []string{"files", "nodes", "edges", "edge_candidates", "call_arguments", "member_receivers", "call_results", "type_bindings", "node_fts_rows"} {
+	for _, table := range []string{"files", "nodes", "edges", "edge_candidates", "call_arguments", "member_receivers", "call_results", "module_paths", "module_calls", "module_exports", "type_bindings", "node_fts_rows"} {
 		if count := rowCount(t, st.DB, table); count != 0 {
 			t.Errorf("%s rows after wipe = %d, want 0", table, count)
 		}
@@ -491,7 +493,11 @@ const revertToV39 = `
 	DROP TABLE call_results;
 	ALTER TABLE nodes DROP COLUMN result_type;
 	ALTER TABLE nodes DROP COLUMN awaited_type;
-	DROP TABLE member_receivers;
+	DROP TABLE module_members;
+    DROP TABLE module_calls;
+ DROP TABLE module_exports;
+ DROP TABLE module_paths;
+ DROP TABLE member_receivers;
 	DROP INDEX idx_member_types;
 	ALTER TABLE type_bindings DROP COLUMN member_owner;
 	ALTER TABLE nodes DROP COLUMN is_private;

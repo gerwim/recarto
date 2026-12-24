@@ -126,7 +126,7 @@ func (page *operationPage) score(ctx context.Context, checkout *sourceCheckout, 
 				extra = append(extra, op)
 			}
 			score := scoring.semantic.scoreFields(&op.conceptHit, 0).score
-			score += scoring.semantic.implementationScore(&op.conceptHit, body, match.frequency, 0)
+			score += scoring.semantic.implementationScore(&op.conceptHit, match, 0)
 			// A single direct call is worth less than a full contextual
 			// match. Several callers can corroborate an operation, up to
 			// that same ceiling. A popular helper cannot win on votes alone.
@@ -173,7 +173,11 @@ func (page operationPage) selectNeighbor(extra []*linkedOperation) (int, *linked
 			}
 			added := (in.behavior.name &^ kept.names).count()
 			lost := (out.behavior.name &^ kept.names).count()
-			gain := in.result.Score - out.result.Score + .15*float64(added-lost)
+			novelty := added - lost
+			if out.behavior.name != 0 && page.repeats(in, i) {
+				novelty--
+			}
+			gain := in.result.Score - out.result.Score + .15*float64(novelty)
 			// Normally require a clear margin. When the current result has
 			// no matching code, or the strongest contextual match adds
 			// a missing named term, a positive advantage suffices.
@@ -189,6 +193,29 @@ func (page operationPage) selectNeighbor(extra []*linkedOperation) (int, *linked
 		}
 	}
 	return pos, selected
+}
+
+// A caller and its delegate can have the same operation name plus
+// a qualifier. If one already covers the other's evidence, charge
+// the cost of a repeated name before displacing another named action.
+func (page operationPage) repeats(in *linkedOperation, pos int) bool {
+	if in.behavior.name == 0 {
+		return false
+	}
+	for j, op := range page {
+		if j == pos || in.links()&(1<<j) == 0 || op.result.Path != in.result.Path {
+			continue
+		}
+		a, b := in.behavior, op.behavior
+		if a.name != b.name || a.scope != b.scope || in.body&^op.body != 0 || a.doc&^b.doc != 0 {
+			continue
+		}
+		x, y := queryWords(in.result.QualifiedName, 36), queryWords(op.result.QualifiedName, 36)
+		if n := min(len(x), len(y)); n >= 2 && slices.Equal(x[:n], y[:n]) {
+			return true
+		}
+	}
+	return false
 }
 
 // Require a connection beyond the result we're displacing.

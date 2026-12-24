@@ -202,7 +202,7 @@ func TestSetupDependentParameters(t *testing.T) {
 func TestToolDefinitionsKeepFacts(t *testing.T) {
 	facts := map[string][]string{
 		"search_graph":         {"searching by concept", "candidate_symbols"},
-		"get_task_context":     {"likely API names", "auto_v1", "passages_v1", "Omit include_snippet"},
+		"get_task_context":     {"original question", "likely API names", "auto_v1 for behavior", "passages_v1", "Omit include_snippet"},
 		"get_code_snippet":     {"bare name", "qualified name", "Type.Method", "optional", "candidates", "symbols"},
 		"trace_call_path":      {"calls direction in both modes", "candidates to verify", "Empty chains", "root-only", "find_implementations", "find_references"},
 		"search_content":       {"whole worktree", ".gitignore", "doesn't index", "literal", "regex=true", "total", "truncated", "per_file_capped", "offset", "max_per_file"},

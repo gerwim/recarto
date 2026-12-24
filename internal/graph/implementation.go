@@ -33,14 +33,17 @@ func (r *conceptRanker) sourceRanking(policy sourcePolicy, anchored bool) source
 	return ranking
 }
 
+// Keep one copy of the source for both lexical and semantic scoring.
+// The checkout reader will reuse its byte slice on the next file.
 type bodyMatch struct {
+	text      string
 	words     topicWords
 	frequency wordScores
 }
 
 func (r *conceptRanker) matchSource(src []byte) bodyMatch {
-	var body bodyMatch
-	for _, word := range terms.IndexWords(string(src)) {
+	body := bodyMatch{text: string(src)}
+	for _, word := range terms.IndexWords(body.text) {
 		if len(word) < 2 || len(word) > 64 {
 			continue
 		}
@@ -48,7 +51,7 @@ func (r *conceptRanker) matchSource(src []byte) bodyMatch {
 		if graphFiller(word) {
 			continue
 		}
-		matches := r.matching([]string{word})
+		matches := r.wordCoverage(word)
 		body.words |= matches
 		if matches != 0 {
 			for i := range r.words {
@@ -86,7 +89,7 @@ func (s sourceRanking) score(h *conceptHit, src []byte, file float64) sourceMatc
 	}
 	h.behavior = b
 	if s.semantic != nil {
-		h.result.Score = s.semantic.implementationScore(h, src, body.frequency, file)
+		h.result.Score = s.semantic.implementationScore(h, body, file)
 		return sourceMatch{body.words, direct}
 	}
 	// A supporting location for a well documented answer and searches
@@ -99,7 +102,7 @@ func (s sourceRanking) score(h *conceptHit, src []byte, file float64) sourceMatc
 	return sourceMatch{body.words, direct}
 }
 
-func (r *conceptRanker) implementationScore(h *conceptHit, body []byte, frequency wordScores, fileScore float64) float64 {
+func (r *conceptRanker) implementationScore(h *conceptHit, body bodyMatch, fileScore float64) float64 {
 	var coverage wordScores
 	add := func(words []string, weight float64) {
 		for _, word := range words {
@@ -116,29 +119,30 @@ func (r *conceptRanker) implementationScore(h *conceptHit, body []byte, frequenc
 	if i := lastDot(h.result.QualifiedName); i >= 0 {
 		owner = h.result.QualifiedName[:i]
 	}
-	add(searchWords(h.result.Name, 24), 1)
-	add(searchWords(owner, 24), .75)
+	add(r.fields.search(h.result.Name, 24), 1)
+	add(r.fields.search(owner, 24), .75)
 	add(strings.Fields(h.location), .5)
-	words := searchWords(string(body), 256)
+	title := strings.Join(r.fields.search(h.result.Name+" "+owner+" "+h.location, 16), " ")
+	words := r.fields.search(body.text, 256)
 	add(words, .75)
 	var score float64
 	for i := range r.words {
 		// A recurring term can distinguish a central operation from one
 		// incidental mention. Cap its contribution below a new term.
-		f := frequency[i]
+		f := body.frequency[i]
 		score += coverage[i] + .25*f/(1+f)
 	}
 	score /= float64(len(r.words))
 
 	// A short description preserves the role of the operation. Expand it
 	// with its first few identifiers to disambiguate generic names.
-	title := strings.Join(searchWords(h.result.Name+" "+owner+" "+h.location, 16), " ")
-	lead := strings.Join(searchWords(title+" "+strings.Join(words[:min(32, len(words))], " "), 48), " ")
+	prefix := strings.Join(words[:min(32, len(words))], " ")
+	lead := strings.Join(r.fields.search(title+" "+prefix, 48), " ")
 	score += .5 * similarity(r.pooled, r.buffer.Embed(r.model, title))
 	score += .5 * similarity(r.pooled, r.buffer.Embed(r.model, lead))
 	// Give substantive bodies a small preference over thin wrappers,
 	// with diminishing returns as the implementation grows.
-	size := float64(len(body))
+	size := float64(len(body.text))
 	score += .1*fileScore + .2*size/(size+128)
 	if h.result.form == parse.BodyCompound {
 		score += .05

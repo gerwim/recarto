@@ -26,16 +26,16 @@ type resolveNode struct {
 // target selection. Keep the previous target until the last pass so an
 // unchanged winner never causes a write to either edges or idx_edges_dst.
 type callSite struct {
-	argCount         int
-	id, fileID       string
-	start            int64
-	dstName, dstRecv string
-	rowID            int64
-	previous         string
-	syntax           string
-	bound, rooted    bool
-	source           *resolveNode
-	winner           *denormWinner
+	argCount                int
+	id, fileID              string
+	start                   int64
+	dstName, dstRecv        string
+	rowID                   int64
+	previous                string
+	syntax                  string
+	bound, rooted, imported bool
+	source                  *resolveNode
+	winner                  *denormWinner
 }
 
 // Only the worktree being resolved participates. calls preserves scan order

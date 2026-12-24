@@ -81,6 +81,13 @@ func (e *Engine) Resolve(ctx context.Context, worktree string, prog Progress) er
 		if err := resolveLocalAndSelf(ctx, c, m); err != nil {
 			return err
 		}
+		prog.Phase("resolving references (1/8: module calls)")
+		if err := markModuleReceivers(ctx, c, worktree, m); err != nil {
+			return err
+		}
+		if err := foldStrategy(ctx, c, m, allImportedCalls+returningCandidates, worktree); err != nil {
+			return err
+		}
 		prog.Phase("resolving references (2/8: typed receivers)")
 		if err := foldStrategy(ctx, c, m, stratTypedReceiver+returningCandidates, worktree); err != nil {
 			return err

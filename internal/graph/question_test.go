@@ -64,7 +64,7 @@ func TestDescriptionCacheChecksAllInputAndNeverStoresQuestions(t *testing.T) {
 		t.Fatal("document vector not reused")
 	}
 	key := sha256.Sum256([]byte(task))
-	if cached := cache[key[0]].Load(); cached != nil && cached.key == key {
+	if cache.lookup(key) != nil {
 		t.Fatal("stored the request in the description cache")
 	}
 	h.documentation = "announce a new chat server to subscribers"
@@ -73,9 +73,32 @@ func TestDescriptionCacheChecksAllInputAndNeverStoresQuestions(t *testing.T) {
 	}
 }
 
+func TestDescriptionCacheUsesAlternateSlots(t *testing.T) {
+	var cache descriptionCache
+	// All rows prefer the same slots. Fill them and force an eviction.
+	var key [sha256.Size]byte
+	for j := range descriptionSlots {
+		key[j] = byte(j)
+	}
+	for i := range descriptionSlots + 1 {
+		key[descriptionSlots] = byte(i)
+		cache.remember(&encodedDescription{key, []float32{float32(i)}})
+	}
+	key[descriptionSlots] = 0
+	if got := cache.lookup(key); got != nil {
+		t.Fatalf("reused a vector for the evicted key: %v", got)
+	}
+	for i := 1; i <= descriptionSlots; i++ {
+		key[descriptionSlots] = byte(i)
+		if got := cache.lookup(key); len(got) != 1 || got[0] != float32(i) {
+			t.Fatalf("entry %d: %v", i, got)
+		}
+	}
+}
+
 func TestConcurrentDescriptionCacheCollisions(t *testing.T) {
 	var cache descriptionCache
-	// Two distinct descriptions deliberately use the same direct-mapped slot.
+	// Two distinct descriptions deliberately prefer the same first slot.
 	var slot [256]*conceptHit
 	var pair []*conceptHit
 	for i := range 257 {

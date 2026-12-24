@@ -49,7 +49,9 @@ func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byt
 			return err
 		}
 		defer st.Close()
-		return e.writeFileGraph(ctx, c, st, worktree, path, res.Language, g, hash, anchorHash, mtime, size, stamp{at: now, seen: now, now: now})
+		pf := parsedFile{path: path, lang: res.Language, graph: g, hash: hash, anchorHash: anchorHash, mtime: mtime, size: size}
+		ts := stamp{at: now, seen: now, now: now}
+		return st.writeFiles(ctx, c, worktree, []parsedFile{pf}, []stamp{ts})
 	}); err != nil {
 		return err
 	}
@@ -125,22 +127,26 @@ func (e *Engine) reindexFile(ctx context.Context, worktree, path string, src []b
 // + VALUES coroutine, with no per-call round trip to amortize in an embedded
 // driver) — don't reintroduce it.
 type writeStmts struct {
-	id       int64
-	semantic semanticWriter
-	node     *sql.Stmt
-	nodeUpd  *sql.Stmt
-	formUpd  *sql.Stmt
-	source   *sql.Stmt
-	ftsRow   *sql.Stmt
-	fts      *sql.Stmt
-	ftsStem  *sql.Stmt
-	ftsTri   *sql.Stmt
-	edge     *sql.Stmt
-	argument *sql.Stmt
-	result   *sql.Stmt
-	member   *sql.Stmt
-	binding  *sql.Stmt
-	contains *sql.Stmt
+	id           int64
+	semantic     semanticWriter
+	node         *sql.Stmt
+	nodeUpd      *sql.Stmt
+	formUpd      *sql.Stmt
+	source       *sql.Stmt
+	ftsRow       *sql.Stmt
+	fts          *sql.Stmt
+	ftsStem      *sql.Stmt
+	ftsTri       *sql.Stmt
+	edge         *sql.Stmt
+	argument     *sql.Stmt
+	result       *sql.Stmt
+	member       *sql.Stmt
+	modulePath   *sql.Stmt
+	moduleCall   *sql.Stmt
+	moduleExport *sql.Stmt
+	packageName  *sql.Stmt
+	binding      *sql.Stmt
+	contains     *sql.Stmt
 }
 
 // Files, references and bindings have no identity outside this database.
@@ -199,6 +205,10 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 	s.ftsTri = prep(`INSERT OR REPLACE INTO nodes_fts_tri(rowid,node_id,content) VALUES (?,?,?)`)
 	s.edge = prep(`INSERT INTO edges(id,src_node_id,dst_name,dst_recv,kind,file_id,line,syntax,start_byte,rooted,arg_count)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+	s.packageName = prep(`INSERT OR IGNORE INTO module_members(file_id,name) VALUES (?,?)`)
+	s.modulePath = prep(`INSERT OR IGNORE INTO module_paths(file_id,specifier) VALUES (?,?)`)
+	s.moduleExport = prep(`INSERT OR REPLACE INTO module_exports(file_id,name,node_id,uncertain) VALUES (?,?,?,?)`)
+	s.moduleCall = prep(`INSERT OR REPLACE INTO module_calls(edge_id,specifier,name,package_key) VALUES (?,?,?,?)`)
 	s.member = prep(`INSERT INTO member_receivers(edge_id,receiver,member) VALUES (?,?,?)`)
 	s.result = prep(`INSERT INTO call_results(edge_id,producer_id,awaited) VALUES (?,?,?)`)
 	s.argument = prep(`INSERT INTO call_arguments(edge_id,parent_id,position,name,elements) VALUES (?,?,?,?,?)`)
@@ -215,7 +225,10 @@ func prepareWriteStmts(ctx context.Context, c store.Conn, count int64) (*writeSt
 
 // Close releases the prepared statements (safe on a partially-prepared set).
 func (s *writeStmts) Close() {
-	for _, st := range []*sql.Stmt{s.node, s.nodeUpd, s.formUpd, s.source, s.semantic.stmt, s.ftsRow, s.fts, s.ftsStem, s.ftsTri, s.edge, s.argument, s.result, s.member, s.binding, s.contains} {
+	for _, st := range []*sql.Stmt{
+		s.node, s.nodeUpd, s.formUpd, s.source, s.semantic.stmt, s.ftsRow, s.fts, s.ftsStem, s.ftsTri,
+		s.edge, s.argument, s.result, s.member, s.binding, s.contains, s.modulePath, s.moduleCall, s.moduleExport, s.packageName,
+	} {
 		if st != nil {
 			_ = st.Close()
 		}
@@ -256,6 +269,7 @@ func signatureOf(src []byte, start uint, max int) string {
 // names, search terms and containment. The writer reserves local IDs and
 // splits the file path once. It never needs the source or syntax tree.
 type fileGraph struct {
+	module    moduleRows
 	source    string
 	results   []resultRow
 	arguments []argumentRow
@@ -314,6 +328,7 @@ func buildFileGraph(path string, src []byte, res parse.Result) (fileGraph, error
 	spans := indexSpans(res.Symbols)
 	testFile := isTestPath(path)
 	g := fileGraph{
+		module:   indexModule(path, res),
 		source:   sourceTags(path, src),
 		nodes:    make([]nodeRow, len(res.Symbols)),
 		edges:    make([]edgeRow, 0, len(res.Edges)+len(res.Arguments)),
@@ -468,33 +483,73 @@ func (g *fileGraph) addCallDependencies(res parse.Result) {
 	}
 }
 
-// writeFileGraph upserts the files row and writes the pre-built graph g for it.
-// It runs on the single serial writer and does only the upsert, the prepared
-// INSERTs and one UPDATE per surviving node — all per-row computation already
-// happened in buildFileGraph — so the writer is no longer the place the index
-// spends CPU. A node whose identity and ordinal survived the edit keeps its id
-// and gets its position and signature refreshed; only the rest are replaced.
-// ts.now is the files row's index time; its journal rows count at ts.at (see
-// insertDeltas).
-func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmts, worktree, path, lang string,
-	g fileGraph, hash, anchorHash string, mtime, size int64, ts stamp) error {
-	sourceID, err := st.writeSource(ctx, g.source)
-	if err != nil {
-		return err
+// fileWrite tracks the state of one file only for the current transaction.
+// A retry must reacquire all row IDs and recalculate which nodes will survive.
+type fileWrite struct {
+	file         *parsedFile
+	ts           stamp
+	sourceID     int64
+	fileID       string
+	refreshTerms bool
+	kept         map[string]int64
+}
+
+// writeFiles groups writes by table in a single transaction. File triggers
+// take SQLite statement savepoints, which flush pending FTS5 data. Inserting
+// a file between each pair of graphs would force thousands of small flushes.
+// Module upserts do the same, so write relations after all declarations.
+func (st *writeStmts) writeFiles(ctx context.Context, c store.Conn, worktree string, batch []parsedFile, stamps []stamp) error {
+	writes := make([]fileWrite, 0, len(batch))
+	for i := range batch {
+		pf := &batch[i]
+		if pf.write != replaceGraph {
+			if err := st.refreshFile(ctx, c, worktree, *pf); err != nil {
+				return err
+			}
+			continue
+		}
+		id, err := st.writeSource(ctx, pf.graph.source)
+		if err != nil {
+			return err
+		}
+		writes = append(writes, fileWrite{file: pf, ts: stamps[i], sourceID: id})
 	}
+	for i := range writes {
+		if err := st.upsertFile(ctx, c, worktree, &writes[i]); err != nil {
+			return err
+		}
+	}
+	for i := range writes {
+		if err := st.writeDeclarations(ctx, worktree, &writes[i]); err != nil {
+			return err
+		}
+	}
+	for i := range writes {
+		w := &writes[i]
+		if err := st.writeRelations(ctx, w.fileID, w.file.graph); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Capture journal deltas and surviving node IDs before replacing old rows.
+func (st *writeStmts) upsertFile(ctx context.Context, c store.Conn, worktree string, w *fileWrite) error {
+	pf, ts := w.file, w.ts
+	path, lang, g := pf.path, pf.lang, pf.graph
 	var kept map[string]int64
 	// Upsert the files row and obtain its id.
 	var fileID string
 	var refreshTerms, parserUpgrade bool
-	err = c.QueryRowContext(ctx,
-		`SELECT id, refresh_terms<>0, reparse AND content_hash=? FROM files WHERE worktree=? AND path=?`, hash, worktree, path).Scan(&fileID, &refreshTerms, &parserUpgrade)
+	err := c.QueryRowContext(ctx,
+		`SELECT id, refresh_terms<>0, reparse AND content_hash=? FROM files WHERE worktree=? AND path=?`, pf.hash, worktree, path).Scan(&fileID, &refreshTerms, &parserUpgrade)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		fileID = st.nextID()
 		if _, err := c.ExecContext(ctx,
 			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,last_indexed_at,source_rowid)
 			 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			fileID, worktree, path, lang, hash, anchorHash, mtime, size, ts.now, sourceID); err != nil {
+			fileID, worktree, path, lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID); err != nil {
 			return err
 		}
 		// A first index normally journals nothing (fresh-clone flood guard), but
@@ -542,6 +597,23 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 				return err
 			}
 		}
+		// Surviving node IDs may lose or change their exported names.
+		if lang == "python" || lang == "go" {
+			if _, err := c.ExecContext(ctx, `DELETE FROM module_members WHERE file_id=?`, fileID); err != nil {
+				return err
+			}
+		}
+		// Go package keys depend on declarations, not just the file path.
+		if lang == "go" {
+			if _, err := c.ExecContext(ctx, `DELETE FROM module_paths WHERE file_id=?`, fileID); err != nil {
+				return err
+			}
+		}
+		if lang == "go" || len(g.module.paths) > 0 {
+			if _, err := c.ExecContext(ctx, `DELETE FROM module_exports WHERE file_id=?`, fileID); err != nil {
+				return err
+			}
+		}
 		for _, q := range []string{
 			`DELETE FROM edges WHERE file_id=?`,
 			`DELETE FROM type_bindings WHERE file_id=?`,
@@ -552,17 +624,25 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		}
 		if _, err := c.ExecContext(ctx,
 			`UPDATE files SET refresh_terms=0,reparse=0,language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,last_indexed_at=?,source_rowid=? WHERE id=?`,
-			lang, hash, anchorHash, mtime, size, ts.now, sourceID, fileID); err != nil {
+			lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID, fileID); err != nil {
 			return err
 		}
 	}
 
+	w.fileID, w.refreshTerms, w.kept = fileID, refreshTerms, kept
+	return nil
+}
+
+// A node whose identity and ordinal survived the edit keeps its id and
+// gets its position and signature refreshed. Only the rest are replaced.
+func (st *writeStmts) writeDeclarations(ctx context.Context, worktree string, w *fileWrite) error {
+	g, path, fileID := w.file.graph, w.file.path, w.fileID
 	location := locationTerms(path)
 	documents := semanticFile{path: path}
 	encode := st.semantic.stmt != nil && !isGeneratedPath(path)
 	for i := range g.nodes {
 		n := &g.nodes[i]
-		rowID, exists := kept[n.id]
+		rowID, exists := w.kept[n.id]
 		if exists {
 			if _, err := st.nodeUpd.ExecContext(ctx, n.parentName, n.signature,
 				n.startByte, n.endByte, n.startLine, n.endLine,
@@ -571,6 +651,7 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 				return err
 			}
 		} else {
+			var err error
 			rowID, err = st.insertNode(ctx, fileID, n)
 			if err != nil {
 				return err
@@ -578,7 +659,7 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 		}
 		// Comments and parameter names can change even when a declaration
 		// retains its identity and its body hash.
-		if err := st.writeDocument(ctx, rowID, n, location, exists && refreshTerms); err != nil {
+		if err := st.writeDocument(ctx, rowID, n, location, exists && w.refreshTerms); err != nil {
 			return err
 		}
 		if encode {
@@ -590,6 +671,10 @@ func (e *Engine) writeFileGraph(ctx context.Context, c store.Conn, st *writeStmt
 			return err
 		}
 	}
+	return nil
+}
+
+func (st *writeStmts) writeRelations(ctx context.Context, fileID string, g fileGraph) error {
 	for i := range g.bindings {
 		b := &g.bindings[i]
 		if _, err := st.binding.ExecContext(ctx,
@@ -627,6 +712,9 @@ func (s *writeStmts) writeEdges(ctx context.Context, fileID string, g fileGraph)
 				return err
 			}
 		}
+	}
+	if err := s.writeModule(ctx, fileID, g, edgeID); err != nil {
+		return err
 	}
 	for _, r := range g.results {
 		if _, err := s.result.ExecContext(ctx, edgeID(r.edge), edgeID(r.producer), r.awaited); err != nil {

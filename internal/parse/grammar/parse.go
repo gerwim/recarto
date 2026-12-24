@@ -56,6 +56,12 @@ func parseSource(id, path string, src []byte, ranges []sitter.Range) (*sitter.Tr
 			retry.Close()
 		}
 	}
+	if id == "go" && len(ranges) == 0 && tree.RootNode().HasError() {
+		if retry := retryGoValues(src); retry != nil {
+			tree.Close()
+			return retry, id, nil
+		}
+	}
 	if id == "rust" && tree.RootNode().HasError() {
 		return recoverRust(tree, src, ranges), id, nil
 	}

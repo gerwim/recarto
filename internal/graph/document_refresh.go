@@ -90,21 +90,26 @@ func (s *writeStmts) writeDocument(ctx context.Context, rowID int64, n *nodeRow,
 
 var errChangedDeclarations = errors.New("indexed declarations changed during search refresh")
 
-// Update body forms and affected documents without changing identities,
-// edges or the journal. Clear the flag in the same transaction so a
-// retry is safe.
+// Backfill derived data without changing node or edge identities or the
+// journal. Clear the flags in the same transaction so a retry is safe.
 func (s *writeStmts) refreshFile(ctx context.Context, c store.Conn, worktree string, pf parsedFile) error {
-	if pf.write == refreshSearch {
-		if err := s.refreshDocuments(ctx, c, worktree, pf); err != nil {
+	if pf.write&refreshDerived != 0 {
+		if err := s.refreshDeclarations(ctx, c, worktree, pf); err != nil {
 			return err
 		}
 	}
-	id, err := s.writeSource(ctx, pf.graph.source)
-	if err != nil {
-		return err
+	// Updating source_rowid would also invalidate semantic documents.
+	q := `UPDATE files SET mtime=?,size=?,refresh_terms=0,reparse=0`
+	args := []any{pf.mtime, pf.size}
+	if pf.write&refreshSource != 0 {
+		id, err := s.writeSource(ctx, pf.graph.source)
+		if err != nil {
+			return err
+		}
+		q += ",source_rowid=?"
+		args = append(args, id)
 	}
-	res, err := c.ExecContext(ctx, `UPDATE files SET mtime=?,size=?,refresh_terms=0,reparse=0,source_rowid=?
-        WHERE worktree=? AND path=? AND content_hash=?`, pf.mtime, pf.size, id, worktree, pf.path, pf.hash)
+	res, err := c.ExecContext(ctx, q+` WHERE worktree=? AND path=? AND content_hash=?`, append(args, worktree, pf.path, pf.hash)...)
 	if err != nil {
 		return err
 	}
@@ -115,7 +120,7 @@ func (s *writeStmts) refreshFile(ctx context.Context, c store.Conn, worktree str
 	return err
 }
 
-func (s *writeStmts) refreshDocuments(ctx context.Context, c store.Conn, worktree string, pf parsedFile) error {
+func (s *writeStmts) refreshDeclarations(ctx context.Context, c store.Conn, worktree string, pf parsedFile) error {
 	var fileID string
 	var count int
 	if err := c.QueryRowContext(ctx, `SELECT f.id, (SELECT count(*) FROM nodes n WHERE n.file_id=f.id)
@@ -123,13 +128,37 @@ func (s *writeStmts) refreshDocuments(ctx context.Context, c store.Conn, worktre
 		worktree, pf.path, pf.hash).Scan(&fileID, &count); err != nil {
 		return err
 	}
-	kept, err := reuseNodeIDs(ctx, c, fileID, pf.graph)
-	if err != nil {
-		return err
+	if pf.write&(refreshSearch|refreshReceivers) != 0 || len(pf.graph.module.exports) > 0 {
+		kept, err := reuseNodeIDs(ctx, c, fileID, pf.graph)
+		if err != nil {
+			return err
+		}
+		if len(kept) != count || count != len(pf.graph.nodes) {
+			return errChangedDeclarations
+		}
+		if pf.write&refreshReceivers != 0 {
+			for i := range pf.graph.nodes {
+				n := &pf.graph.nodes[i]
+				if n.kind == "impl" {
+					if _, err := c.ExecContext(ctx, `UPDATE nodes SET dispatch=? WHERE id=? AND kind='impl'`, n.dispatch, n.id); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if pf.write&refreshSearch != 0 {
+			if err := s.refreshDocuments(ctx, pf, kept); err != nil {
+				return err
+			}
+		}
 	}
-	if len(kept) != count || count != len(pf.graph.nodes) {
-		return errChangedDeclarations
+	if pf.write&refreshModules != 0 {
+		return s.refreshModule(ctx, c, fileID, pf.graph)
 	}
+	return nil
+}
+
+func (s *writeStmts) refreshDocuments(ctx context.Context, pf parsedFile, kept map[string]int64) error {
 	if pf.refresh.forms {
 		for i := range pf.graph.nodes {
 			n := &pf.graph.nodes[i]
@@ -158,6 +187,9 @@ type parserRefresh int
 const (
 	webAndSchemaRefresh parserRefresh = 1 // migration 48
 	loopMacroRefresh    parserRefresh = 2 // migration 51
+	moduleRefresh       parserRefresh = 3 // migrations 54–56
+	goValueRefresh      parserRefresh = 4 // migration 57
+	receiverRefresh     parserRefresh = 5 // migration 58
 )
 
 // An unchanged file can clear the migration flag without extraction,
@@ -166,6 +198,8 @@ func (reason parserRefresh) needsParse(path string, content []byte) bool {
 	switch reason {
 	case 0:
 		return false
+	case goValueRefresh:
+		return grammar.NeedsGoValueRefresh(content)
 	case loopMacroRefresh:
 		lang, _ := parse.LangForExt(path)
 		return grammar.NeedsLoopRefresh(lang, content)
@@ -175,6 +209,14 @@ func (reason parserRefresh) needsParse(path string, content []byte) bool {
 }
 
 func (reason parserRefresh) affects(result parse.Result, content []byte) bool {
+	if reason == receiverRefresh {
+		return result.Language != "rust"
+	}
+	if reason == moduleRefresh {
+		// Upgrading from before v56 can request both binding metadata
+		// and syntax recovery for a Go file. Only the latter needs new nodes.
+		return result.Language == "go" && grammar.NeedsGoValueRefresh(content)
+	}
 	if reason != webAndSchemaRefresh {
 		return true
 	}

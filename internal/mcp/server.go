@@ -35,7 +35,7 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 		// Without a workspace, record_memory has no scope and recall finds no
 		// workspace memories, so neither description mentions the store.
 		recordDesc := "Save durable knowledge or reinforce a near-duplicate. Review conflict_candidates before replacing via supersedes_id."
-		recallDesc := "Rank memories across stores within one budget. For clipped bodies use get_memory."
+		recallDesc := "Rank related memories across stores. Check details with get_memory."
 		if sv.Workspace {
 			recordDesc += recordWorkspace
 			recallDesc += recallWorkspace
@@ -72,7 +72,7 @@ func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.
 	if f.On(features.GraphTools) {
 		taskDesc := "Find code, settings, literals, tests, changes and links"
 		if f.On(features.MemoryTools) {
-			taskDesc += ", plus memories and fixes"
+			taskDesc += ", plus related memories and fixes"
 		}
 		addTool(s, sv, get, "get_task_context", taskDesc+". Default 550 tokens.", GetTaskContext)
 		addTool(s, sv, get, "analyze_impact",

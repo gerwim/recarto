@@ -251,6 +251,8 @@ INSERT OR IGNORE INTO _cand(edge_id, dst_node_id, confidence, method)
 SELECT ed.id, m.id, 0.9, 'static'
 ` + changedCalls + `
        AND ed.kind = 'calls' AND ed.dst_recv <> '' AND ed.syntax NOT IN ('new','member')
+       AND (ef.language<>'python' OR NOT EXISTS (
+            SELECT 1 FROM module_calls mc WHERE mc.edge_id=ed.id AND ` + moduleReceiverSQL + `))
   -- Seek on idx_nodes_name_parent, then check the full receiver suffix.
   CROSS JOIN nodes m ON m.name = ed.dst_name
        AND m.parent_name = ` + leafSQL("ed.dst_recv") + `
