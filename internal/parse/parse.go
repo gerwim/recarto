@@ -1,23 +1,85 @@
 package parse
 
 import (
-	"fmt"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
+
+	"github.com/gerwim/recarto/internal/parse/grammar"
 )
+
+// A variadic parameter contributes one position to the signature and
+// accepts zero or more arguments.
+type ParameterList struct {
+	Required  int
+	Variadic  bool
+	Items     []Parameter
+	countOnly int // an upper bound when individual parameters are unavailable
+}
+
+// Count includes known positions even when we have no names or types.
+func (p *ParameterList) Count() int {
+	if p.Items == nil {
+		return p.countOnly
+	}
+	return len(p.Items)
+}
+
+// Types[0] is the declared type. Each additional entry describes one
+// element level in a collection, e.g. List<Row[]> ends with Row.
+type Parameter struct {
+	Name     string     `json:"name"`
+	Types    []TypeName `json:"types,omitempty"`
+	Overload string     `json:"overload,omitempty"` // C# preserves primitive types, nullability and array rank here
+}
+
+type TypeName struct {
+	Name   string `json:"name"`
+	Rooted bool   `json:"rooted,omitempty"`
+}
+
+// ArgumentUse describes a target-typed creation whose type depends on
+// another call. ParentEnd identifies that call in the same source file.
+// Keep it separate from named edges until the caller can be identified.
+type ArgumentUse struct {
+	Creation  Edge
+	ParentEnd uint
+	Position  int
+	Name      string
+	Elements  int
+}
+
+// ResultUse names the scope where an invocation's return type supplies a
+// receiver. ProducerEnd matches the end byte of the earlier call.
+type ResultUse struct {
+	ProducerEnd         uint
+	Name                string
+	StartByte, ScopeEnd uint
+	Awaited             bool
+	Index, Count        int // zero-based slot and expected arity, zero Count means one
+}
 
 // Symbol is a definition (function, method, class, …) with its byte/line span.
 type Symbol struct {
-	Kind          string
-	Name          string
-	QualifiedName string
-	RecvType      string // method receiver type, "" unless a Go method (e.g. "Saga")
-	StartByte     uint
-	EndByte       uint
-	StartLine     uint // 1-based, first line of the full span (attributes/decorators included)
-	EndLine       uint // 1-based
+	Kind                    string
+	Name                    string
+	QualifiedName           string
+	RecvType                string         // declaring type for an out-of-line method (e.g. Go Saga)
+	FileScoped              bool           // namespace governs following declarations without containing them
+	Private                 bool           // method is private to its declaring type in C#
+	Dispatch                string         // e.g. "static", "extension" or "associated"
+	ResultType, AwaitedType TypeName       // Go result lists use comma-separated unqualified names
+	Parameters              *ParameterList // nil if unknown or not callable
+	// Local functions are callable only inside this half-open byte range
+	// of the same file. A zero end means ordinary language visibility.
+	LocalStart, LocalEnd uint
+	StartByte            uint
+	EndByte              uint
+	StartLine            uint // 1-based, first line of the full span (attributes/decorators included)
+	EndLine              uint // 1-based
 	// NameByte/NameLine locate the declared identifier itself. A C# attribute or
 	// TS decorator is part of the declaration node, so StartLine points at the
 	// attribute line — but "where is this symbol" questions (outline, query,
@@ -25,107 +87,105 @@ type Symbol struct {
 	NameByte uint
 	NameLine uint // 1-based
 	BodyHash string
+	BodyForm BodyForm
+	// Optional half-open span of a documentation literal inside the
+	// declaration. Source bytes are owned by the indexing caller.
+	DocStart, DocEnd uint
 }
 
 // Edge is a reference (call/import/extends/implements) anchored at a byte offset
 // so the graph engine can attribute it to its enclosing definition.
 type Edge struct {
-	Kind      string // calls | imports | extends | implements | references
-	DstName   string
-	Recv      string // receiver expression text for a member/selector call, else ""
+	Member  *MemberAccess // the receiver has the form x.Member
+	Kind    string        // calls | imports | extends | implements | references
+	DstName string
+	// Syntax limits otherwise ambiguous lookups. "new" is explicit
+	// construction. Rust distinguishes member calls, paths, macros, derives
+	// and negative impls.
+	// "type_hint" only limits name-based guesses, never typed dispatch.
+	Syntax    string
+	Recv      string // a member receiver or a qualified reference prefix
 	StartByte uint
 	Line      uint // 1-based
+	Rooted    bool // a namespace root was explicit, e.g. C# global::
+	ArgCount  int  // number of arguments for a call, -1 if unknown
+	CallEnd   uint // optional end byte for matching calls to their arguments
 }
 
+// MemberAccess keeps the object and member separate, even when the
+// source uses null-conditional access or additional parentheses.
+type MemberAccess struct{ Receiver, Name string }
+
 // TypeBinding records that, at a byte offset, identifier Name has static type
-// TypeName. The indexer turns StartByte into a scope (the enclosing definition).
+// TypeName. By default the enclosing definition gives the scope. A nonzero
+// ScopeEnd restricts a local binding to [StartByte, ScopeEnd).
 type TypeBinding struct {
+	Member    bool // member of the containing type, including a positional record property
 	Name      string
 	TypeName  string
 	StartByte uint
+	ScopeEnd  uint
+	Rooted    bool // lookup starts at the namespace root
+}
+
+// ImportedCall identifies a call through a module or package binding.
+// Name is the target's name. The edge keeps the spelling at the call site.
+type ImportedCall struct {
+	Edge           int // index in Result.Edges
+	Module         string
+	Name           string
+	ThroughPackage bool // a package member used as a module, e.g. from p import m; m.f()
+}
+
+// ImportedType identifies the source of a Python type name when all
+// bindings using that name refer to the same explicit import.
+type ImportedType struct {
+	Local, Module, Name string
+}
+
+// ImportedBase binds a qualified base clause to a relative script.
+// Namespace is empty for "import * as x", or the original imported
+// name for "import {A as x}". The edge keeps the spelling in the file.
+type ImportedBase struct {
+	Edge              int
+	Module, Namespace string
+}
+
+// CallableExport ties a module or package name to a local function or Python class.
+type CallableExport struct {
+	Symbol    int // index in Result.Symbols
+	Name      string
+	Uncertain bool // a later wildcard import might replace this declaration
+}
+
+// Reexport forwards a named ES module binding. The destination must
+// export Target directly before Name can identify a callable.
+type Reexport struct {
+	Name, Module, Target string
 }
 
 // Result is the extracted graph for one file.
 type Result struct {
-	Symbols  []Symbol
-	Edges    []Edge
-	Bindings []TypeBinding
-}
-
-// countNamedChildrenOfKind counts p's named children of one kind. Comments are
-// named nodes in the Go grammar, so a bare NamedChildCount over a grouped
-// `type ( … )` block would miscount; filtering by kind is exact.
-func widenDefinition(lang, defKind, name string, defNode *sitter.Node, sb, eb, sl, el uint, py *pyFile) (string, uint, uint, uint, uint, []*sitter.Node) {
-	var hashNodes []*sitter.Node
-	if defNode != nil {
-		hashNodes = []*sitter.Node{defNode}
-	}
-	// A Go type capture is the type_spec, whose span starts at the identifier —
-	// the `type` keyword lives on the parent type_declaration. Widen single-spec
-	// declarations to the parent so the snippet is byte-exact source; grouped
-	// `type ( A …; B … )` blocks keep per-spec spans so each name stays a
-	// distinct location.
-	if lang == "go" && defKind == "type" && defNode != nil {
-		if p := defNode.Parent(); p != nil && p.Kind() == "type_declaration" &&
-			countNamedChildrenOfKind(p, "type_spec") == 1 {
-			sb, eb = p.StartByte(), p.EndByte()
-			sl, el = p.StartPosition().Row+1, p.EndPosition().Row+1
-			hashNodes = []*sitter.Node{p}
-		}
-	}
-	// Rust attributes (#[derive(..)], #[test]) precede their item as
-	// siblings rather than nesting in it like a C# attribute list. Widen the
-	// span over them so snippets show them and annotation edges land on the
-	// item; comments between attribute and item are stepped over.
-	if lang == "rust" && defNode != nil {
-		var attrs []*sitter.Node
-		for p := defNode.PrevNamedSibling(); p != nil; p = p.PrevNamedSibling() {
-			if k := p.Kind(); k == "attribute_item" {
-				sb, sl = p.StartByte(), p.StartPosition().Row+1
-				attrs = append(attrs, p)
-			} else if k != "line_comment" && k != "block_comment" {
-				break
-			}
-		}
-		if len(attrs) > 0 {
-			hashNodes = make([]*sitter.Node, 0, len(attrs)+1)
-			for i := len(attrs) - 1; i >= 0; i-- {
-				hashNodes = append(hashNodes, attrs[i])
-			}
-			hashNodes = append(hashNodes, defNode)
-		}
-	}
-	if lang == "python" && defNode != nil {
-		// Decorators wrap the def/class in a decorated_definition instead of
-		// nesting in it; widen the span over them for the same reason as Rust's.
-		if p := defNode.Parent(); p != nil && p.Kind() == "decorated_definition" {
-			sb, sl = p.StartByte(), p.StartPosition().Row+1
-			hashNodes = []*sitter.Node{p}
-		}
-		if defKind == "function" && pyMethodClass(defNode) != nil {
-			defKind = "method"
-		}
-		if defKind == "class" { // a base named after it means this class, once its statement ran
-			py.names[name] = append(py.names[name], pyBinding{scope: pyBindScope(defNode), at: defNode.EndByte(), class: true})
-		}
-	}
-	return defKind, sb, eb, sl, el, hashNodes
-}
-
-func countNamedChildrenOfKind(p *sitter.Node, kind string) int {
-	n := 0
-	for i := uint(0); i < p.NamedChildCount(); i++ {
-		if c := p.NamedChild(i); c != nil && c.Kind() == kind {
-			n++
-		}
-	}
-	return n
+	Language      string // source language, including C++ headers with a .h suffix
+	Exports       []CallableExport
+	Reexports     []Reexport
+	Imported      []ImportedCall
+	ImportedBases []ImportedBase
+	ImportedTypes []ImportedType
+	Package       string   // declared Go package
+	PackageNames  []string // competing package declarations, Python attributes or script type exports
+	Symbols       []Symbol
+	Edges         []Edge
+	Bindings      []TypeBinding
+	ArgumentTypes map[int][]string // edge index to known argument types by position
+	Arguments     []ArgumentUse
+	Results       []ResultUse
 }
 
 // edgeKind maps a reference.* capture suffix to a graph edge kind.
 func edgeKind(suffix string) string {
 	switch suffix {
-	case "call":
+	case "call", "creation":
 		return "calls"
 	case "import":
 		return "imports"
@@ -133,506 +193,654 @@ func edgeKind(suffix string) string {
 		return "extends"
 	case "implements":
 		return "implements"
-	case "annotation":
+	case "annotation", "derive":
 		return "annotates"
 	default:
 		return "references"
 	}
 }
 
-// macroCalls returns the calls written in a Rust macro's argument token tree
-// (tree-sitter-rust leaves macro arguments unparsed) and in the trees nested one
-// level in it. An identifier is a call when a parenthesized tree follows it
-// directly or after a `::<..>` turbofish — `x, (1, 2)`, `vec![..]` and `a::b` are
-// not calls — and a `recv.` or `Path::` prefix becomes the receiver, as for calls
-// outside macros. Each tree's tokens are read once through cur and every `<` is
-// matched to its closer in one stack pass, so the scan stays linear in the size
-// of the macro however its angle brackets nest (an unbalanced `a::<a::<…` run
-// must not rescan the rest of the tree per identifier).
-func macroCalls(args sitter.Node, cur *sitter.TreeCursor, src []byte, nested bool) []Edge {
-	toks := args.Children(cur)
-	// closer: index of a `<` -> index of the token closing it, or -1 when it
-	// closes inside a fused `>>` (in `a::<b::<T>>()` only the outer `a` is followed
-	// by the call's arguments).
-	closer := map[int]int{}
-	var open []int
-	pop := func(at int) {
-		if len(open) > 0 {
-			closer[open[len(open)-1]] = at
-			open = open[:len(open)-1]
+func startsUpper(name string) bool {
+	r, _ := utf8.DecodeRuneInString(name)
+	return unicode.IsUpper(r)
+}
+
+func unquoteImport(s string) string {
+	if len(s) >= 2 && s[0] == s[len(s)-1] && strings.ContainsRune("\"'`", rune(s[0])) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func memberScope(name *sitter.Node) uint {
+	for p := name.Parent(); p != nil; p = p.Parent() {
+		switch p.Kind() {
+		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration", "trait_declaration", "class_definition", "mixin_declaration", "extension_declaration":
+			return p.StartByte()
 		}
 	}
-	for i := range toks {
-		switch toks[i].Kind() {
-		case "<":
-			open = append(open, i)
-		case ">":
-			pop(i)
-		case ">>": // the lexer fuses two closers into one token
-			pop(-1)
-			pop(i)
-		}
-	}
-	var out []Edge
-	for i := range toks {
-		tok := toks[i]
-		if tok.Kind() == "token_tree" && !nested {
-			out = append(out, macroCalls(tok, cur, src, true)...)
-			continue
-		}
-		if tok.Kind() != "identifier" {
-			continue
-		}
-		next := i + 1
-		if next+1 < len(toks) && toks[next].Kind() == "::" && toks[next+1].Kind() == "<" {
-			c, ok := closer[next+1]
-			if !ok || c < 0 {
-				continue // unclosed, or closed inside a `>>`
-			}
-			next = c + 1
-		}
-		if next >= len(toks) || toks[next].Kind() != "token_tree" {
-			continue
-		}
-		if open := toks[next].Child(0); open == nil || open.Kind() != "(" {
-			continue
-		}
-		recv := ""
-		if i >= 2 {
-			sep, r := toks[i-1].Kind(), toks[i-2]
-			if (sep == "." || sep == "::") && (r.Kind() == "identifier" || (sep == "." && r.Kind() == "self")) {
-				recv = r.Utf8Text(src)
-			}
-		}
-		out = append(out, Edge{
-			Kind: "calls", DstName: tok.Utf8Text(src), Recv: recv,
-			StartByte: tok.StartByte(), Line: tok.StartPosition().Row + 1,
-		})
-	}
-	return out
+	return name.StartByte()
 }
 
 // ParseFile parses src as lang and extracts symbols/edges using the language's
-// compiled query. All C-allocating objects are closed before returning. path is
-// currently unused but retained for future qualified-name construction.
+// compiled query. path is the slash-separated repo-relative path.
 func (r *Registry) ParseFile(lang, path string, src []byte) (Result, error) {
-	l, ok := r.langs[lang]
-	if !ok {
-		return Result{}, fmt.Errorf("parse: unsupported language %q", lang)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.parse(lang, path, src)
+}
+
+// The outer ParseFile holds the read lock for the entire file. Embedded
+// scripts reuse that lock so a concurrent Close cannot deadlock a nested read.
+func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) (Result, error) {
+	tree, dialect, err := grammar.Parse(lang, path, src, ranges...)
+	if err != nil {
+		return Result{}, err
 	}
-	q, err := r.query(lang)
+	defer tree.Close()
+	q, err := r.query(dialect)
 	if err != nil {
 		return Result{}, err
 	}
 
-	p := sitter.NewParser()
-	defer p.Close()
-	if err := p.SetLanguage(l); err != nil {
-		return Result{}, fmt.Errorf("parse: set %s language: %w", lang, err)
-	}
-	tree := p.Parse(src, nil)
-	if tree == nil {
-		return Result{}, fmt.Errorf("parse: tree-sitter returned nil tree for %s", lang)
-	}
-	defer tree.Close()
-
 	cur := sitter.NewQueryCursor()
 	defer cur.Close()
-	walker := tree.Walk() // reused by macroCalls
-	defer walker.Close()
-
-	captureNames := q.CaptureNames()
-	var res Result
-	py := pyFile{names: map[string][]pyBinding{}, types: map[pyName]string{}}
+	// The grammar can disambiguate a header's language. Flow annotations
+	// use TSX for syntax recovery but still belong to JavaScript.
+	if lang != "javascript" {
+		lang = dialect
+	}
+	f := extraction{Result: Result{Language: lang}, path: path, src: src}
+	switch lang {
+	case "javascript", "typescript", "tsx":
+		if len(ranges) == 0 {
+			f.module = webImports(tree.RootNode(), src)
+		}
+	case "go":
+		f.goPkg = &goPackage{declarations: make(map[string]int), hidden: make(map[string]bindingRanges)}
+	case "rust":
+		f.walker = tree.Walk()
+		defer f.walker.Close()
+		f.rust = &rustFile{types: make(rustNames), aliases: make(rustNames)}
+	case "python":
+		f.py = &pyFile{module: pythonModule(tree.RootNode(), path, &f.Result), names: map[string][]pyBinding{}, types: map[pyName]string{}}
+	case "php":
+		f.phpNamespaces(tree.RootNode())
+	}
+	names := q.CaptureNames()
 	matches := cur.Matches(q, tree.RootNode(), src)
 	for m := matches.Next(); m != nil; m = matches.Next() {
-		var name, recv, recvType, recvName, bindName, bindType string
-		var bindAttr, bindFrom, importFrom, importAlias string
-		var defKind, refKind string
-		var sb, eb, sl, el uint
-		var nameByte, nameLine uint
-		var recvNameByte, bindByte, selfByte, bindClass uint
-		var bindDef uintptr
-		var isSelf, onLiteral, isImportFrom bool
-		var defNode *sitter.Node
-		var refNode sitter.Node
-		for _, c := range m.Captures {
-			cn := captureNames[c.Index]
-			switch {
-			case cn == "name":
-				name = strings.Trim(c.Node.Utf8Text(src), `"`)
-				nameByte = c.Node.StartByte()
-				nameLine = c.Node.StartPosition().Row + 1
-			case cn == "recv":
-				recv = c.Node.Utf8Text(src)
-				if lang == "python" {
-					onLiteral = pyLiterals[c.Node.Kind()]
-					recv = pyRecv(c.Node, src, recv)
-				}
-			case cn == "recv.type":
-				recvType = strings.TrimPrefix(c.Node.Utf8Text(src), "*")
-			case cn == "recv.name":
-				recvName = c.Node.Utf8Text(src)
-				recvNameByte = c.Node.StartByte()
-			case cn == "bind.name":
-				bindName = c.Node.Utf8Text(src)
-				bindByte = c.Node.StartByte()
-				if lang == "python" {
-					// A `x: T` / `x = T()` in a class body, outside any def, is what
-					// methods read as self.x.
-					if bindClass, bindDef = pyScope(&c.Node); bindClass != 0 && bindDef == 0 {
-						bindAttr, bindName = bindName, ""
-					}
-				}
-			case cn == "bind.attr":
-				bindAttr = c.Node.Utf8Text(src)
-				bindClass, bindDef = pyScope(&c.Node)
-			case cn == "bind.from":
-				bindFrom = c.Node.Utf8Text(src)
-			case cn == "bind.type":
-				bindType = strings.TrimPrefix(c.Node.Utf8Text(src), "*")
-			case cn == "bind.self":
-				isSelf, selfByte = true, c.Node.StartByte()
-			case cn == "bind.recv": // Python self/cls: the class of the def it opens
-				def := c.Node.Parent()
-				for def != nil && def.Kind() != "function_definition" {
-					def = def.Parent()
-				}
-				if cls := pyMethodClass(def); cls != nil {
-					if nm := cls.ChildByFieldName("name"); nm != nil {
-						bindName, bindByte, bindType = c.Node.Utf8Text(src), c.Node.StartByte(), nm.Utf8Text(src)
-						bindClass, bindDef = pyScope(&c.Node)
-					}
-				}
-			case cn == "import.from":
-				importFrom, isImportFrom = c.Node.Utf8Text(src), true
-			case cn == "import.alias":
-				importAlias = c.Node.Utf8Text(src)
-			case cn == "macro.args":
-				res.Edges = append(res.Edges, macroCalls(c.Node, walker, src, false)...)
-			case strings.HasPrefix(cn, "definition."):
-				defKind = strings.TrimPrefix(cn, "definition.")
-				n := c.Node
-				defNode = &n
-				sb, eb = c.Node.StartByte(), c.Node.EndByte()
-				sl, el = c.Node.StartPosition().Row+1, c.Node.EndPosition().Row+1
-			case strings.HasPrefix(cn, "reference."):
-				refKind = strings.TrimPrefix(cn, "reference.")
-				refNode = c.Node
-				sb = c.Node.StartByte()
-				sl = c.Node.StartPosition().Row + 1
-			}
+		f.extract(names, m.Captures)
+	}
+	f.hashBodies()
+	if f.Language == "java" {
+		f.javaImports(tree.RootNode())
+	}
+	if f.goPkg != nil {
+		f.goPkg.finish(path, tree.RootNode(), &f.Result)
+	}
+	if f.module != nil {
+		f.module.finish(&f.Result)
+	}
+	if f.py != nil {
+		f.py.finish(&f.Result)
+		if f.py.module != nil {
+			f.py.module.finish(&f.Result, f.py.names)
 		}
-		switch {
-		case defKind != "" && name != "":
-			var hashNodes []*sitter.Node
-			defKind, sb, eb, sl, el, hashNodes = widenDefinition(lang, defKind, name, defNode, sb, eb, sl, el, &py)
-			res.Symbols = append(res.Symbols, Symbol{
-				Kind: defKind, Name: name, QualifiedName: name, RecvType: recvType,
-				StartByte: sb, EndByte: eb, StartLine: sl, EndLine: el,
-				NameByte: nameByte, NameLine: nameLine,
-				BodyHash: hashSymbolNodes(lang, hashNodes, src),
-			})
-			if recvType != "" && recvName != "" {
-				res.Bindings = append(res.Bindings,
-					TypeBinding{Name: recvName, TypeName: recvType, StartByte: recvNameByte})
+	}
+	if f.rust != nil {
+		f.rust.finish(tree.RootNode(), &f.Result)
+	}
+	for _, script := range f.scripts {
+		part, err := r.parse(script.lang, path, src, script.span)
+		if err != nil {
+			return Result{}, err
+		}
+		f.Symbols = append(f.Symbols, part.Symbols...)
+		f.Bindings = append(f.Bindings, part.Bindings...)
+		f.Edges = append(f.Edges, part.Edges...)
+	}
+	return f.Result, nil
+}
+
+// An extraction belongs to one ParseFile invocation. Node pointers are only
+// borrowed for the current match and never become part of the returned graph.
+type extraction struct {
+	bodies [][]sitter.Node
+	Result
+	path          string
+	src           []byte
+	walker        *sitter.TreeCursor
+	py            *pyFile
+	php           []phpNamespace
+	rust          *rustFile
+	module        *webModule
+	goPkg         *goPackage
+	scripts       []webScript
+	aliases       map[string][]csharpAlias
+	overloadHints map[string][]TypeBinding
+	globalEnd     uint // last C# top-level statement, computed on demand
+}
+
+// A query pattern emits a definition, reference or binding. All three are
+// assembled after reading every capture: the name can follow the enclosing
+// node, and optional captures may be absent.
+type match struct {
+	definition, reference             string
+	node, name, receiver, owner, args *sitter.Node
+	binding, typ, self                *sitter.Node
+	bindingKind                       string
+	from, alias                       *sitter.Node
+}
+
+func (f *extraction) extract(names []string, captures []sitter.QueryCapture) {
+	var m match
+	for i := range captures {
+		c := &captures[i]
+		n := &c.Node
+		key := names[c.Index]
+		switch key {
+		case "name":
+			m.name = n
+		case "recv":
+			m.receiver = n
+		case "recv.type":
+			m.owner = n
+		case "bind.name", "bind.local", "bind.attr", "bind.this", "bind.member", "bind.recv", "rust.bound", "rust.alias":
+			m.binding, m.bindingKind = n, key
+		case "bind.type", "type.name":
+			m.typ = n
+		case "bind.self":
+			m.self = n
+		case "bind.from", "import.from":
+			m.from = n
+		case "import.alias":
+			m.alias = n
+		case "python.binding":
+			if f.py.module != nil {
+				f.py.module.binding(n, f.src)
 			}
-		case refKind != "" && name != "" && !onLiteral:
-			if lang == "python" {
-				switch refKind {
-				case "import":
-					recv = py.addImport(path, name, importFrom, importAlias, isImportFrom, pyBindScope(&refNode), sb)
-				case "extends":
-					cls := refNode.Parent()
-					for cls != nil && cls.Kind() != "class_definition" {
-						cls = cls.Parent()
-					}
-					if cls != nil {
-						scopes, defBody := pyLookupScopes(cls)
-						py.bases = append(py.bases, pyBase{edge: len(res.Edges), qualifier: pyBaseQualifier(refNode, src),
-							at: cls.StartByte(), scopes: scopes, defBody: defBody})
-					}
-				}
+		case "web.binding", "web.write":
+			if f.module != nil {
+				f.module.binding(n, key == "web.write", f.src)
 			}
-			res.Edges = append(res.Edges, Edge{
-				Kind: edgeKind(refKind), DstName: name, Recv: recv, StartByte: sb, Line: sl,
-			})
-		case isSelf && bindType != "":
-			// Rust impl/trait body: `self` and `Self` both denote the implementing
-			// type, scoped (via the enclosing impl/trait symbol) to the whole body.
-			res.Bindings = append(res.Bindings,
-				TypeBinding{Name: "self", TypeName: bindType, StartByte: selfByte},
-				TypeBinding{Name: "Self", TypeName: bindType, StartByte: selfByte})
-		case bindAttr != "" && (bindType != "" || bindFrom != "") && bindClass != 0:
-			py.attrs = append(py.attrs, pyAttr{name: bindAttr, typ: bindType, from: bindFrom, class: bindClass, def: bindDef})
-		case bindName != "" && bindType != "" && bindType != "var":
-			// C# `var x = …` yields an implicit_type "var"; skip it — the real type
-			// comes from the object-creation binding pattern. ("var" is a contextual
-			// keyword in C# and not a valid type name in Go either, so this is safe.)
-			res.Bindings = append(res.Bindings,
-				TypeBinding{Name: bindName, TypeName: bindType, StartByte: bindByte})
-			if lang == "python" {
-				py.types[pyName{bindDef, bindName}] = bindType
+		case "csharp.extern":
+			f.addCSharpAlias(n.Parent().Parent(), f.text(n), "", true)
+		case "go.package":
+			f.Package = f.text(n)
+		case "go.binding":
+			f.goPkg.binding(n, f.src)
+			f.goTypeSwitch(n)
+		case "go.values":
+			f.Bindings = append(f.Bindings, goValues(n, f.src)...)
+			f.goResultBinding(n)
+		case "macro.args":
+			m.args = n
+		case "script":
+			if lang := f.scriptLanguage(n); lang != "" {
+				f.scripts = append(f.scripts, webScript{lang: lang, span: n.Range()})
+			}
+		default:
+			if kind, ok := strings.CutPrefix(key, "definition."); ok {
+				m.definition, m.node = kind, n
+			} else if kind, ok := strings.CutPrefix(key, "reference."); ok {
+				m.reference, m.node = kind, n
 			}
 		}
 	}
-	if lang == "python" {
-		py.finish(&res)
+	switch {
+	case m.definition != "":
+		f.addDefinition(&m)
+	case m.reference != "":
+		f.addReference(&m)
+	case m.binding != nil || m.self != nil:
+		f.addBinding(&m)
 	}
-	return res, nil
 }
 
-// pyFile collects what the Python passes need from every match: what imports and
-// class statements bind each name, and each def's parameter and local types, for
-// the bases and self.x bindings found along the way.
-type pyFile struct {
-	names map[string][]pyBinding
-	types map[pyName]string
-	bases []pyBase
-	attrs []pyAttr
-}
-
-// pyBinding is what binds a name in a scope (the def or class whose body holds
-// the statement, 0 for the module) from byte at on: `from M import X [as name]`
-// (module M, name X), `import a.b [as name]` (module a.b, or a), or a class
-// statement of the file.
-type pyBinding struct {
-	scope        uintptr
-	at           uint
-	module, name string
-	class        bool
-}
-
-// pyBase is an extends edge, what qualifies its base ("m" for m.Base), and where
-// its class statement reads that name: at byte at, in scopes (see
-// pyLookupScopes), the first of them a def's body when defBody.
-type pyBase struct {
-	edge      int
-	qualifier string
-	at        uint
-	scopes    []uintptr
-	defBody   bool
-}
-
-// pyName is a name bound in a def (identified by its node id; 0 is module level).
-type pyName struct {
-	def  uintptr
-	name string
-}
-
-// pyAttr is a self.x binding of a class (its name byte), typed by a type
-// expression (typ) or by the def's parameter or local it is assigned (from).
-type pyAttr struct {
-	name, typ, from string
-	class           uint
-	def             uintptr
-}
-
-// addImport records the name an import binds in scope from byte at on, and
-// returns the module a from-import reads (a relative one resolved against
-// path's package), which the edge carries so it resolves to that module's X
-// rather than any X.
-func (py *pyFile) addImport(path, name, from, alias string, isFrom bool, scope uintptr, at uint) string {
-	b := pyBinding{scope: scope, at: at}
-	if !isFrom { // import a.b [as m]: m, or else a, is a module
-		if alias == "" {
-			name, _, _ = strings.Cut(name, ".")
-			alias = name
-		}
-		b.module = name
-		py.names[alias] = append(py.names[alias], b)
+// text is safe for optional captures and incomplete syntax while editing.
+func (f *extraction) text(n *sitter.Node) string {
+	if n == nil {
 		return ""
 	}
-	b.module, b.name = pyModule(path, from), name
-	if alias == "" {
-		alias = name
-	}
-	py.names[alias] = append(py.names[alias], b)
-	return b.module
+	return n.Utf8Text(f.src)
 }
 
-// lookup returns what name denotes in base b's class statement, as Python
-// finds it: the innermost of b's scopes that binds it, by its last binding
-// before the statement — or by its last binding at all in a scope that reaches
-// the statement through a def, which runs once that scope has.
-func (py *pyFile) lookup(name string, b pyBase) (pyBinding, bool) {
-	for i, s := range b.scopes {
-		late := i >= 2 || (i == 1 && b.defBody)
-		var best pyBinding
-		found := false
-		for _, d := range py.names[name] {
-			if d.scope == s && (late || d.at < b.at) && (!found || d.at > best.at) {
-				best, found = d, true
+func (f *extraction) setName(s *Symbol, name *sitter.Node) bool {
+	s.Name = f.text(name)
+	if s.Name == "" {
+		return false
+	}
+	s.NameByte, s.NameLine = name.StartByte(), name.StartPosition().Row+1
+	return true
+}
+
+func (f *extraction) addDefinition(m *match) {
+	if f.Language == "rust" && m.definition == "impl" {
+		m.name = rustType(m.name)
+	}
+	s := Symbol{Kind: m.definition}
+	if !f.setName(&s, m.name) {
+		return
+	}
+	nodes := f.declaration(m, &s)
+	if len(nodes) == 0 || s.Name == "" {
+		return
+	}
+	f.emitSymbol(s, nodes)
+}
+
+// declaration normalizes the definition kind and returns the syntax to
+// include in its snippet and hash. A nil result rejects the match.
+func (f *extraction) declaration(m *match, s *Symbol) []*sitter.Node {
+	switch f.Language {
+	case "erlang":
+		return f.erlangDefinition(m, s)
+	case "dart":
+		return dartDefinition(m.node, s)
+	case "rust":
+		return f.rustDeclaration(m.node, s)
+	case "typescript", "tsx", "javascript":
+		return webDeclaration(m.node, s)
+	}
+	if n := f.declarationNode(m, s); n != nil {
+		return []*sitter.Node{n}
+	}
+	return nil
+}
+
+// Most declarations occupy a single syntax node. The cases above also
+// include adjacent nodes such as attributes, clauses or a separate body.
+func (f *extraction) declarationNode(m *match, s *Symbol) *sitter.Node {
+	n := m.node
+	switch f.Language {
+	case "graphql":
+		if s.Kind == "operation" {
+			s.Kind = f.text(m.typ)
+		}
+	case "hcl":
+		f.hclDefinition(m, s)
+	case "ocaml":
+		n = ocamlDefinition(n, s)
+	case "proto":
+		s.FileScoped = s.Kind == "namespace"
+	case "fsharp":
+		fsharpDefinition(m, s, f.src)
+	case "powershell":
+		f.powershellDefinition(n, s)
+	case "swift":
+		f.swiftDefinition(m, s)
+	case "objc":
+		n = f.objcDefinition(m, s)
+	case "c", "cpp":
+		n = f.cDefinition(m, s)
+	case "go":
+		s.Dispatch = goEmbedding(n, f.src)
+		n = goDeclaration(n)
+		s.RecvType = goType(m.owner, f.src)
+		s.ResultType.Name = goResultType(n, f.src)
+		if m.owner != nil {
+			f.goPkg.receiver(m.owner, m.node, f.src)
+		}
+	case "csharp":
+		f.csharpDefinition(n, s)
+	case "java", "kotlin", "scala":
+		f.jvmDefinition(n, s)
+	case "php":
+		if s.Kind == "namespace" {
+			s.FileScoped, s.Name = n.ChildByFieldName("body") == nil, phpName(s.Name)
+		}
+	case "sql":
+		s.Name, s.RecvType = sqlName(s.Name), f.sqlSchema(m.name)
+	case "zig":
+		zigDefinition(n, s)
+	case "julia":
+		if !f.juliaDefinition(m, s) {
+			return nil
+		}
+	case "haskell":
+		haskellDefinition(n, s)
+	case "elixir":
+		f.elixirDefinition(n, s)
+	case "lua":
+		f.luaDefinition(m, s)
+	case "r":
+		s.Name = unquoteImport(s.Name)
+	case "ruby":
+		f.rubyDefinition(m, s)
+	case "python":
+		f.pythonDocstring(n, s)
+		n = f.py.declaration(n, s)
+	}
+	return n
+}
+
+// emitSymbol keeps the declaration's location separate from the complete
+// source span used by snippets, containment, annotation edges and body hashes.
+func (f *extraction) emitSymbol(s Symbol, nodes []*sitter.Node) {
+	first, last := nodes[0], nodes[len(nodes)-1]
+	if s.Kind == "function" {
+		if scope := localScope(f.Language, first); scope != nil {
+			s.LocalStart, s.LocalEnd = scope.StartByte(), f.scopeEnd(scope)
+			// An error node beyond the last global statement can look
+			// like a function outside the implicit Main. It cannot bind.
+			if f.Language == "csharp" && s.LocalEnd < last.EndByte() {
+				return
 			}
 		}
-		if found {
-			return best, true
-		}
 	}
-	return pyBinding{}, false
+	s.QualifiedName = s.Name
+	s.StartByte, s.EndByte = first.StartByte(), last.EndByte()
+	s.StartLine, s.EndLine = first.StartPosition().Row+1, last.EndPosition().Row+1
+	// Query captures are borrowed. Copy the lightweight node handles
+	// until the hash pass runs, while the syntax tree is still alive.
+	body := make([]sitter.Node, len(nodes))
+	for i, n := range nodes {
+		body[i] = *n
+	}
+	f.bodies = append(f.bodies, body)
+	switch s.Kind {
+	case "function", "method", "constructor":
+		s.BodyForm = callableForm(last)
+	}
+	f.Symbols = append(f.Symbols, s)
 }
 
-// finish names each base after the class it denotes — an imported alias's real
-// name, with the module the class comes from — and adds the self.x bindings,
-// anchored at the class name so their scope is the whole class.
-func (py *pyFile) finish(res *Result) {
-	for _, b := range py.bases {
-		e := &res.Edges[b.edge]
-		if b.qualifier == "" { // `class C(Base)`: Base may be imported, maybe as an alias
-			if imp, ok := py.lookup(e.DstName, b); ok && imp.name != "" {
-				e.DstName, e.Recv = imp.name, imp.module
-			}
-			continue
+// Rust attributes and TS method decorators precede the item as siblings.
+// Comments can intervene without detaching the attribute from its target.
+func withAttributes(n *sitter.Node, kind string) []*sitter.Node {
+	var nodes []*sitter.Node
+	for p := n.PrevNamedSibling(); p != nil; p = p.PrevNamedSibling() {
+		if p.Kind() == kind {
+			nodes = append(nodes, p)
+		} else if !p.IsExtra() {
+			break
 		}
-		// `class C(m.Base)`: m is an imported module, or a from-imported submodule
-		first, rest, dotted := strings.Cut(b.qualifier, ".")
-		imp, ok := py.lookup(first, b)
-		if !ok || imp.class {
-			continue
-		}
-		module := imp.module
-		if imp.name != "" {
-			module = strings.TrimPrefix(imp.module+"."+imp.name, ".")
-		}
-		if module != "" && dotted {
-			module += "." + rest
-		}
-		e.Recv = module
 	}
-	for _, a := range py.attrs {
-		typ := a.typ
-		if a.from != "" {
-			typ = py.types[pyName{a.def, a.from}]
-		}
-		if typ != "" {
-			res.Bindings = append(res.Bindings, TypeBinding{Name: "self." + a.name, TypeName: typ, StartByte: a.class})
-		}
+	slices.Reverse(nodes)
+	return append(nodes, n)
+}
+
+// A selector may follow a receiver on a different line. Point at the
+// referenced name so navigation and text search agree on the call site.
+// Some grammars infer a target from outside the reference (C# target-typed
+// new, for example). Keep the expression's own position in that case.
+func (m *match) referenceSite() *sitter.Node {
+	site := m.name
+	if site == nil {
+		site = m.typ
+	}
+	if site == nil || site.StartByte() < m.node.StartByte() || site.EndByte() > m.node.EndByte() {
+		return m.node
+	}
+	return site
+}
+
+func (e *Edge) pointAt(site *sitter.Node) {
+	if site != nil {
+		e.StartByte = site.StartByte()
+		e.Line = site.StartPosition().Row + 1
 	}
 }
 
-// pyModule returns the absolute module a from-import reads: a relative one (.m,
-// ..m) is resolved against the package of the importing file at path.
-func pyModule(path, from string) string {
-	rel := strings.TrimLeft(from, ".")
-	level := len(from) - len(rel)
-	if level == 0 {
-		return from
+func (f *extraction) addReference(m *match) {
+	e := Edge{Kind: edgeKind(m.reference), DstName: f.text(m.name), Recv: f.text(m.receiver), ArgCount: -1}
+	e.pointAt(m.referenceSite())
+	switch m.reference {
+	case "creation":
+		e.Syntax = "new"
+	case "import":
+		e.DstName = unquoteImport(e.DstName)
 	}
-	pkg := strings.Split(path, "/")
-	pkg = pkg[:len(pkg)-1] // the file's directory is its package
-	pkg = pkg[:max(0, len(pkg)-(level-1))]
-	if rel != "" {
-		pkg = append(pkg, rel)
+	if f.normalizeReference(m, &e) && e.DstName != "" {
+		if f.Language == "csharp" && e.ArgCount > 0 && m.reference == "call" {
+			f.recordArgumentTypes(f.csharpArgumentTypes(m, e.ArgCount))
+		}
+		f.Edges = append(f.Edges, e)
 	}
-	return strings.Join(pkg, ".")
 }
 
-// pyBaseQualifier returns what qualifies a base class expression: "m" for
-// m.Base, "a.b" for a.b.Base[T], "" for a bare Base.
-func pyBaseQualifier(n sitter.Node, src []byte) string {
-	if n.Kind() == "subscript" {
-		if v := n.ChildByFieldName("value"); v != nil {
-			n = *v
-		}
+// Associate the evidence with the next edge, never with an implicit
+// construction that is still waiting for its parent call.
+func (f *extraction) recordArgumentTypes(types []string) {
+	if len(types) == 0 {
+		return
 	}
-	if n.Kind() == "attribute" {
-		if o := n.ChildByFieldName("object"); o != nil {
-			return o.Utf8Text(src)
+	if f.ArgumentTypes == nil {
+		f.ArgumentTypes = make(map[int][]string)
+	}
+	f.ArgumentTypes[len(f.Edges)] = types
+}
+
+// Keep these file-local hints separate from graph receiver bindings.
+// In particular, a primitive array can select an overload even though
+// it has no corresponding class in the source graph.
+func (f *extraction) rememberOverloadHint(hint TypeBinding) {
+	if f.overloadHints == nil {
+		f.overloadHints = make(map[string][]TypeBinding)
+	}
+	f.overloadHints[hint.Name] = append(f.overloadHints[hint.Name], hint)
+}
+
+func (f *extraction) localArgumentType(name string, arg *sitter.Node, scopeStart uint) string {
+	hints := f.overloadHints[name]
+	for i := len(hints) - 1; i >= 0; i-- {
+		b := hints[i]
+		if b.StartByte >= scopeStart && b.StartByte <= arg.StartByte() && arg.EndByte() <= b.ScopeEnd {
+			return b.TypeName
 		}
 	}
 	return ""
 }
 
-// pyBindScope returns the scope n's statement binds names in: the node id of the
-// def or class whose body holds it, 0 for the module.
-func pyBindScope(n *sitter.Node) uintptr {
-	for p := n.Parent(); p != nil; p = p.Parent() {
-		if k := p.Kind(); k == "function_definition" || k == "class_definition" {
-			return p.Id()
+// A match can be part of a more specific construct. For instance, a
+// literal require is already represented by an import edge.
+func (f *extraction) normalizeReference(m *match, e *Edge) bool {
+	switch f.Language {
+	case "go":
+		if e.Kind == "calls" {
+			f.goCall(m, e)
 		}
+	case "erlang":
+		erlangReference(m, e)
+	case "graphql":
+		e.Syntax = m.reference
+		if p := m.node.Parent(); p != nil && p.Kind() == "implements_interfaces" {
+			e.Kind = "implements"
+			e.Syntax = "interface"
+		}
+	case "hcl":
+		if m.reference == "address" {
+			e.DstName = f.hclAddress(m.node, e.DstName)
+		}
+	case "ocaml":
+		ocamlReference(m, e)
+	case "proto":
+		if m.reference == "type" {
+			e.DstName = strings.TrimPrefix(e.DstName, ".")
+		}
+	case "fsharp":
+		fsharpReference(e)
+	case "powershell":
+		f.powershellReference(m, e)
+	case "objc":
+		f.objcReference(m, e)
+	case "swift":
+		f.swiftReference(m, e)
+	case "c", "cpp":
+		f.cReference(m, e)
+	case "typescript", "tsx", "javascript":
+		if (e.Kind == "extends" || e.Kind == "implements") && m.receiver != nil {
+			e.Syntax = "qualified_type"
+			e.Recv = webQualifier(m.receiver, f.src)
+		}
+		return !isRequireImport(m, e)
+	case "php":
+		f.phpReference(m, e)
+	case "sql":
+		f.sqlReference(m, e)
+	case "dart":
+		f.dartReference(m, e)
+	case "haskell":
+		e.Recv = strings.TrimSuffix(e.Recv, ".")
+	case "julia":
+		f.juliaReference(m, e)
+	case "elixir":
+		return m.reference != "call" || f.elixirCall(m)
+	case "bash", "lua", "r":
+		f.scriptImport(m, e)
+	case "ruby":
+		f.rubyReference(m, e)
+	case "rust":
+		return f.rustReference(m, e)
+	case "python":
+		return f.pythonReference(m, e)
+	case "java", "kotlin", "scala":
+		f.jvmReference(m, e)
+	case "csharp":
+		f.csharpReference(m, e)
 	}
-	return 0
+	return true
 }
 
-// pyLookupScopes returns the scopes a name in n's statement is looked up in,
-// innermost first: n's own (pyBindScope), the defs around it — a class body is no
-// scope for what nests in it — and the module, 0. defBody reports whether the
-// first is a def.
-func pyLookupScopes(n *sitter.Node) (scopes []uintptr, defBody bool) {
-	for p := n.Parent(); p != nil; p = p.Parent() {
-		switch p.Kind() {
-		case "function_definition":
-			defBody = defBody || len(scopes) == 0
-			scopes = append(scopes, p.Id())
-		case "class_definition":
-			if len(scopes) == 0 {
-				scopes = append(scopes, p.Id())
-			}
+func (f *extraction) bindingType(n *sitter.Node) string {
+	switch f.Language {
+	case "rust":
+		return f.rustBindingType(n)
+	case "swift":
+		return f.text(swiftType(n))
+	case "zig":
+		return f.zigType(n)
+	case "php":
+		return f.phpType(n)
+	case "ruby":
+		return rubyName(f.text(n))
+	case "go":
+		return goType(n, f.src)
+	case "java":
+		return f.javaTypeName(n)
+	case "kotlin":
+		if n != nil && n.Kind() == "nullable_type" {
+			n = n.NamedChild(0)
 		}
+		if n != nil && n.Kind() == "user_type" {
+			return f.kotlinPath(n)
+		}
+		fallthrough
+	case "scala":
+		return f.text(jvmType(n))
+	case "typescript", "tsx":
+		return webType(n, f.src)
+	default:
+		return f.text(n)
 	}
-	return append(scopes, 0), defBody
 }
 
-// pyScope returns the name byte of n's innermost enclosing class and the node id
-// of its innermost def within that class (0 when there is none).
-func pyScope(n *sitter.Node) (class uint, def uintptr) {
-	for p := n.Parent(); p != nil; p = p.Parent() {
-		switch p.Kind() {
-		case "class_definition":
-			if nm := p.ChildByFieldName("name"); nm != nil {
-				return nm.StartByte(), def
-			}
-		case "function_definition":
-			if def == 0 {
-				def = p.Id()
+func (f *extraction) addBinding(m *match) {
+	var typ string
+	var rooted bool
+	if f.Language == "csharp" {
+		if f.csharpExternField(m) {
+			return
+		}
+		target := m.typ
+		if m.bindingKind == "bind.local" && target != nil && target.Kind() == "implicit_type" {
+			target = f.csharpInferredType(m.binding)
+		}
+		typ, rooted = f.csharpType(target)
+	} else {
+		typ = f.bindingType(m.typ)
+		rooted = f.Language == "php" // phpType already resolved the namespace.
+	}
+	if m.self != nil {
+		// Rust impl/trait: both spellings denote the implementing type.
+		if typ != "" {
+			f.rust.types.record(m.self.Parent(), "Self", typ)
+			for _, name := range []string{"self", "Self"} {
+				f.Bindings = append(f.Bindings, TypeBinding{Name: name, TypeName: typ, StartByte: m.self.StartByte()})
 			}
 		}
+		return
 	}
-	return 0, def
+	b := TypeBinding{Name: f.text(m.binding), TypeName: typ, Rooted: rooted, StartByte: m.binding.StartByte()}
+	if f.Language == "go" && !goParameterScope(m.binding, &b) {
+		return
+	}
+	if f.Language == "java" {
+		f.javaBinding(m, &b)
+	}
+	if f.Language == "kotlin" {
+		kotlinBinding(m.binding, &b)
+	}
+	if f.Language == "swift" {
+		b.StartByte = swiftBindingScope(m.binding)
+	}
+	if f.Language == "cpp" || f.Language == "objc" {
+		f.cBinding(m, &b)
+	}
+	if f.py != nil && !f.pythonBinding(m, &b) {
+		return
+	}
+	switch m.bindingKind {
+	case "rust.alias", "rust.bound":
+		// In addition to x: T, the type parameter itself can be a
+		// receiver, e.g. T::make() in a function with T: Factory.
+		if scope := rustScope(m.binding); scope != nil {
+			f.rust.types.record(scope, b.Name, typ)
+			if m.bindingKind == "rust.alias" {
+				f.rust.aliases.record(scope, b.Name, typ)
+			}
+			b.StartByte, b.ScopeEnd = scope.StartByte(), scope.EndByte()
+		}
+	case "bind.local":
+		f.scopeLocal(m.binding, &b)
+	case "bind.this", "bind.member":
+		// Members are visible across the entire type, including properties
+		// whose own definitions occupy a narrower scope.
+		b.StartByte = memberScope(m.binding)
+		if m.bindingKind == "bind.this" {
+			b.Name = "this." + b.Name
+		}
+	}
+	if f.Language == "csharp" {
+		f.csharpOverloadHint(m, b)
+	}
+	f.recordBinding(m, b)
 }
 
-// pyMethodClass returns the class a def is a method of: its nearest enclosing
-// def or class, when that is a class. Nil for a function, or a nil def.
-func pyMethodClass(def *sitter.Node) *sitter.Node {
-	if def == nil {
-		return nil
+// Validate the final scope and add any alternate spellings for explicit
+// member access. A this-qualified alias is never a separate declaration.
+func (f *extraction) recordBinding(m *match, b TypeBinding) {
+	if b.Name == "" || b.TypeName == "" || (b.TypeName == "var" && (f.Language == "csharp" || f.Language == "java")) {
+		return
 	}
-	for p := def.Parent(); p != nil; p = p.Parent() {
-		switch p.Kind() {
-		case "class_definition":
+	if f.Language == "csharp" {
+		// Recovery can place a declaration expression after the last
+		// top-level statement. An empty scope would otherwise be widened
+		// to the enclosing declaration or file by the indexer.
+		if b.ScopeEnd > 0 && b.ScopeEnd <= b.StartByte {
+			return
+		}
+		b.Member = m.bindingKind == "bind.member" || csharpRecordProperty(m.binding)
+	}
+	f.Bindings = append(f.Bindings, b)
+	b.Member = false
+	if (f.Language == "typescript" || f.Language == "tsx") && parameterProperty(m.binding) {
+		b.Name, b.StartByte = "this."+b.Name, memberScope(m.binding)
+		f.Bindings = append(f.Bindings, b)
+	}
+	if f.Language == "csharp" && m.bindingKind == "bind.member" {
+		// An explicit this.field bypasses a same-named local or parameter.
+		b.Name = "this." + b.Name
+		f.Bindings = append(f.Bindings, b)
+	}
+}
+
+func ancestor(n *sitter.Node, kind string) *sitter.Node {
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		if p.Kind() == kind {
 			return p
-		case "function_definition":
-			return nil
 		}
 	}
 	return nil
-}
-
-// pyLiterals are the receiver kinds whose methods are the builtins' (", ".join,
-// [].append): a call on one gets no edge, which name matching would otherwise
-// bind to any same-named method of the worktree.
-var pyLiterals = map[string]bool{
-	"string": true, "concatenated_string": true, "integer": true, "float": true,
-	"list": true, "dictionary": true, "set": true, "tuple": true,
-	"list_comprehension": true, "dictionary_comprehension": true, "set_comprehension": true,
-}
-
-// pyRecv normalizes a Python call receiver: super() and super(C, self) become
-// "super()", which the resolver binds through the enclosing class's bases, and
-// m.Type (a CapWords last segment is a class, by PEP 8) becomes Type, the
-// receiver static resolution binds, as for Rust's module::Type::f().
-func pyRecv(n sitter.Node, src []byte, text string) string {
-	switch n.Kind() {
-	case "call":
-		if f := n.ChildByFieldName("function"); f != nil && f.Kind() == "identifier" && f.Utf8Text(src) == "super" {
-			return "super()"
-		}
-	case "attribute":
-		if a := n.ChildByFieldName("attribute"); a != nil {
-			if name := a.Utf8Text(src); name != "" && unicode.IsUpper(rune(name[0])) {
-				return name
-			}
-		}
-	}
-	return text
 }

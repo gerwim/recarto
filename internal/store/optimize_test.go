@@ -30,7 +30,7 @@ func TestFTSTablesListsFTS5Only(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"memories_fts", "nodes_fts", "nodes_fts_stem", "nodes_fts_tri"} {
+	for _, want := range []string{"memories_fts", "nodes_fts", "nodes_fts_stem", "nodes_fts_tri", "source_fts"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("FTSTables() = %v, missing %s", got, want)
 		}
@@ -71,7 +71,7 @@ func TestFTSTablesReadsTheModuleName(t *testing.T) {
 		}
 	}
 	want := []string{
-		"bom_search", "future_search", "memories_fts", "nodes_fts", "nodes_fts_stem", "nodes_fts_tri", "odd name", "q", "tick`s",
+		"bom_search", "future_search", "memories_fts", "nodes_fts", "nodes_fts_stem", "nodes_fts_tri", "odd name", "q", "source_fts", "tick`s",
 	}
 	got, err := st.FTSTables(ctx)
 	if err != nil {

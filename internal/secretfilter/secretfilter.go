@@ -258,7 +258,14 @@ func CheckText(field, text string) error {
 		return nil
 	}
 
+	return scanText(field, text, foldASCII(text))
+}
+
+func scanText(field, text string, folded foldedText) error {
 	for _, rule := range tier1Rules {
+		if !folded.possible(rule.re) {
+			continue
+		}
 		locs := rule.re.FindAllStringSubmatchIndex(text, -1)
 		for _, loc := range locs {
 			start, end := loc[0], loc[1]
@@ -289,7 +296,7 @@ func CheckText(field, text string) error {
 	}
 
 	// Basic-auth URLs (rule 12).
-	for _, m := range reAnySchemeAuthURL.FindAllStringSubmatch(text, -1) {
+	for _, m := range folded.matches(reAnySchemeAuthURL, text) {
 		pass, host := m[2], m[3]
 		if isPlaceholderHost(host) || isPlaceholderPassword(pass) {
 			continue
@@ -303,7 +310,7 @@ func CheckText(field, text string) error {
 	}
 
 	// Authorization: Bearer <token len>=20> (rule 13).
-	for _, m := range reBearer.FindAllStringSubmatch(text, -1) {
+	for _, m := range folded.matches(reBearer, text) {
 		token := m[1]
 		if len(token) < 20 || isAllowlistedCandidate(token) {
 			continue
@@ -317,7 +324,7 @@ func CheckText(field, text string) error {
 	}
 
 	// Authorization: Basic <base64>.
-	for _, m := range reBasicHeader.FindAllStringSubmatch(text, -1) {
+	for _, m := range folded.matches(reBasicHeader, text) {
 		if isBasicAuthHeaderSecret(m[1]) {
 			return &RejectedError{
 				Finding: Finding{
@@ -328,6 +335,9 @@ func CheckText(field, text string) error {
 		}
 	}
 
+	if !folded.possible(reTier2Key) {
+		return nil
+	}
 	return checkTier2(field, text)
 }
 

@@ -8,15 +8,13 @@
 // internal/export (markdown rendering): a full export ships EVERY status
 // (including archived/done/superseded) and every delete tombstone, using
 // syncwire.Record — the same shape the sync server's merge core
-// (memory.SyncApplyTx) already consumes — because the ordinary incremental
-// HTTP sync only ever ships a store's outbox (writes made after sync was
-// configured), and can never move memories recorded before that.
+// (memory.SyncApplyTx) already consumes. This includes rows missing from
+// the incremental outbox, such as previously acknowledged changes.
 package fullexport
 
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +25,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/feedback"
+	"github.com/gerwim/recarto/internal/fileio"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
 	"github.com/gerwim/recarto/internal/repokey"
@@ -95,8 +94,7 @@ func ExportAll(ctx context.Context, cacheDir string, clk clock.Clock, w io.Write
 	for _, p := range projects {
 		header.Repos = append(header.Repos, syncwire.ExportRepoMeta{Key: p.repoKey, Name: p.repoName, RootCommit: p.rootCommit})
 	}
-	enc := json.NewEncoder(w)
-	if err := enc.Encode(&header); err != nil {
+	if err := fileio.WriteJSONLine(w, &header); err != nil {
 		return stats, err
 	}
 
@@ -106,9 +104,8 @@ func ExportAll(ctx context.Context, cacheDir string, clk clock.Clock, w io.Write
 			return stats, fmt.Errorf("reopen %s: %w", p.dirName, err)
 		}
 		eng := memory.New(st, ledger.New(st), clk)
-		records, tombstones, err := exportStore(ctx, eng, p.repoKey, enc)
-		st.Close()
-		if err != nil {
+		records, tombstones, err := exportStore(ctx, eng, p.repoKey, w)
+		if err = errors.Join(err, st.Close()); err != nil {
 			return stats, fmt.Errorf("export %s: %w", p.dirName, err)
 		}
 		stats.Repos++
@@ -140,16 +137,17 @@ func resolveProjects(ctx context.Context, cacheDir string, opts Options, stats *
 			continue
 		}
 		dbPath := filepath.Join(cacheDir, de.Name(), "store.db")
-		if _, err := os.Stat(dbPath); err != nil {
+		if _, err := os.Stat(dbPath); errors.Is(err, fs.ErrNotExist) {
 			continue
+		} else if err != nil {
+			return nil, fmt.Errorf("inspect store %s: %w", dbPath, err)
 		}
 		st, err := store.Open(dbPath)
 		if err != nil {
 			return nil, fmt.Errorf("open %s: %w", dbPath, err)
 		}
 		repoName, rootCommit, err := readMeta(ctx, st)
-		st.Close()
-		if err != nil {
+		if err = errors.Join(err, st.Close()); err != nil {
 			return nil, fmt.Errorf("read meta %s: %w", dbPath, err)
 		}
 
@@ -227,29 +225,17 @@ func readMetaKey(ctx context.Context, st *store.Store, key string) (string, erro
 
 // exportStore writes every memory row (any status) and every tombstone in
 // eng's store as ExportEntry lines tagged repoKey, returning the counts.
-func exportStore(ctx context.Context, eng *memory.Engine, repoKey string, enc *json.Encoder) (records, tombstones int, err error) {
-	recs, err := eng.AllRecords(ctx)
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, r := range recs {
-		entry := syncwire.ExportEntry{RepoKey: repoKey, Record: memory.ToWireRecord(r)}
-		if err := enc.Encode(&entry); err != nil {
-			return records, tombstones, err
+func exportStore(ctx context.Context, eng *memory.Engine, repoKey string, w io.Writer) (records, tombstones int, err error) {
+	err = eng.WalkHistory(ctx, func(record syncwire.Record) error {
+		if err := fileio.WriteJSONLine(w, syncwire.ExportEntry{RepoKey: repoKey, Record: record}); err != nil {
+			return fmt.Errorf("archive memory %s: %w", record.ID, err)
 		}
-		records++
-	}
-
-	tombs, err := eng.AllTombstones(ctx)
-	if err != nil {
-		return records, tombstones, err
-	}
-	for _, t := range tombs {
-		entry := syncwire.ExportEntry{RepoKey: repoKey, Record: t}
-		if err := enc.Encode(&entry); err != nil {
-			return records, tombstones, err
+		if record.Deleted {
+			tombstones++
+		} else {
+			records++
 		}
-		tombstones++
-	}
-	return records, tombstones, nil
+		return nil
+	})
+	return records, tombstones, err
 }

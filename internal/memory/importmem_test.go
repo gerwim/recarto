@@ -144,6 +144,38 @@ func TestImportMemoryQueuesRowsForHTTPPush(t *testing.T) {
 	if !found {
 		t.Fatalf("an ImportMemory reinforce must queue the canonical row for push, got %+v", pending)
 	}
+
+	// Another change to the same snapshot replays every line, including this
+	// alias. It must not manufacture another vote or outbox entry.
+	clearOutbox(t, e, ctx, canonID)
+	before, err := e.GetByID(ctx, canonID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, target, err := e.ImportMemory(ctx, reinforcing)
+	if err != nil || out != ImportSkipped || target != canonID {
+		t.Fatalf("replayed alias: outcome=%v id=%q err=%v", out, target, err)
+	}
+	after, err := e.GetByID(ctx, canonID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.ReinforcementCount != after.ReinforcementCount || before.UpdatedAt != after.UpdatedAt || before.Confidence != after.Confidence {
+		t.Fatal("replaying an alias changed the canonical memory")
+	}
+	if pending, err = e.PendingPush(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("replay queued %d records: %v", len(pending), err)
+	}
+}
+
+func TestImportMemoryRequiresID(t *testing.T) {
+	e := newTestEngine(t, clock.Real{})
+	for _, id := range []string{"", "  "} {
+		_, _, err := e.ImportMemory(t.Context(), ImportMemory{ID: id, Kind: KindLearning, Body: "missing snapshot identity"})
+		if err == nil {
+			t.Errorf("accepted snapshot id %q", id)
+		}
+	}
 }
 
 // TestImportMemorySkipsTombstonedID reproduces the round-7 gap: a stale

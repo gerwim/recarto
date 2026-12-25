@@ -184,6 +184,31 @@ func TestRecordBugThenSearch(t *testing.T) {
 	}
 }
 
+func TestSearchBugsFindsReportBehindStrongerNonBugMatches(t *testing.T) {
+	a := newTestApp(t, "main")
+	a.Engine.SetEmbedder(nil)
+	ctx := t.Context()
+	for i := range 51 {
+		body := fmt.Sprintf("cache key%d shard%d event%d", i, i, i)
+		if _, reinforced, _, err := a.Engine.Record(ctx, memory.NewMemory{Kind: memory.KindLearning, Body: body}); err != nil || reinforced {
+			t.Fatalf("seed note %d: reinforced=%v, err=%v", i, reinforced, err)
+		}
+	}
+	bug, err := recordBug(ctx, a, RecordBugInput{
+		ErrorMessage: "Cache serves the previous account's profile",
+		RootCause:    "The identifier is shared between multiple sessions after the user logs out.",
+		Fix:          "Key each entry by account and clear local state on sign out.",
+		File:         "internal/session/profile.go",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := searchBugs(ctx, a, SearchBugsInput{Query: "cache"})
+	if err != nil || len(out.Bugs) != 1 || out.Bugs[0].ID != bug.ID {
+		t.Fatalf("expected the matching report: %+v, %v", out, err)
+	}
+}
+
 func TestRecordBugRequiresError(t *testing.T) {
 	a := newTestApp(t, "main")
 	if _, err := recordBug(context.Background(), a, RecordBugInput{}); err == nil {

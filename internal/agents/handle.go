@@ -36,7 +36,12 @@ func Handle(ctx context.Context, a *app.App, ev Event) (Result, error) {
 		defer done()
 		a = ca
 	}
-	// Every hook that reaches the store counts as use of its worktree; NoteUsed
+	// A prompt only consults the existing index. In particular it should
+	// never wait for the maintenance write that marks a worktree used.
+	if ev.Kind == KindTaskContext {
+		return handleTaskContext(ctx, a, ev)
+	}
+	// Every other hook that reaches the store counts as use of its worktree; NoteUsed
 	// writes only an hour-old mark, so a hook that otherwise reads takes no write
 	// lock. A lost mark only lets the sweep drop this graph sooner; the next use
 	// re-indexes it. So a session start does not wait for it behind another
@@ -220,20 +225,56 @@ const (
 	readMetric   = "lines:"
 	shownMetric  = "surfaced:"
 	searchMetric = "augment:"
+	taskMetric   = "task:"
 )
 
 // blockMetric marks a conversation that got the full session-start block.
 const blockMetric = "session_block"
 
-// toolFeatures returns a's features as a hook applies them to its pointers at
-// MCP tools. While no Recarto MCP server runs for the repo (app.ServerRunning)
-// the agent cannot call those tools, so the features that register them count
-// as off: a hook keeps its facts and leaves out what points at a tool.
-func toolFeatures(a *app.App) features.Set {
+type taskOnlyHook struct{}
+type coreHook struct{}
+
+// fullCatalogue is an internal synthetic feature flag on by default and turned
+// off under WithCoreHooks / withoutTools so hooks omit non-core tool pointers
+// (rate_memory, search_bugs, get_file_outline, get_graph_delta, report_recarto_issue).
+var fullCatalogue = &features.Feature{}
+
+// WithTaskOnlyHooks marks hooks from a client with only get_task_context.
+// Keep the normal facts and prompt hints, but omit full-catalogue pointers
+// even if a different client has the full server running.
+func WithTaskOnlyHooks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, taskOnlyHook{}, true)
+}
+
+// WithCoreHooks marks hooks from a client configured with `recarto serve --core`.
+// Keep pointers to core tools while omitting tools outside the core catalogue.
+func WithCoreHooks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, coreHook{}, true)
+}
+
+// toolFeatures limits pointers to tools available to this hook's client.
+func toolFeatures(ctx context.Context, a *app.App) features.Set {
+	if ctx.Value(taskOnlyHook{}) != nil {
+		return withoutTools(a.Features)
+	}
+	if ctx.Value(coreHook{}) != nil {
+		if app.CoreServerRunning(a.Git.RepoID) {
+			return coreOnlyTools(a.Features)
+		}
+		return withoutTools(a.Features)
+	}
 	if app.ServerRunning(a.Git.RepoID) {
 		return a.Features
 	}
 	return withoutTools(a.Features)
+}
+
+func coreOnlyTools(f features.Set) features.Set {
+	out := features.Set{}
+	maps.Copy(out, f)
+	out[features.IssueReports] = false
+	out[fullCatalogue] = false
+	return out
 }
 
 // withoutTools returns f with the features that point at MCP tools off.
@@ -243,6 +284,7 @@ func withoutTools(f features.Set) features.Set {
 	out[features.MemoryTools] = false
 	out[features.GraphTools] = false
 	out[features.IssueReports] = false
+	out[fullCatalogue] = false
 	return out
 }
 
@@ -438,14 +480,14 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		if a.Workspace != nil {
 			wsBudget = budget / 3
 			repoBudget = budget - wsBudget
-			if wsSet, err := a.Workspace.Engine.Recall(skip, memory.RecallQuery{
+			if wsSet, err := a.Workspace.Engine.Preview(skip, memory.RecallQuery{
 				Baseline:    true,
 				TokenBudget: wsBudget,
 			}); err == nil {
 				wsResults = wsSet.Results
 			}
 		}
-		set, err := rc.Engine.Recall(skip, memory.RecallQuery{
+		set, err := rc.Engine.Preview(skip, memory.RecallQuery{
 			Branch:      rc.Git.Branch,
 			Worktree:    rc.Git.Worktree,
 			Baseline:    true,
@@ -467,7 +509,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		reads = []repoRead{{wt: rc.Git.Worktree, mark: r.Read}}
 	}
 
-	f := toolFeatures(a)
+	f := toolFeatures(ctx, a)
 	if !s.tools {
 		f = withoutTools(f)
 	}
@@ -476,7 +518,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		wsName = a.Workspace.Name
 	}
 	if resumed {
-		return resumeContext(ctx, a, scope, results, s.header, wsName, wsResults, repoBudget, wsBudget, f.On(features.MemoryTools))
+		return resumeContext(ctx, skip, a, rc, scope, results, s.header, wsName, wsResults, repoBudget, wsBudget, f.On(features.MemoryTools) && f.On(fullCatalogue))
 	}
 	// Orientation map + recent bugs are best-effort tiers; failure omits the tier.
 	var bugs []*memory.Record
@@ -490,7 +532,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 	// just-in-time read/edit hooks won't re-inject a guardrail/bug/todo the agent can
 	// already see here. Memories dropped under budget stay unmarked and still surface
 	// when their code is touched.
-	markSurfaced(ctx, a, scope, emitted)
+	emitted.record(ctx, skip, a, scope, rc)
 	// A lost write only costs the next resume a full block, and the next start
 	// may list a change of this block again; it never hides one.
 	_ = recordBlock(ctx, a, scope, s.marks, reads)
@@ -580,7 +622,7 @@ func applySource(ctx context.Context, a *app.App, scope, source string) (resumed
 	}
 	switch source {
 	case "compact", "clear":
-		return false, a.Ledger.Delete(ctx, scope, readMetric, shownMetric, searchMetric)
+		return false, a.Ledger.Delete(ctx, scope, readMetric, shownMetric, searchMetric, taskMetric)
 	case "resume":
 		n, err := a.Ledger.Get(ctx, scope, blockMetric)
 		return n > 0, err
@@ -613,7 +655,7 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 	// Absorb a teammate's committed memory snapshot when it changed (best-effort).
 	if a.Features.On(features.TeamSnapshot) {
 		for _, rc := range repos {
-			_, _ = snapshot.SyncOnSessionStart(ctx, rc.Engine, rc.Store, rc.Git.Worktree)
+			_, _ = snapshot.SyncOnSessionStart(ctx, rc.Engine, rc.Git.Worktree)
 		}
 	}
 
@@ -643,7 +685,7 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 	// recalls stamp the freshly-advanced epoch. Never blocks the agent.
 	if a.Features.On(features.AutoCompact) {
 		for _, rc := range repos {
-			_, _ = rc.Engine.Compact(ctx, memory.CompactOptions{})
+			_, _ = rc.Engine.Compact(ctx, memory.CompactOptions{SyncEnabled: rc.Sync != nil})
 		}
 	}
 }
@@ -651,24 +693,24 @@ func sessionStartUpkeep(ctx context.Context, a *app.App, repos []*app.RepoContex
 // resumeContext returns, rendered as the block renders them, the memories the
 // full block would show now that scope's conversation has not been shown, and
 // marks them shown. No context when there are none.
-func resumeContext(ctx context.Context, a *app.App, scope string, results []memory.RecallResult,
+func resumeContext(ctx, skip context.Context, a *app.App, rc *app.RepoContext, scope string, results []memory.RecallResult,
 	header, wsName string, wsResults []memory.RecallResult, repoBudget, wsBudget int, memoryTools bool) (Result, error) {
 	// A memory the block drops for its budget stays out on a resume too, as it
 	// did at startup; otherwise every resume would inject it.
 	_, inBlock := formatMemories(results, nil, repoBudget, memoryTools)
-	results = slices.DeleteFunc(results, func(r memory.RecallResult) bool { return !slices.Contains(inBlock, r.Record.ID) })
+	results = slices.DeleteFunc(results, func(r memory.RecallResult) bool { return !inBlock.contains(r.Record.ID) })
 	results, err := unshown(ctx, a, scope, results)
 	if err != nil {
 		return Result{}, err
 	}
 	_, wsInBlock := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
-	wsResults = slices.DeleteFunc(wsResults, func(r memory.RecallResult) bool { return !slices.Contains(wsInBlock, r.Record.ID) })
+	wsResults = slices.DeleteFunc(wsResults, func(r memory.RecallResult) bool { return !wsInBlock.contains(r.Record.ID) })
 	wsResults, err = unshown(ctx, a, scope, wsResults)
 	if err != nil {
 		return Result{}, err
 	}
 	out, emitted := formatResumeContext(header, results, wsName, wsResults, repoBudget, wsBudget, memoryTools)
-	markSurfaced(ctx, a, scope, emitted)
+	emitted.record(ctx, skip, a, scope, rc)
 	return Result{Context: out}, nil
 }
 
@@ -773,8 +815,9 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 	}
 	// A read starting past line 1 asked for a range, whatever the host reported.
 	ranged := ev.ReadRanged || first > 1
+	tf := toolFeatures(ctx, a)
 	if scope != "" && tokens >= int64(largeReadThreshold()) &&
-		a.Features.On(features.LargeReads) && toolFeatures(a).On(features.GraphTools) {
+		a.Features.On(features.LargeReads) && tf.On(features.GraphTools) {
 		// The Get only skips work once the session's nudge is given; Claim decides.
 		nudged, err := a.Ledger.Get(ctx, scope, "large_read_nudged")
 		if err != nil {
@@ -790,7 +833,11 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 				}
 				if won {
 					_ = a.Ledger.Incr(ctx, "lifetime", "large_reads_nudged", 1)
-					msgs = append(msgs, fmt.Sprintf(largeReadNudge, rel, tokens, len(syms)))
+					tmpl := largeReadNudge
+					if !tf.On(fullCatalogue) {
+						tmpl = coreLargeReadNudge
+					}
+					msgs = append(msgs, fmt.Sprintf(tmpl, rel, tokens, len(syms)))
 				}
 			}
 		}
@@ -806,14 +853,16 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 // target that scope's conversation has not seen yet, marking them seen. It matches
 // stored refs by path, so the file need not exist on disk.
 func anchoredNotes(ctx context.Context, a *app.App, scope string, target *app.RepoContext, rel string) []string {
-	memoryTools := toolFeatures(a).On(features.MemoryTools)
+	f := toolFeatures(ctx, a)
+	memoryTools := f.On(features.MemoryTools)
+	fullMemoryTools := memoryTools && f.On(fullCatalogue)
 	// Hooks are advisory: if the graph cannot be read, fall back to file-only matching.
 	syms, _ := target.Graph.FileSymbolNames(ctx, target.Git.Worktree, rel)
 	files := []string{rel}
 	caveatsFor := func(recs []*memory.Record) map[string]string {
 		out := make(map[string]string, len(recs))
 		for _, r := range recs {
-			if c := anchoredCaveat(ctx, target.Engine, target.Git.Worktree, r, memoryTools); c != "" {
+			if c := anchoredCaveat(ctx, target.Engine, target.Git.Worktree, r, fullMemoryTools); c != "" {
 				out[r.ID] = c
 			}
 		}
@@ -867,13 +916,7 @@ func handlePostEdit(ctx context.Context, a *app.App, ev Event) (Result, error) {
 
 	// Incremental reindex before surfacing anchored notes so an edit that
 	// introduces symbol/file drift surfaces its drift caveat immediately.
-	// If the file vanished between edit and hook, ignore the stat/read error.
-	var reindexErr error
-	if content, err := os.ReadFile(abs); err == nil {
-		if info, err := os.Stat(abs); err == nil {
-			reindexErr = target.Graph.ReindexFileIncremental(ctx, target.Git.Worktree, rel, content, info.ModTime().UnixMilli(), info.Size())
-		}
-	}
+	reindexErr := target.Graph.ReindexEditedFile(ctx, target.Git.Worktree, rel)
 	res := Result{Context: strings.Join(anchoredNotes(ctx, a, conversation(ev), target, rel), "\n")}
 	return res, reindexErr
 }
@@ -900,6 +943,10 @@ const largeReadNudge = "Recarto: %s is large (~%d tokens read, %d symbols indexe
 	"For large indexed files, use the recarto MCP tools `get_file_outline` for the structure or `get_code_snippet` to read one symbol, " +
 	"instead of reading the whole file."
 
+const coreLargeReadNudge = "Recarto: %s is large (~%d tokens read, %d symbols indexed). " +
+	"For large indexed files, use the recarto MCP tool `get_code_snippet` to read one symbol, " +
+	"instead of reading the whole file."
+
 // handleShell answers a shell tool call RunHook read as searches and file
 // views. The line's searches share one search hint, capped like a Grep/Glob
 // call's, and the session's first shell search adds shellSearchNudge. Each printed file in
@@ -922,7 +969,7 @@ func handleShell(ctx context.Context, a *app.App, ev Event) (Result, error) {
 			msgs = append(msgs, hint)
 		}
 	}
-	if len(ev.Patterns) > 0 && len(repos) > 0 && scope != "" && toolFeatures(a).On(features.GraphTools) {
+	if len(ev.Patterns) > 0 && len(repos) > 0 && scope != "" && toolFeatures(ctx, a).On(features.GraphTools) {
 		if n, err := a.Ledger.Get(ctx, scope, "shell_search_nudged"); err == nil && n == 0 {
 			if won, err := a.Ledger.Claim(ctx, scope, "shell_search_nudged"); err == nil && won {
 				msgs = append(msgs, shellSearchNudge)
@@ -946,7 +993,7 @@ const stopNudgeEditThreshold = 3
 // fallback (low-edit sessions, memories already recorded, or any fault in the
 // nudge decision). Conversation-heavy low-edit sessions are exactly where
 // preference corrections surface, so it must not disappear with the nudge.
-const stopCaptureReminder = "recarto: before ending, record any new learnings, bug fixes and preferences with the recarto MCP tools `record_memory` and `record_bug` — e.g. if the user corrected your approach or stated a style/workflow choice."
+const stopCaptureReminder = "recarto: before ending, record any new learnings, bug fixes and explicit long-term preferences worth reusing with the recarto MCP tools `record_memory` and `record_bug`."
 
 // stopIssueReminder follows stopCaptureReminder while issue reports are on.
 const stopIssueReminder = " And if Recarto itself errored, ranked the wrong result first, confused you, or lacked a capability you needed this session, call the recarto MCP tool `report_recarto_issue` so it can be fixed."
@@ -1032,7 +1079,7 @@ func handleStop(ctx context.Context, writes context.Context, a *app.App, ev Even
 	}
 	// Without the memory tools, or without a server to call them on, there is
 	// nothing to remind the agent to call.
-	f := toolFeatures(a)
+	f := toolFeatures(ctx, a)
 	if !f.On(features.MemoryTools) {
 		return Result{}, nil
 	}
@@ -1061,8 +1108,7 @@ func handleStop(ctx context.Context, writes context.Context, a *app.App, ev Even
 		return Result{SystemMessage: reminder}, nil
 	}
 	// "Recorded anything" must count reinforcements too: Record on a near-dup
-	// bumps only updated_at (created_at stays with the original), and the
-	// contract is "record freely — repeated learnings converge", so a session
+	// bumps only updated_at (created_at stays with the original), and a session
 	// whose record converged must not be told it recorded nothing. Inserts stamp
 	// updated_at = created_at, so they count through the same predicate; the
 	// status filter keeps archive/supersede/resolve/done bumps out. Known benign
@@ -1094,7 +1140,7 @@ func handleStop(ctx context.Context, writes context.Context, a *app.App, ev Even
 		}
 	}
 	markErr := markNudged(writes, a, ev.SessionID)
-	reason := fmt.Sprintf("recarto: you made %d edits this session and recorded nothing. Record learnings, preferences (especially if the user corrected your approach), or bug fixes now with the recarto MCP tools `record_memory` and `record_bug`", edits)
+	reason := fmt.Sprintf("recarto: you made %d edits this session and recorded nothing. Save durable lessons, explicit preferences or bug fixes with the recarto MCP tools `record_memory` and `record_bug`", edits)
 	if f.On(features.IssueReports) {
 		reason += " — and `report_recarto_issue` if Recarto itself misbehaved"
 	}

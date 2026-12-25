@@ -73,6 +73,7 @@ func TestMultiProcessCompactSharedStore(t *testing.T) {
 				t.Errorf("compact: %v\n%s", err, out)
 				return
 			}
+			t.Error("compact still busy after five attempts")
 		}()
 	}
 	wg.Wait()
@@ -85,7 +86,11 @@ func TestMultiProcessCompactSharedStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 
 	var integrity string
 	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
@@ -96,8 +101,12 @@ func TestMultiProcessCompactSharedStore(t *testing.T) {
 	}
 
 	var epoch, compactions int64
-	db.QueryRow(`SELECT value FROM meta WHERE key='compact_activity_epoch'`).Scan(&epoch)
-	db.QueryRow(`SELECT value FROM counters WHERE scope='lifetime' AND metric='compactions'`).Scan(&compactions)
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='compact_activity_epoch'`).Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT value FROM counters WHERE scope='lifetime' AND metric='compactions'`).Scan(&compactions); err != nil {
+		t.Fatal(err)
+	}
 	// Each pass that ran advanced the epoch once and bumped the counter once.
 	// Epoch starts at 1; after `compactions` passes it is 1 + compactions.
 	if epoch != 1+compactions {

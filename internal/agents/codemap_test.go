@@ -125,7 +125,7 @@ func indexRun(a *app.App, src graph.Source) func() error {
 				if _, fake := a.Runner.(fakeGit); fake {
 					return "test-token"
 				}
-				return graph.WorktreeToken(a.Git.Worktree, attempt)
+				return graph.WorktreeToken(context.Background(), a.Git.Worktree, attempt)
 			})
 	}
 }
@@ -237,7 +237,7 @@ func wantTier(t *testing.T, block, want string) {
 
 func TestSessionStartNothingToIndex(t *testing.T) {
 	for name, a := range map[string]*app.App{
-		"git, Java and Markdown": openRepoApp(t, map[string]string{"A.java": "class A {}", "README.md": "# r"}),
+		"git, text and Markdown": openRepoApp(t, map[string]string{"A.txt": "example", "README.md": "# r"}),
 		"outside git, empty":     openNonGitApp(t, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -461,7 +461,7 @@ func TestSessionStartAfterAFinishedIndex(t *testing.T) {
 func TestSessionStartReadsGitForCode(t *testing.T) {
 	finish := func(t *testing.T, a *app.App) {
 		wt := a.Git.Worktree
-		if err := a.Graph.ReconcileIfStale(context.Background(), wt, graph.NewSource(wt), graph.WorktreeToken(wt, "")); err != nil {
+		if err := a.Graph.ReconcileIfStale(context.Background(), wt, graph.NewSource(wt), graph.WorktreeToken(t.Context(), wt, "")); err != nil {
 			t.Fatal(err)
 		}
 	}

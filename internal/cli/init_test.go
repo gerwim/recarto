@@ -101,10 +101,40 @@ func TestInitPrintsTheClaudeCodeNote(t *testing.T) {
 	if lines := run("warning: X", "claude"); len(lines) != 3 || !strings.HasPrefix(lines[1], "  claude") || lines[2] != "  warning: X" {
 		t.Errorf("claude init output = %q, want the note right after the claude line", lines)
 	}
-	if lines := run("warning: X", "opencode"); len(lines) != 2 {
-		t.Errorf("opencode init output = %q, want no note", lines)
+	if lines := run("warning: X", "agy"); len(lines) != 2 {
+		t.Errorf("agy init output = %q, want no note", lines)
+	}
+	if lines := run("warning: X", "opencode"); len(lines) != 3 || strings.Contains(lines[2], "warning: X") || !strings.Contains(lines[2], "--core") {
+		t.Errorf("opencode init output = %q, want --core tip and no claude warning", lines)
 	}
 	if lines := run("", "claude"); len(lines) != 2 {
 		t.Errorf("init output with no note = %q, want the header and the agent line", lines)
+	}
+}
+
+func TestInitRecommendsCoreForEagerSchemaHosts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("RECARTO_CONFIG", filepath.Join(home, "config.toml"))
+
+	for _, tc := range []struct {
+		args    []string
+		wantTip int
+	}{
+		{[]string{"--agent", "opencode", "--scope", "repo"}, 1},
+		{[]string{"--agent", "copilot", "--scope", "repo"}, 1},
+		{[]string{"--agent", "opencode,copilot", "--scope", "repo"}, 1},
+		{[]string{"--agent", "opencode", "--scope", "repo", "--core"}, 0},
+		{[]string{"--agent", "opencode", "--scope", "repo", "--task-only"}, 0},
+		{[]string{"--agent", "claude,agy", "--scope", "repo"}, 0},
+	} {
+		var out bytes.Buffer
+		if err := Init(&out, t.TempDir(), "recarto", tc.args); err != nil {
+			t.Fatalf("Init(%v): %v", tc.args, err)
+		}
+		if got := strings.Count(out.String(), "tip: pass --core"); got != tc.wantTip {
+			t.Errorf("Init(%v) --core tip count = %d, want %d:\n%s", tc.args, got, tc.wantTip, out.String())
+		}
 	}
 }

@@ -14,22 +14,22 @@ import (
 
 // RateReplacementInput describes an inline replacement memory for rate_memory.
 type RateReplacementInput struct {
-	Body    string   `json:"body" jsonschema:"replacement memory content"`
-	Title   string   `json:"title,omitempty" jsonschema:"short one-line summary"`
-	Kind    string   `json:"kind,omitempty" jsonschema:"memory kind (default: inherit replaced memory's kind)"`
-	Files   []string `json:"files,omitempty" jsonschema:"related file paths"`
-	Symbols []string `json:"symbols,omitempty" jsonschema:"related symbol names"`
-	Tags    []string `json:"tags,omitempty" jsonschema:"freeform tags"`
-	Global  bool     `json:"global,omitempty" jsonschema:"store repo-global instead of branch-scoped"`
-	Pinned  bool     `json:"pinned,omitempty" jsonschema:"pin so it is never evicted"`
+	Body    string   `json:"body"`
+	Title   string   `json:"title,omitempty" jsonschema:"one-line summary"`
+	Kind    string   `json:"kind,omitempty" jsonschema:"defaults to the original kind"`
+	Files   []string `json:"files,omitempty"`
+	Symbols []string `json:"symbols,omitempty"`
+	Tags    []string `json:"tags,omitempty"`
+	Global  bool     `json:"global,omitempty" jsonschema:"all branches"`
+	Pinned  bool     `json:"pinned,omitempty" jsonschema:"prevent eviction"`
 }
 
 // RateMemoryItemInput is one rating entry in rate_memory.
 type RateMemoryItemInput struct {
-	ID          string                `json:"id" jsonschema:"id of the memory to rate"`
+	ID          string                `json:"id" jsonschema:"memory ID"`
 	Verdict     string                `json:"verdict" jsonschema:"verified, noisy, outdated or incorrect"`
-	Reason      string                `json:"reason,omitempty" jsonschema:"required for outdated and incorrect; optional for verified and noisy"`
-	Replacement *RateReplacementInput `json:"replacement,omitempty" jsonschema:"replacement memory (only with outdated or incorrect); omitting files, symbols and tags inherits refs"`
+	Reason      string                `json:"reason,omitempty" jsonschema:"required for outdated or incorrect"`
+	Replacement *RateReplacementInput `json:"replacement,omitempty" jsonschema:"only for outdated or incorrect. Omit files, symbols and tags to inherit refs"`
 }
 
 // RateMemoryInput is the argument to the rate_memory tool.
@@ -128,13 +128,13 @@ func resolveRateTargets(a *app.App, repo string) ([]app.MemoryTarget, error) {
 	return a.MemoryTargets(), nil
 }
 
-func buildRateReplacement(t app.MemoryTarget, r *RateReplacementInput) *memory.RateReplacement {
+func buildRateReplacement(ctx context.Context, t app.MemoryTarget, r *RateReplacementInput) *memory.RateReplacement {
 	if r == nil {
 		return nil
 	}
 	var branch, worktree string
 	if t.Repo != nil {
-		branch, worktree = t.Repo.Git.Branch, t.Repo.Git.Worktree
+		branch, worktree = t.Repo.Git.CurrentBranch(ctx), t.Repo.Git.Worktree
 	}
 	inheritRefs := r.Files == nil && r.Symbols == nil && r.Tags == nil
 	var refs []memory.Ref
@@ -176,7 +176,7 @@ func rateOneResolved(ctx context.Context, sessionID string, entry resolvedRateIt
 		Verdict:     memory.Verdict(entry.item.Verdict),
 		Reason:      entry.item.Reason,
 		Worktree:    worktree,
-		Replacement: buildRateReplacement(entry.res.Target, entry.item.Replacement),
+		Replacement: buildRateReplacement(ctx, entry.res.Target, entry.item.Replacement),
 	})
 	if err != nil {
 		return RateMemoryItemOutput{}, false, err

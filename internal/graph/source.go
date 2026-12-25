@@ -3,7 +3,6 @@ package graph
 import (
 	"context"
 	"io/fs"
-	"os"
 	"path/filepath"
 
 	"github.com/gerwim/recarto/internal/parse"
@@ -12,8 +11,20 @@ import (
 // FileEntry is a candidate source file discovered by a Source.
 type FileEntry struct {
 	Path  string // repo-relative, slash-separated
-	Mtime int64  // unix ms
+	Mtime int64  // Unix nanoseconds
 	Size  int64
+	stat  sourceStat
+}
+
+// Editors can replace a file or restore its mtime without changing its
+// size. Keep the extra identity observed at listing time where available.
+// It is only a reason to check the contents, never proof they match.
+type sourceStat struct {
+	inode, ctime int64
+}
+
+func sourceEntry(rel string, info fs.FileInfo) FileEntry {
+	return FileEntry{Path: rel, Mtime: info.ModTime().UnixNano(), Size: info.Size(), stat: statOf(info)}
 }
 
 // Source enumerates and reads a worktree's supported source files. It is an
@@ -43,7 +54,7 @@ func (s FSSource) List() ([]FileEntry, error) {
 		if err != nil {
 			return false, err
 		}
-		out = append(out, FileEntry{Path: rel, Mtime: info.ModTime().UnixMilli(), Size: info.Size()})
+		out = append(out, sourceEntry(rel, info))
 		return false, nil
 	})
 	return out, err
@@ -66,6 +77,9 @@ func walkCode(ctx context.Context, root string, fn func(rel string, d fs.DirEntr
 			}
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
@@ -86,5 +100,5 @@ func walkCode(ctx context.Context, root string, fn func(rel string, d fs.DirEntr
 }
 
 func (s FSSource) Read(path string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(s.Root, filepath.FromSlash(path)))
+	return readSourceFile(s.Root, path)
 }

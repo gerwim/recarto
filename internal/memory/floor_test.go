@@ -122,10 +122,29 @@ func TestCoverageIDF(t *testing.T) {
 	if math.Abs(weights["alpha"]-wantAlpha) > 1e-12 || math.Abs(weights["rare"]-wantRare) > 1e-12 {
 		t.Fatalf("IDF weights = %v, want alpha %.12f rare %.12f", weights, wantAlpha, wantRare)
 	}
-	partial := coverage([]string{"alpha", "rare"}, []string{"alpha"}, weights)
-	complete := coverage([]string{"alpha", "rare"}, []string{"alpha", "rare"}, weights)
+	partial := coverage([]string{"alpha", "rare"}, "alpha", weights)
+	complete := coverage([]string{"alpha", "rare"}, "alpha rare", weights)
 	if !(partial < complete && complete == 1) {
 		t.Fatalf("coverage absent rare=%.4f present rare=%.4f, want absent lower", partial, complete)
+	}
+}
+
+func TestCoverageCountsWholeFoldedTermsOnce(t *testing.T) {
+	terms := []string{"cafe", "resume", "db", "猫"}
+	weights := map[string]float64{"cafe": 1, "resume": 2, "db": 3, "猫": 4}
+	for _, tt := range []struct {
+		text string
+		want float64
+	}{
+		{"Café cafe cafe CAFÉ", .1},
+		{"cafe\u0301/résumé.db_猫", 1},
+		{"cafeteria resumes database 猫咪", 0},
+		{"db 猫-DB", .7},
+		{"", 0},
+	} {
+		if got := coverage(terms, tt.text, weights); got != tt.want {
+			t.Errorf("coverage(%q)=%v, want %v", tt.text, got, tt.want)
+		}
 	}
 }
 
@@ -193,4 +212,74 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestKeywordQuestionsInSmallStores(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	t.Setenv("RECARTO_RECALL_FLOOR", "1")
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_700_000_000_000)))
+	ctx := t.Context()
+	save := func(title, body string) string {
+		t.Helper()
+		id, _, _, err := e.Record(ctx, NewMemory{Kind: KindDecision, Title: title, Body: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	check := func(q RecallQuery, want string) {
+		t.Helper()
+		got, err := e.Ranked(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want == "" && len(got) == 0 {
+			return
+		}
+		if len(got) != 1 || got[0].Record.ID != want || got[0].Signals["lexical"] == 0 {
+			t.Errorf("query %+v returned %v, want %q", q, resultIDs(got), want)
+		}
+	}
+
+	id := save("Export receipt policy", "Keep export receipts for forty days to support monthly review.")
+	question := "How long can export receipts remain?"
+	check(RecallQuery{TaskHint: question}, id)
+	check(RecallQuery{TaskHint: "Where is my receipt?"}, id)
+	check(RecallQuery{TaskHint: "Where is my receipt printer?"}, "")
+	check(RecallQuery{TaskHint: "How do I export customer photos?"}, "")
+	check(RecallQuery{TaskHint: question, Kind: KindBug}, "")
+	check(RecallQuery{TaskHint: question, LexicalOnly: true}, "")
+	check(RecallQuery{TaskHint: question, Files: []string{"other.go"}, NoRefExpansion: true}, "")
+	check(RecallQuery{TaskHint: "export receipts"}, id)
+	save("Shipment tracking", "Export receipts carry parcel identifiers for reconciliation.")
+	check(RecallQuery{TaskHint: question}, "")
+}
+
+func TestKeywordRecoveryRequiresUniqueSupport(t *testing.T) {
+	docs := map[string]textEvidence{
+		"a": {shortText: "red green"},
+		"b": {shortText: "green amber"},
+		"c": {shortText: "green red amber"},
+	}
+	q := RecallQuery{TaskHint: "What do red green and amber mean?"}
+	for _, tc := range []struct {
+		ids  string
+		want string
+	}{
+		{"a", "a"}, {"ab", ""}, {"ba", ""}, {"abc", "c"}, {"cba", "c"}, {"acb", "c"},
+	} {
+		var hits []LexResult
+		for _, id := range tc.ids {
+			hits = append(hits, LexResult{ID: string(id)})
+		}
+		m := textMatches{ranks: make(map[string]textRank)}
+		m.recoverKeywords(q, queryTerms(q.TaskHint), hits, docs)
+		if tc.want == "" {
+			if m.related || len(m.ranks) != 0 {
+				t.Errorf("tied %s returned %+v", tc.ids, m)
+			}
+		} else if !m.related || len(m.ranks) != 1 || m.ranks[tc.want].lexical == 0 {
+			t.Errorf("order %s returned %+v, want only %q", tc.ids, m, tc.want)
+		}
+	}
 }

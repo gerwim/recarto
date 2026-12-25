@@ -4,10 +4,10 @@ import "testing"
 
 func TestEnsureMCPServerIdempotent(t *testing.T) {
 	doc := map[string]any{}
-	if !ensureMCPServer(doc, "recarto") {
+	if !ensureMCPServer(doc, "recarto", []any{"serve"}) {
 		t.Fatal("first ensure should report a change")
 	}
-	if ensureMCPServer(doc, "recarto") {
+	if ensureMCPServer(doc, "recarto", []any{"serve"}) {
 		t.Error("second ensure should be a no-op")
 	}
 	servers := doc["mcpServers"].(map[string]any)
@@ -19,10 +19,10 @@ func TestEnsureMCPServerIdempotent(t *testing.T) {
 
 func TestEnsureMCPServerRefreshesOnBinaryDrift(t *testing.T) {
 	doc := map[string]any{}
-	ensureMCPServer(doc, "/old/recarto")
+	ensureMCPServer(doc, "/old/recarto", []any{"serve"})
 
 	// A shipped update moves the binary; re-running init must refresh command.
-	if !ensureMCPServer(doc, "/new/recarto") {
+	if !ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Fatal("ensureMCPServer should report a change when the binary path drifts")
 	}
 	rc := doc["mcpServers"].(map[string]any)["recarto"].(map[string]any)
@@ -30,7 +30,7 @@ func TestEnsureMCPServerRefreshesOnBinaryDrift(t *testing.T) {
 		t.Errorf("command = %v, want /new/recarto", rc["command"])
 	}
 	// No drift -> no-op.
-	if ensureMCPServer(doc, "/new/recarto") {
+	if ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Error("ensureMCPServer should be a no-op when nothing drifts")
 	}
 }
@@ -41,7 +41,7 @@ func TestEnsureMCPServerPreservesUnrelatedKeys(t *testing.T) {
 		"args":    []any{"serve"},
 		"env":     map[string]any{"RECARTO_DEBUG": "1"},
 	}}}
-	if !ensureMCPServer(doc, "/new/recarto") {
+	if !ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Fatal("expected a change for drifted command")
 	}
 	rc := doc["mcpServers"].(map[string]any)["recarto"].(map[string]any)

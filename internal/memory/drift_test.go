@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/gerwim/recarto/internal/clock"
-	"github.com/gerwim/recarto/internal/store"
 	"github.com/gerwim/recarto/internal/syncwire"
 )
 
@@ -267,26 +266,38 @@ func TestRecallApplies085xDriftDemotion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res.hashes["stale.go"] = "3333333333333333"
-	set, err := e.Recall(ctx, RecallQuery{TaskHint: "shared recall token", Worktree: "/wt", TokenBudget: 100000})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fresh, stale RecallResult
-	for _, r := range set.Results {
-		switch r.Record.Title {
-		case "fresh":
-			fresh = r
-		case "stale":
-			stale = r
+	// The titles and bodies can have different textual relevance. Measure
+	// each note against itself while changing only the second file's hash.
+	q := RecallQuery{TaskHint: "shared recall token", Worktree: "/wt", TokenBudget: 100000}
+	lookup := func() (RecallResult, RecallResult) {
+		t.Helper()
+		set, err := e.Recall(ctx, q)
+		if err != nil {
+			t.Fatal(err)
 		}
+		var fresh, stale RecallResult
+		for _, r := range set.Results {
+			switch r.Record.Title {
+			case "fresh":
+				fresh = r
+			case "stale":
+				stale = r
+			}
+		}
+		if fresh.Record == nil || stale.Record == nil || fresh.Score <= 0 || stale.Score <= 0 {
+			t.Fatalf("expected both scored records, got %+v", set.Results)
+		}
+		return fresh, stale
 	}
-	if fresh.Record == nil || stale.Record == nil {
-		t.Fatalf("expected both results, got %d", len(set.Results))
+	control, before := lookup()
+	res.hashes["stale.go"] = "3333333333333333"
+	fresh, stale := lookup()
+	if fresh.Score != control.Score {
+		t.Fatalf("unchanged record's score changed from %f to %f", control.Score, fresh.Score)
 	}
-	ratio := stale.Score / fresh.Score
+	ratio := stale.Score / before.Score
 	if math.Abs(ratio-0.85) > 1e-6 {
-		t.Fatalf("score ratio = %.6f, want 0.85 (fresh=%.6f stale=%.6f)", ratio, fresh.Score, stale.Score)
+		t.Fatalf("score ratio = %.6f, want 0.85 (before=%f after=%f)", ratio, before.Score, stale.Score)
 	}
 	if !strings.Contains(stale.Caveat(), "anchored code changed since last verified: stale.go") {
 		t.Fatalf("unexpected drift caveat: %q", stale.Caveat())
@@ -320,8 +331,7 @@ func TestSyncAnchorHashWireMergeAndConvergence(t *testing.T) {
 		Status: "active", CreatedAt: 100, UpdatedAt: 100,
 		Refs: []syncwire.Ref{{Type: "file", Value: "a.go", AnchorHash: "1111111111111111"}},
 	}
-	var seq int64
-	out, _, err := e.SyncApplyTx(ctx, rec, func(_ store.Conn, _ SyncOutcome, _ string) error { seq++; return nil })
+	out, _, err := e.SyncApply(ctx, rec)
 	if err != nil || out != SyncInserted {
 		t.Fatalf("SyncApply insert = (%v, %v)", out, err)
 	}
@@ -334,7 +344,7 @@ func TestSyncAnchorHashWireMergeAndConvergence(t *testing.T) {
 	recEmpty := rec
 	recEmpty.UpdatedAt = 200
 	recEmpty.Refs = []syncwire.Ref{{Type: "file", Value: "a.go", AnchorHash: ""}}
-	out, _, err = e.SyncApplyTx(ctx, recEmpty, nil)
+	out, _, err = e.SyncApply(ctx, recEmpty)
 	if err != nil || out != SyncUpdated {
 		t.Fatalf("empty-hash sync = (%v, %v), want SyncUpdated", out, err)
 	}
@@ -348,20 +358,19 @@ func TestSyncAnchorHashWireMergeAndConvergence(t *testing.T) {
 	recVerified.UpdatedAt = 100 // intentionally NOT advancing updated_at
 	recVerified.Votes = []syncwire.Vote{{SessionID: "s-remote", Verdict: "verified", At: 300}}
 	recVerified.Refs = []syncwire.Ref{{Type: "file", Value: "a.go", AnchorHash: "2222222222222222"}}
-	prevSeq := seq
-	out, _, err = e.SyncApplyTx(ctx, recVerified, func(_ store.Conn, _ SyncOutcome, _ string) error { seq++; return nil })
-	if err != nil || out != SyncUpdated || seq != prevSeq+1 {
-		t.Fatalf("hash-only verified sync = (%v, seq=%d->%d, err=%v), want SyncUpdated and seq+1", out, prevSeq, seq, err)
+	out, _, err = e.SyncApply(ctx, recVerified)
+	if err != nil || out != SyncUpdated {
+		t.Fatalf("hash-only verified sync = (%v, err=%v), want SyncUpdated", out, err)
 	}
 	got, _ = e.GetByID(ctx, "sync-m1")
 	if got.Refs[0].AnchorHash != "2222222222222222" {
 		t.Fatalf("newer last_verified_at hash did not win: %+v", got.Refs)
 	}
 
-	// Replay is SyncNoop and does not bump seq.
-	out, _, err = e.SyncApplyTx(ctx, recVerified, func(_ store.Conn, _ SyncOutcome, _ string) error { seq++; return nil })
-	if err != nil || out != SyncNoop || seq != prevSeq+1 {
-		t.Fatalf("replay = (%v, seq=%d, err=%v), want SyncNoop", out, seq, err)
+	// Replay is SyncNoop. The server verifies the sequence in TestPushIndexesUpdatedAnchorOnlyOnce.
+	out, _, err = e.SyncApply(ctx, recVerified)
+	if err != nil || out != SyncNoop {
+		t.Fatalf("replay = (%v, err=%v), want SyncNoop", out, err)
 	}
 
 	// Near-duplicate sync merge persists incoming anchor_hash.
@@ -371,7 +380,7 @@ func TestSyncAnchorHashWireMergeAndConvergence(t *testing.T) {
 		Votes: []syncwire.Vote{{SessionID: "s-dup", Verdict: "verified", At: 400}},
 		Refs:  []syncwire.Ref{{Type: "file", Value: "a.go", AnchorHash: "3333333333333333"}},
 	}
-	out, canon, err := e.SyncApplyTx(ctx, nearDup, nil)
+	out, canon, err := e.SyncApply(ctx, nearDup)
 	if err != nil || out != SyncReinforced || canon != "sync-m1" {
 		t.Fatalf("near-dup sync = (%v, %s, %v)", out, canon, err)
 	}

@@ -3,6 +3,8 @@ package store
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestEdgesFileIndexExists guards the index backing the hot per-file rewrite
@@ -15,7 +17,7 @@ func TestEdgesFileIndexExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	var name string
 	err = st.DB.QueryRow(

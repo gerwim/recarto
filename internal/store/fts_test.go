@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestFTS5IsAvailable is the §15 risk-gate spike: it proves modernc.org/sqlite
@@ -16,7 +18,7 @@ func TestFTS5IsAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	if _, err := st.DB.ExecContext(ctx,
@@ -34,7 +36,7 @@ func TestFTS5IsAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bm25/MATCH failed: %v", err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	if !rows.Next() {
 		t.Fatal("no rows matched 'quick'")
 	}

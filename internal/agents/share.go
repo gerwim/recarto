@@ -18,11 +18,12 @@ import (
 
 // shareItem is one line a repo's map, bugs or changes step can take.
 type shareItem struct {
-	text string
-	key  string // orders the step's taken items when rendered; "" keeps candidate order
-	id   string // the memory a recent-bug line shows; "" for other lines
-	ends []int  // a dependency's endpoint modules (indexes into steps[0].items), brought along when not yet shown
-	last bool   // taken only once every earlier item of its step is taken
+	text  string
+	key   string // orders the step's taken items when rendered; "" keeps candidate order
+	id    string // the memory a recent-bug line shows; "" for other lines
+	title string // rendered title of a recent bug
+	ends  []int  // a dependency's endpoint modules (indexes into steps[0].items), brought along when not yet shown
+	last  bool   // taken only once every earlier item of its step is taken
 }
 
 // shareStep is one fill step's candidates.
@@ -41,9 +42,10 @@ type shareSource struct {
 
 // shareLine is one memory the block shows.
 type shareLine struct {
-	src  int // -1 the workspace, else the repo's index
-	r    memory.RecallResult
-	text string
+	src       int // -1 the workspace, else the repo's index
+	r         memory.RecallResult
+	text      string
+	titleOnly bool
 }
 
 // shareResult is what the division gives each part of the block.
@@ -54,7 +56,7 @@ type shareResult struct {
 	sections []string    // per repo: its shown map and changes, rendered
 	bugHead  string      // Recent bugs subsection header when len(bugs) > 0
 	bugs     []string    // taken recent-bug lines across repos
-	bugIDs   []string    // the recent bugs shown
+	bugPage  sessionPage // the recent bugs shown
 }
 
 // Where a placed memory shows, besides a source's index.
@@ -298,17 +300,17 @@ func (st *fillState) section() string {
 	return b.String()
 }
 
-// takenBugs returns the recent-bug lines and IDs taken from this source.
-func (st *fillState) takenBugs() (lines, ids []string) {
+// takenBugs returns the recent-bug lines and displays taken from this source.
+func (st *fillState) takenBugs() (lines []string, page sessionPage) {
 	for ii, it := range st.src.steps[2].items {
 		if st.taken[2][ii] {
 			lines = append(lines, it.text)
 			if it.id != "" {
-				ids = append(ids, it.id)
+				page = append(page, sessionDisplay{st.idx, memory.NewDisplay(it.id, memory.ShownTitle, it.title, "")})
 			}
 		}
 	}
-	return lines, ids
+	return lines, page
 }
 
 // lines returns the further pins and memories the fill took, in rank order.
@@ -319,11 +321,11 @@ func (st *fillState) lines(memoryTools bool) []shareLine {
 		switch {
 		case st.form[r.Record.ID] == formNone:
 		case isPin(r):
-			out = append(out, shareLine{st.idx, r, pin})
+			out = append(out, shareLine{src: st.idx, r: r, text: pin})
 		case st.form[r.Record.ID] == formFull:
-			out = append(out, shareLine{st.idx, r, full})
+			out = append(out, shareLine{src: st.idx, r: r, text: full})
 		default:
-			out = append(out, shareLine{st.idx, r, title})
+			out = append(out, shareLine{src: st.idx, r: r, text: title, titleOnly: true})
 		}
 	}
 	return out
@@ -372,7 +374,7 @@ func share(budget int, ws *shareSource, repos []*shareSource, framing []string, 
 			// A source whose top pin another shows adds no second copy and no other pin.
 			if _, ok := placed[r.Record.ID]; !ok {
 				pin, _, _, _ := memoryTexts(r, src.label, memoryTools)
-				res.pins = append(res.pins, shareLine{idx[i], r, pin})
+				res.pins = append(res.pins, shareLine{src: idx[i], r: r, text: pin})
 				placed[r.Record.ID] = placedAlways
 			}
 			break
@@ -414,9 +416,9 @@ func share(budget int, ws *shareSource, repos []*shareSource, framing []string, 
 	for _, st := range states {
 		res.lines = append(res.lines, st.lines(memoryTools)...)
 		res.sections = append(res.sections, st.section())
-		bugLines, bugIDs := st.takenBugs()
+		bugLines, page := st.takenBugs()
 		res.bugs = append(res.bugs, bugLines...)
-		res.bugIDs = append(res.bugIDs, bugIDs...)
+		res.bugPage = append(res.bugPage, page...)
 	}
 	if len(res.bugs) > 0 {
 		res.bugHead = recentBugsHeader(memoryTools)
@@ -465,7 +467,7 @@ func sharedBlock(ctx, skip context.Context, a *app.App, now int64, scope string,
 	}
 	sessionStartUpkeep(skip, a, rcs)
 
-	f := toolFeatures(a)
+	f := toolFeatures(ctx, a)
 	ws, srcs, reads, empty, err := shareSources(ctx, skip, a, now, resumed, session, covered, tiers, f)
 	if err != nil {
 		return Result{}, err
@@ -480,12 +482,12 @@ func sharedBlock(ctx, skip context.Context, a *app.App, now int64, scope string,
 			hasBugs = true
 		}
 	}
-	tools := f.On(features.MemoryTools) && anyServed
+	tools := f.On(features.MemoryTools) && f.On(fullCatalogue) && anyServed
 	framing := sharedFraming(a, f, covered, empty && !hasBugs, codeMap)
 	res := share(sessionBudget(), ws, srcs, framing, resumed, tools)
 	chosen := append(slices.Clone(res.pins), res.lines...)
 	if resumed {
-		return sharedResume(ctx, skip, a, scope, framing[fHeader], chosen, covered, tools)
+		return sharedResume(ctx, skip, a, scope, framing[fHeader], chosen, rcs, tools)
 	}
 
 	render := func() string {
@@ -503,15 +505,11 @@ func sharedBlock(ctx, skip context.Context, a *app.App, now int64, scope string,
 		return strings.TrimSpace(b.String())
 	}
 	out := render()
-	ids := make([]string, 0, len(chosen)+len(res.bugIDs))
-	for _, l := range chosen {
-		ids = append(ids, l.r.Record.ID)
-	}
-	markSurfaced(ctx, a, scope, append(ids, res.bugIDs...))
+	page := append(sharedPage(chosen), res.bugPage...)
+	page.record(ctx, skip, a, scope, rcs...)
 	// A lost write only costs the next resume a full block, and the next start
 	// may list a change of this block again; it never hides one.
 	_ = recordBlock(ctx, a, scope, blockMarks{session: session, roster: true}, reads)
-	noteRecalled(skip, a, covered, chosen)
 	// An index can finish while the marks wait for its writer; only the one
 	// lines change, so the marks just written still match.
 	changed := false
@@ -573,7 +571,7 @@ func shareSources(ctx, skip context.Context, a *app.App, now int64, resumed bool
 				bugs, _ := c.Engine.RecentBugs(ctx, c.Git.Branch, -1)
 				bugSteps(src, bugs)
 			}
-			changeSteps(src, buildDeltaTier(r.Deltas, r.Total, r.Since, fr.On(features.GraphTools)))
+			changeSteps(src, buildDeltaTier(r.Deltas, r.Total, r.Since, fr.On(features.GraphTools) && fr.On(fullCatalogue)))
 		}
 		srcs[i] = src
 	}
@@ -612,7 +610,7 @@ func sharedFraming(a *app.App, f features.Set, covered []coveredRepo, empty, cod
 
 // sharedResume shows the chosen memories scope's conversation has not been
 // shown yet, under header, and marks them shown.
-func sharedResume(ctx, skip context.Context, a *app.App, scope, header string, chosen []shareLine, covered []coveredRepo, memoryTools bool) (Result, error) {
+func sharedResume(ctx, skip context.Context, a *app.App, scope, header string, chosen []shareLine, repos []*app.RepoContext, memoryTools bool) (Result, error) {
 	var shown []shareLine
 	for _, l := range chosen {
 		n, err := a.Ledger.Get(ctx, scope, shownMetric+l.r.Record.ID)
@@ -629,29 +627,24 @@ func sharedResume(ctx, skip context.Context, a *app.App, scope, header string, c
 	var b strings.Builder
 	b.WriteString(header)
 	b.WriteString(renderShareMemories(shown, "", nil, memoryTools))
-	ids := make([]string, 0, len(shown))
-	for _, l := range shown {
-		ids = append(ids, l.r.Record.ID)
-	}
-	markSurfaced(ctx, a, scope, ids)
-	noteRecalled(skip, a, covered, shown)
+	sharedPage(shown).record(ctx, skip, a, scope, repos...)
 	return Result{Context: strings.TrimSpace(b.String())}, nil
 }
 
-// noteRecalled counts each shown memory as recalled by the engine of the
-// source that shows it.
-func noteRecalled(ctx context.Context, a *app.App, covered []coveredRepo, shown []shareLine) {
-	bySrc := map[int][]memory.RecallResult{}
-	for _, l := range shown {
-		bySrc[l.src] = append(bySrc[l.src], l.r)
-	}
-	for src, rs := range bySrc {
-		if src == srcWorkspace {
-			a.Workspace.Engine.NoteRecalled(ctx, rs)
-		} else {
-			covered[src].Engine.NoteRecalled(ctx, rs)
+func sharedPage(lines []shareLine) sessionPage {
+	page := make(sessionPage, 0, len(lines))
+	for _, line := range lines {
+		record := line.r.Record
+		var body string
+		switch {
+		case isPin(line.r):
+			body = record.Body
+		case !line.titleOnly:
+			body = trimOneLine(record.Body)
 		}
+		page.add(line.src, record, headingTitle(record), body)
 	}
+	return page
 }
 
 // oneLine is the line naming covered repo c in a several-repo block: its label
@@ -736,9 +729,11 @@ func mapSteps(src *shareSource, arch graph.Architecture) {
 // bugSteps fills src's recent-bugs step: every bug, newest first.
 func bugSteps(src *shareSource, bugs []*memory.Record) {
 	for _, b := range bugs {
+		title := noteTitle(b)
 		src.steps[2].items = append(src.steps[2].items, shareItem{
-			text: fmt.Sprintf("- [bug, %s] %s%s\n", src.label, shortIDTag(b.ID), noteTitle(b)),
-			id:   b.ID,
+			text:  fmt.Sprintf("- [bug, %s] %s%s\n", src.label, shortIDTag(b.ID), title),
+			id:    b.ID,
+			title: title,
 		})
 	}
 	src.steps[2].cap = recentBugLimit

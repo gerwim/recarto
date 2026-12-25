@@ -113,15 +113,27 @@ func runHook(ctx context.Context, in io.Reader, out io.Writer, args []string) {
 // agents.RunHook, which calls open only when the event can act.
 func hook(ctx context.Context, open func(agents.Event) (*app.App, error), in io.Reader, out io.Writer, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("hook: event required (session-start|post-read|post-edit|augment|stop|shell|pre-invocation)")
+		return fmt.Errorf("hook: event required (session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation)")
 	}
 	event := args[0]
+	if isHelpToken(event) {
+		_, err := fmt.Fprintln(out, "usage: recarto hook <session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation> [--agent claude|opencode|copilot|agy] [--cmd <cmd>] [--core | --task-only]")
+		return err
+	}
 
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
+	fs.SetOutput(out)
 	agent := fs.String("agent", "claude", "agent host: claude|opencode|copilot|agy")
+	core := fs.Bool("core", false, "omit pointers to tools unavailable with serve --core")
+	taskOnly := fs.Bool("task-only", false, "omit pointers to tools unavailable with serve --task-only")
 	cmd := fs.String("cmd", "", "shell: the command this per-command hook was started for (Claude Code's if filter)")
 	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
+	}
+	if *taskOnly {
+		ctx = agents.WithTaskOnlyHooks(ctx)
+	} else if *core {
+		ctx = agents.WithCoreHooks(ctx)
 	}
 
 	if *agent == "agy" || *agent == "antigravity" {

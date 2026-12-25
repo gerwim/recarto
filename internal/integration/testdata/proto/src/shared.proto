@@ -1,0 +1,6 @@
+syntax = "proto3";
+package common; //# def namespace common
+
+message Header { //# def struct common.Header
+  string label = 1; //# def field common.Header.label
+}

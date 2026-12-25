@@ -51,10 +51,10 @@ func TestBugAddRootCauseAlias(t *testing.T) {
 		t.Fatalf("unexpected add output: %q", buf.String())
 	}
 	buf.Reset()
-	if err := Bug(ctx, a, &buf, []string{"search", "deadlock"}); err != nil {
+	if err := Bug(ctx, a, &buf, []string{"search", "reverse order"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "deadlock on shutdown") {
+	if !strings.Contains(buf.String(), "deadlock on shutdown") || !strings.Contains(buf.String(), "cause: lock acquired in reverse order") {
 		t.Errorf("--root-cause alias did not record the bug:\n%s", buf.String())
 	}
 }

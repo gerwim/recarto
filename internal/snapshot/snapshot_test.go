@@ -12,7 +12,7 @@ import (
 	"github.com/gerwim/recarto/internal/store"
 )
 
-func newEngine(t *testing.T) *memory.Engine {
+func newEngine(t testing.TB) *memory.Engine {
 	t.Helper()
 	st, err := store.Open(t.TempDir() + "/store.db")
 	if err != nil {

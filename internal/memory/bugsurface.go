@@ -2,6 +2,8 @@ package memory
 
 import (
 	"context"
+
+	"github.com/gerwim/recarto/internal/store"
 )
 
 // BugsForCode returns active kind=bug memories that reference any of the given
@@ -16,15 +18,10 @@ func (e *Engine) BugsForCode(ctx context.Context, branch string, files, symbols 
 // first — the ambient "bugs we've bitten on" tier for session start. A negative
 // limit returns every match.
 func (e *Engine) RecentBugs(ctx context.Context, branch string, limit int) ([]*Record, error) {
-	rows, err := e.st.DB.QueryContext(ctx,
-		selectMemoriesSQL+`
+	var recs []*Record
+	err := store.ReadRows(ctx, e.st.DB, selectMemoriesSQL+`
 		  WHERE status='active' AND kind='bug'
 		    AND (branch IS NULL OR branch=?)
-		  ORDER BY updated_at DESC LIMIT ?`, branch, limit)
-	if err != nil {
-		return nil, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
+		  ORDER BY updated_at DESC,id LIMIT ?`, collectMemories(&recs), branch, limit)
 	return recs, err
 }

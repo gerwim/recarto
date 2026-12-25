@@ -3,145 +3,96 @@ package graph
 import (
 	"context"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
-func TestResolveLinksCallEdges(t *testing.T) {
+// Check the actual target and the number of source edges. An unresolved
+// call is different from a missing call. Exercise both resolution paths.
+func checkCallTarget(t *testing.T, files map[string]string, caller, name, wantPath string) {
+	t.Helper()
+	ctx := t.Context()
 	e := newTestEngine(t)
-	ctx := context.Background()
-	// Two files in one worktree: a.go's A() calls B() defined in b.go.
-	if err := e.IndexFile(ctx, "/wt", "a.go", []byte("package p\nfunc A(){ B() }"), 1, 24); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.IndexFile(ctx, "/wt", "b.go", []byte("package p\nfunc B(){}"), 1, 19); err != nil {
-		t.Fatal(err)
+	for path, code := range files {
+		if err := e.IndexFile(ctx, "/wt", path, []byte(code), 1, int64(len(code))); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	var resolved int
-	if err := e.st.DB.QueryRow(`
-		SELECT COUNT(*) FROM edges WHERE kind='calls' AND dst_name='B' AND dst_node_id IS NOT NULL`).
-		Scan(&resolved); err != nil {
-		t.Fatal(err)
-	}
-	if resolved != 1 {
-		t.Errorf("resolved call edges to B = %d, want 1", resolved)
+	for _, stage := range []string{"full", "incremental"} {
+		if stage == "incremental" {
+			code := []byte(files[caller] + "\n")
+			if err := e.ReindexFileIncremental(ctx, "/wt", caller, code, 2, int64(len(code))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var n int
+		var path string
+		if err := e.st.DB.QueryRow(`
+SELECT count(*), coalesce(min(dst.path),'')
+  FROM edges ed
+  JOIN files src ON src.id = ed.file_id
+  LEFT JOIN nodes node ON node.id = ed.dst_node_id
+  LEFT JOIN files dst ON dst.id = node.file_id
+ WHERE src.path = ? AND ed.kind = 'calls' AND ed.dst_name = ?`, caller, name).Scan(&n, &path); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 || path != wantPath {
+			t.Errorf("%s: %s has %d calls to %s, resolved to %q, want one call to %q", stage, caller, n, name, path, wantPath)
+		}
 	}
 }
 
-func TestResolveDoesNotCrossLanguageFamily(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	// A C# method calls Select() (a LINQ method, external to the graph). A TSX
-	// function named Select exists in the frontend. Resolution must NOT bind the
-	// C# call to the TS Select — they are different language families.
-	cs := []byte("namespace N;\nclass Svc {\n  void M() { x.Select(); }\n}")
-	if err := e.IndexFile(ctx, "/wt", "api/Svc.cs", cs, 1, int64(len(cs))); err != nil {
-		t.Fatal(err)
-	}
-	ts := []byte("export function Select() {}")
-	if err := e.IndexFile(ctx, "/wt", "web/select.tsx", ts, 1, int64(len(ts))); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
-	var crossLang int
-	if err := e.st.DB.QueryRow(`
-		SELECT COUNT(*) FROM edges ed
-		  JOIN files ef ON ef.id = ed.file_id
-		  JOIN nodes n  ON n.id  = ed.dst_node_id
-		  JOIN files df ON df.id = n.file_id
-		 WHERE ef.language='csharp' AND df.language IN ('typescript','tsx','javascript')`).Scan(&crossLang); err != nil {
-		t.Fatal(err)
-	}
-	if crossLang != 0 {
-		t.Errorf("cross-language resolutions = %d, want 0", crossLang)
-	}
+func TestResolveLinksCallEdges(t *testing.T) {
+	checkCallTarget(t, map[string]string{
+		"a.go": "package p\nfunc A(){ B() }",
+		"b.go": "package p\nfunc B(){}",
+	}, "a.go", "B", "b.go")
 }
 
 func TestResolvePrefersSameFile(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	// Both files define Helper(); a.go's A() calls Helper(). Resolution must prefer
-	// the same-file Helper over the other file's identically-named one.
-	a := []byte("package p\nfunc A(){ Helper() }\nfunc Helper(){}")
-	if err := e.IndexFile(ctx, "/wt", "a.go", a, 1, int64(len(a))); err != nil {
-		t.Fatal(err)
-	}
-	b := []byte("package p\nfunc Helper(){}")
-	if err := e.IndexFile(ctx, "/wt", "b.go", b, 1, int64(len(b))); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
-	var path string
-	if err := e.st.DB.QueryRow(`
-		SELECT f.path FROM edges ed
-		  JOIN nodes n ON n.id = ed.dst_node_id
-		  JOIN files f ON f.id = n.file_id
-		 WHERE ed.kind='calls' AND ed.dst_name='Helper'`).Scan(&path); err != nil {
-		t.Fatal(err)
-	}
-	if path != "a.go" {
-		t.Errorf("Helper call resolved to %q, want a.go (same-file preference)", path)
-	}
+	checkCallTarget(t, map[string]string{
+		"a.go": "package p\nfunc A(){ Helper() }\nfunc Helper(){}",
+		"b.go": "package p\nfunc Helper(){}",
+	}, "a.go", "Helper", "a.go")
 }
 
 func TestResolvePrefersSameTopLevelDir(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	// Foo is defined in both auth/ and other/; the call from auth/a.go must prefer
-	// the same-top-level-directory definition over the equally-named other one.
-	if err := e.IndexFile(ctx, "/wt", "auth/a.go", []byte("package p\nfunc A(){ Foo() }"), 1, 30); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.IndexFile(ctx, "/wt", "auth/b.go", []byte("package p\nfunc Foo(){}"), 1, 21); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.IndexFile(ctx, "/wt", "other/c.go", []byte("package p\nfunc Foo(){}"), 1, 21); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
-	var path string
-	if err := e.st.DB.QueryRow(`
-		SELECT f.path FROM edges ed
-		  JOIN nodes n ON n.id = ed.dst_node_id
-		  JOIN files f ON f.id = n.file_id
-		 WHERE ed.kind='calls' AND ed.dst_name='Foo'`).Scan(&path); err != nil {
-		t.Fatal(err)
-	}
-	if path != "auth/b.go" {
-		t.Errorf("Foo resolved to %q, want auth/b.go (same top-level dir preference)", path)
-	}
+	checkCallTarget(t, map[string]string{
+		"auth/a.go":  "package p\nfunc A(){ Foo() }",
+		"auth/b.go":  "package p\nfunc Foo(){}",
+		"other/c.go": "package p\nfunc Foo(){}",
+	}, "auth/a.go", "Foo", "auth/b.go")
 }
 
-func TestResolveWithinWebFamily(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	// A .tsx component calls a helper defined in a .ts file: typescript and tsx are
-	// the same language family, so the call must resolve across the dialect.
-	tsx := []byte("export function Comp(){ helper(); }")
-	if err := e.IndexFile(ctx, "/wt", "web/comp.tsx", tsx, 1, int64(len(tsx))); err != nil {
-		t.Fatal(err)
-	}
-	ts := []byte("export function helper(){}")
-	if err := e.IndexFile(ctx, "/wt", "web/util.ts", ts, 1, int64(len(ts))); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
-	var n int
-	if err := e.st.DB.QueryRow(`
-		SELECT COUNT(*) FROM edges WHERE kind='calls' AND dst_name='helper' AND dst_node_id IS NOT NULL`).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 1 {
-		t.Errorf("web-family resolved helper calls = %d, want 1", n)
+func TestResolveDoesNotCrossLanguageFamily(t *testing.T) {
+	// An external LINQ method and an identically named frontend function.
+	checkCallTarget(t, map[string]string{
+		"api/Svc.cs":     "namespace N;\nclass Svc {\n  void M() { x.Select(); }\n}",
+		"web/select.tsx": "export function Select() {}",
+	}, "api/Svc.cs", "Select", "")
+	checkCallTarget(t, map[string]string{
+		"run.go": "package p\nfunc Run() { helper() }",
+		"util.c": "void helper(void) {}",
+	}, "run.go", "helper", "")
+}
+
+func TestResolveWithinLanguageFamily(t *testing.T) {
+	for _, tc := range []struct{ caller, use, callee, def string }{
+		{"app.tsx", "export function Comp(){ helper(); }", "util.ts", "export function helper(){}"},
+		{"app.vue", "<script setup lang=\"ts\">helper();</script>", "util.ts", "export function helper(){}"},
+		{"app.jsx", "export function Comp(){ helper(); }", "util.svelte", "<script module>export function helper(){}</script>"},
+		{"app.cpp", "void run() { helper(); }", "util.c", "void helper(void) {}"},
+		{"app.m", "void run(void) { helper(); }", "util.c", "void helper(void) {}"},
+		{"app.kt", "fun run() = Util.helper()\n", "Util.java", "class Util { static void helper() {} }"},
+		{"App.java", "class App { void run() { util.helper(); } }", "Util.kt", "class Util {\n fun helper() {}\n}\n"},
+		{"App.scala", "object App { def run() = Util.helper() }", "Util.java", "class Util { static void helper() {} }"},
+	} {
+		t.Run(tc.caller, func(t *testing.T) {
+			checkCallTarget(t, map[string]string{tc.caller: tc.use, tc.callee: tc.def}, tc.caller, "helper", tc.callee)
+		})
 	}
 }
 
@@ -193,21 +144,22 @@ func TestResolveS6SkipsCSharpMemberCall(t *testing.T) {
 	if got := candidateTargets(t, e, "Add", "items"); len(got) != 0 {
 		t.Errorf("items.Add(1) should not bind to class Add; got %v", got)
 	}
-	// Count the creation edges themselves: two Add and two Rep calls, each
-	// receiverless and bound to its type with method ctor. A map keyed by target
-	// can't tell the two same-named edges apart.
-	for name, want := range map[string]int{"Add": 2, "Rep": 2} {
-		var got int
-		if err := e.st.DB.QueryRow(`
+	// Only the qualified forms should retain a namespace in dst_recv.
+	// All four constructor calls must resolve to the declaration in N.
+	for _, name := range []string{"Add", "Rep"} {
+		for _, qualifier := range []string{"", "N"} {
+			var count int
+			if err := e.st.DB.QueryRow(`
 SELECT COUNT(*) FROM edges ed
-  JOIN edge_candidates ec ON ec.edge_id = ed.id
-  JOIN nodes n ON n.id = ec.dst_node_id
- WHERE ed.kind = 'calls' AND ed.dst_name = ? AND ed.dst_recv = ''
-   AND ec.method = 'ctor' AND n.qualified_name = 'N.' || ?`, name, name).Scan(&got); err != nil {
-			t.Fatal(err)
-		}
-		if got != want {
-			t.Errorf("%d of %d new %s() edges bind ctor to N.%s", got, want, name, name)
+  JOIN edge_candidates ec ON ec.edge_id = ed.id AND ec.dst_node_id = ed.dst_node_id
+  JOIN nodes n ON n.id = ed.dst_node_id
+ WHERE ed.kind = 'calls' AND ed.syntax='new' AND ed.dst_name = ? AND ed.dst_recv = ?
+   AND ec.method = 'ctor' AND n.qualified_name = 'N.' || ?`, name, qualifier, name).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 1 {
+				t.Errorf("new %s() with qualifier %q: got %d resolved constructor edges, want one", name, qualifier, count)
+			}
 		}
 	}
 }
@@ -269,10 +221,8 @@ func TestResolveS6SuppressedByEarlierCandidate(t *testing.T) {
 	}
 }
 
-// TestResolveS6StrictLanguageEquality: S6 (unlike S2/S3/S5) has no TS/JS family
-// widening — it binds only when the call site and the type share an EXACT language.
-// A C# `new Widget()` must not bind to a TypeScript class Widget.
-func TestResolveS6StrictLanguageEquality(t *testing.T) {
+// Construction is restricted to the caller's language family.
+func TestResolveS6DoesNotCrossLanguageFamilies(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()
 	cs := []byte("namespace N;\nclass Svc { void M() { var x = new Widget(); } }")
@@ -349,12 +299,12 @@ func TestResolveDenormalizeFoldMatchesTierOrder(t *testing.T) {
 	}
 	// Edge 2 (S5-only, same-file beats cross-dir): two funcs named Pick; the caller
 	// shares a file with one of them, so locality must pick the same-file target.
-	sameFile := []byte("package p\nfunc Caller(){ Pick() }\nfunc Pick(){}\n")
-	if err := e.IndexFile(ctx, "/wt", "pkg/local.go", sameFile, 1, int64(len(sameFile))); err != nil {
+	sameFile := []byte("void Pick(){}\nvoid Caller(){ Pick(); }\n")
+	if err := e.IndexFile(ctx, "/wt", "pkg/local.c", sameFile, 1, int64(len(sameFile))); err != nil {
 		t.Fatal(err)
 	}
-	crossDir := []byte("package p\nfunc Pick(){}\n")
-	if err := e.IndexFile(ctx, "/wt", "other/remote.go", crossDir, 1, int64(len(crossDir))); err != nil {
+	crossDir := []byte("void Pick(){}\n")
+	if err := e.IndexFile(ctx, "/wt", "other/remote.c", crossDir, 1, int64(len(crossDir))); err != nil {
 		t.Fatal(err)
 	}
 	// Edge 3 (S6-only): new Gadget() with no explicit ctor binds to the class.
@@ -383,8 +333,8 @@ SELECT n.qualified_name, COALESCE(ec.method,''), f.path
 	if qn, method, _ := winnerOf("Run", ""); qn != "N.Svc.Run" || method != "self" {
 		t.Errorf("edge1 winner = %q via %q, want N.Svc.Run via self (highest confidence)", qn, method)
 	}
-	if _, method, path := winnerOf("Pick", ""); path != "pkg/local.go" || method != "name" {
-		t.Errorf("edge2 winner path = %q via %q, want pkg/local.go via name (same-file locality)", path, method)
+	if _, method, path := winnerOf("Pick", ""); path != "pkg/local.c" || method != "name" {
+		t.Errorf("edge2 winner path = %q via %q, want pkg/local.c via name (same-file locality)", path, method)
 	}
 	if qn, method, _ := winnerOf("Gadget", ""); qn != "G.Gadget" || method != "ctor" {
 		t.Errorf("edge3 winner = %q via %q, want G.Gadget via ctor", qn, method)
@@ -410,11 +360,62 @@ func TestResolveLeavesNoForeignKeyViolations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	if rows.Next() {
 		t.Fatal("PRAGMA foreign_key_check(edge_candidates) reported orphaned rows after resolve")
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCSharpExternAliasTargets(t *testing.T) {
+	files := map[string]string{
+		"main.cs": `extern alias Api;
+using Item = Api::Services.Job;
+class Program {
+	void Run(Item job) {
+		Api::Services.Helper.Start();
+		new Api::Services.Job();
+		job.Execute();
+		Item.Create().Complete();
+	}
+}`,
+		"other.cs": `namespace Api.Services;
+class Helper { public static void Start() {} }
+class Job { public void Execute() {} }`,
+		"service.cs": `namespace Services;
+class Helper { public static void Start() {} }
+class Job { public void Execute() {} public static Job Create() => new Job(); public void Complete() {} }`,
+	}
+	for _, name := range []string{"Start", "Job", "Execute", "Create", "Complete"} {
+		checkCallTarget(t, files, "main.cs", name, "service.cs")
+	}
+}
+
+func TestCSharpRootedTypeDoesNotBindToNestedType(t *testing.T) {
+	files := map[string]string{
+		"main.cs": `using Work = global::Job;
+class Program : global::Base {
+	void Run(Work job) {
+		global::Helper.Start();
+		new global::Job();
+		job.Execute();
+		this.RunBase();
+	}
+}`,
+		"other.cs": `namespace Api;
+class Helper { public static void Start() {} }
+class Job { public Job() {} public void Execute() {} }
+class Base { public void RunBase() {} }`,
+	}
+	for _, name := range []string{"Start", "Job", "Execute"} {
+		checkCallTarget(t, files, "main.cs", name, "")
+	}
+	files["service.cs"] = `class Helper { public static void Start() {} }
+class Job { public Job() {} public void Execute() {} }
+class Base { public void RunBase() {} }`
+	for _, name := range []string{"Start", "Job", "Execute", "RunBase"} {
+		checkCallTarget(t, files, "main.cs", name, "service.cs")
 	}
 }

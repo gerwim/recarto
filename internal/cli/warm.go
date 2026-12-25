@@ -47,7 +47,7 @@ func warmRepo(ctx context.Context, rc *app.RepoContext) error {
 	// The token is read under the index lock: a git call that hangs there keeps
 	// the lock, so later runs leave this worktree instead of hanging in it too.
 	err := rc.Graph.ReconcileIfIdle(ctx, wt, graph.NewSource(wt),
-		func(attempt string) string { return graph.WorktreeToken(wt, attempt) })
+		func(attempt string) string { return graph.WorktreeToken(ctx, wt, attempt) })
 	if errors.Is(err, graph.ErrIndexing) {
 		// The process indexing this worktree finishes it, and the next
 		// session start caches its map.
@@ -72,9 +72,17 @@ func warmOnly(ctx context.Context, a *app.App, wt string) error {
 	return fmt.Errorf("warm: %s is not a served worktree", wt)
 }
 
-// runWarm is the `recarto warm [--only=<wt> | --skip=<wt>… --if-code=<wt>… --session=<id>]` command.
-func runWarm(ctx context.Context, a *app.App, _ io.Writer, args []string) error {
+type warmFlags struct {
+	only    string
+	session string
+	end     string
+	skip    []string
+	ifCode  []string
+}
+
+func parseWarmFlags(w io.Writer, args []string) (wf warmFlags, helped bool, err error) {
 	fs := flag.NewFlagSet("warm", flag.ContinueOnError)
+	fs.SetOutput(w)
 	only := fs.String("only", "", "index only this served worktree, without the sweep")
 	session := fs.String("session", "", "record this conversation's missing sessions in the repos it serves")
 	end := fs.String("end-session", "", "write the session ends a Stop of this conversation left pending, and nothing else")
@@ -87,8 +95,9 @@ func runWarm(ctx context.Context, a *app.App, _ io.Writer, args []string) error 
 		ifCode = append(ifCode, s)
 		return nil
 	})
-	if helped, err := parseFlags(fs, args); helped || err != nil {
-		return err
+	helped, err = parseFlags(fs, args)
+	if helped || err != nil {
+		return warmFlags{}, helped, err
 	}
 	if *end != "" {
 		combined := false
@@ -98,19 +107,37 @@ func runWarm(ctx context.Context, a *app.App, _ io.Writer, args []string) error 
 			}
 		})
 		if combined {
-			return errors.New("warm: --end-session cannot be combined with --only, --skip, --if-code or --session")
+			return warmFlags{}, false, errors.New("warm: --end-session cannot be combined with --only, --skip, --if-code or --session")
 		}
-		ctx, cancel := context.WithTimeout(ctx, agents.WarmLimit+agents.EndRunGrace)
-		defer cancel()
-		return agents.EndRosterSessions(ctx, a, *end)
 	}
 	if *only != "" && (len(skip) > 0 || len(ifCode) > 0 || *session != "") {
-		return errors.New("warm: --only cannot be combined with --skip, --if-code or --session")
+		return warmFlags{}, false, errors.New("warm: --only cannot be combined with --skip, --if-code or --session")
 	}
-	if *only != "" {
-		return warmOnly(ctx, a, *only)
+	return warmFlags{
+		only:    *only,
+		session: *session,
+		end:     *end,
+		skip:    skip,
+		ifCode:  ifCode,
+	}, false, nil
+}
+
+// runWarm is the `recarto warm [--only=<wt> | --skip=<wt>… --if-code=<wt>… --session=<id>]` command.
+func runWarm(ctx context.Context, a *app.App, w io.Writer, args []string) error {
+	wf, helped, err := parseWarmFlags(w, args)
+	if helped || err != nil {
+		return err
 	}
-	for _, wt := range ifCode {
+	if wf.end != "" {
+		ctx, cancel := context.WithTimeout(ctx, agents.WarmLimit+agents.EndRunGrace)
+		defer cancel()
+		return agents.EndRosterSessions(ctx, a, wf.end)
+	}
+	if wf.only != "" {
+		return warmOnly(ctx, a, wf.only)
+	}
+	skip := wf.skip
+	for _, wt := range wf.ifCode {
 		for _, rc := range a.AllRepos() {
 			if rc.Git.Worktree != wt {
 				continue
@@ -125,10 +152,10 @@ func runWarm(ctx context.Context, a *app.App, _ io.Writer, args []string) error 
 	// its row is written, which must not hold up the index.
 	var sessionErr error
 	var wg sync.WaitGroup
-	if *session != "" {
-		wg.Go(func() { sessionErr = agents.RecordRosterSessions(ctx, a, *session) })
+	if wf.session != "" {
+		wg.Go(func() { sessionErr = agents.RecordRosterSessions(ctx, a, wf.session) })
 	}
-	err := Warm(ctx, a, skip)
+	err = Warm(ctx, a, skip)
 	wg.Wait()
 	return errors.Join(err, sessionErr)
 }

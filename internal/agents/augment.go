@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path"
@@ -13,6 +14,7 @@ import (
 	"github.com/gerwim/recarto/internal/features"
 	"github.com/gerwim/recarto/internal/graph"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // extGlobRE matches a wildcard basename ending in a file extension, e.g. "*.cs",
@@ -89,26 +91,12 @@ func searchIdentifiers(pattern string) []string {
 			continue
 		}
 		w = strings.Trim(w, ".")
-		if w == "" || slices.Contains(out, w) || !isIdentChain(w) {
+		if w == "" || slices.Contains(out, w) || !terms.IdentifierChain(w) {
 			continue
 		}
 		out = append(out, w)
 	}
 	return out
-}
-
-// isIdentChain reports whether w is one identifier or a dotted chain of them
-// with at least one letter: "404", "v2..x" and a bare "_" are not.
-func isIdentChain(w string) bool {
-	for seg := range strings.SplitSeq(w, ".") {
-		if seg == "" {
-			return false
-		}
-		if r := []rune(seg)[0]; !unicode.IsLetter(r) && r != '_' {
-			return false
-		}
-	}
-	return strings.IndexFunc(w, unicode.IsLetter) >= 0
 }
 
 // looksLikeFileGlob reports whether a pattern is a filename/path glob rather than
@@ -273,6 +261,13 @@ func hintPatterns(ctx context.Context, a *app.App, scope, key string, patterns [
 	return pending, names, nil
 }
 
+func sortHintHits(hits []hintHit) {
+	// Stable, so within a tier the primary repo (first in repos) leads.
+	slices.SortStableFunc(hits, func(x, y hintHit) int {
+		return cmp.Or(cmp.Compare(y.r.Score, x.r.Score), graph.ValueTier(x.r)-graph.ValueTier(y.r))
+	})
+}
+
 // hintSymbols renders the symbol section (header, lines, footer) for the
 // symbols named, within hintMax. It returns the section, the listed symbols
 // and the section's byte length.
@@ -287,12 +282,11 @@ func hintSymbols(ctx context.Context, a *app.App, repos []*app.RepoContext, name
 			hits = append(hits, hintHit{rc, r})
 		}
 	}
-	// Stable, so within a tier the primary repo (first in repos) leads.
-	slices.SortStableFunc(hits, func(x, y hintHit) int { return graph.ValueTier(x.r) - graph.ValueTier(y.r) })
+	sortHintHits(hits)
 
 	const header = "Recarto: symbols named in your search:"
 	footer := ""
-	if toolFeatures(a).On(features.GraphTools) {
+	if toolFeatures(ctx, a).On(features.GraphTools) {
 		footer = "\nUse the recarto MCP tool `get_code_snippet` to read one symbol instead of the whole file."
 	}
 	size := len(header) + len(footer)
@@ -323,7 +317,7 @@ func hintSymbols(ctx context.Context, a *app.App, repos []*app.RepoContext, name
 // size leaves of hintMax, and claims each printed bug in scope's ledger.
 func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoContext, listed []hintHit, size int) (string, error) {
 	header := "\nKnown bugs in this code"
-	if toolFeatures(a).On(features.MemoryTools) {
+	if f := toolFeatures(ctx, a); f.On(features.MemoryTools) && f.On(fullCatalogue) {
 		header += " (recarto MCP tool `search_bugs` for detail)"
 	}
 	header += ":"

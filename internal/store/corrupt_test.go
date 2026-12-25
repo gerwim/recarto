@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	sqlitedrv "modernc.org/sqlite"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func TestIsCorruptClassifiesMessages(t *testing.T) {
@@ -59,7 +61,7 @@ func TestIsCorruptUsesDriverCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer storetest.Close(t, db)
 	err = db.Ping()
 	if err == nil {
 		t.Fatal("expected opening a non-database file to fail")
@@ -81,7 +83,7 @@ func TestIsCorruptUsesDriverCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 	werr := st.WriteTx(ctx, func(c Conn) error {
 		_, err := c.ExecContext(ctx,

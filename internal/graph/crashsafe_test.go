@@ -52,6 +52,7 @@ func TestResolveEmitsSubPhaseLabels(t *testing.T) {
 		t.Fatalf("missing base label; saw %v", rec.phases)
 	}
 	for _, want := range []string{
+		"resolving references (1/8: module calls)",
 		"resolving references (2/8: typed receivers)",
 		"resolving references (4/8: name fallback)",
 		"resolving references (6/8: picking best targets)",
@@ -238,14 +239,18 @@ func TestReconcileIfStaleForce(t *testing.T) {
 // checkpoint, so without a final checkpoint every completed index leaves all
 // of that sitting in the WAL (821MB observed in production).
 func TestReconcileTruncatesWALAfterMutation(t *testing.T) {
-	e := newTestEngine(t)
-	src := crossFileCallSource()
-	if err := e.ReconcileIfStale(context.Background(), "/wt", src, "tok-1"); err != nil {
-		t.Fatal(err)
-	}
-	wal := e.st.Path() + "-wal"
-	if info, err := os.Stat(wal); err == nil && info.Size() != 0 {
-		t.Fatalf("WAL is %d bytes after reconcile, want 0 (truncated)", info.Size())
+	for _, token := range []string{"tok-1", ""} {
+		e := newTestEngine(t)
+		src := crossFileCallSource()
+		if err := e.ReconcileIfStale(t.Context(), "/wt", src, token); err != nil {
+			t.Fatal(err)
+		}
+		wal := e.st.Path() + "-wal"
+		if info, err := os.Stat(wal); err == nil && info.Size() != 0 {
+			t.Errorf("token %q: WAL is %d bytes after reconcile, want 0 (truncated)", token, info.Size())
+		} else if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -276,5 +281,55 @@ func TestMtimeOnlySweepDoesNotResolve(t *testing.T) {
 	}
 	if rec.saw("resolving references") {
 		t.Fatal("mtime-only sweep triggered a full resolve: pending marker too eager")
+	}
+}
+
+// A post-edit hook commits the file graph before resolving its links. Fail
+// precisely between those commits, then retry with the same token and stats.
+func TestFailedHookResolutionIsRecovered(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	src := crossFileCallSource()
+	const wt, token = "/wt", "unchanged"
+	if err := e.ReconcileIfStale(ctx, wt, src, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.DB.Exec(`CREATE TRIGGER fail_resolution BEFORE INSERT ON edge_candidates
+BEGIN SELECT RAISE(FAIL, 'interrupted resolve'); END`); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(path string) error {
+		b := []byte(src.files[path])
+		return e.ReindexFileIncremental(ctx, wt, path, b, int64(len(b)), int64(len(b)))
+	}
+	if err := edit("a.go"); err == nil || !strings.Contains(err.Error(), "interrupted resolve") {
+		t.Fatalf("expected the hook to reach the failing candidate insert, got %v", err)
+	}
+	if n := resolvedCallEdges(t, e, wt); n != 0 {
+		t.Fatalf("expected a committed file with unresolved calls, got %d resolved", n)
+	}
+	if e.graphFresh(ctx, wt, token) {
+		t.Error("failed hook left a graph marked fresh")
+	}
+	if _, err := e.st.DB.Exec("DROP TRIGGER fail_resolution"); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit("b.go"); err != nil {
+		t.Fatal(err)
+	}
+	if e.graphFresh(ctx, wt, token) {
+		t.Error("a different successful hook hid the unfinished resolve")
+	}
+	if err := e.ReconcileIfStale(ctx, wt, src, token); err != nil {
+		t.Fatal(err)
+	}
+	if n := resolvedCallEdges(t, e, wt); n != 1 || !e.graphFresh(ctx, wt, token) {
+		t.Fatalf("next refresh did not recover: %d calls resolved", n)
+	}
+	if err := edit("a.go"); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := readIndexState(ctx, e.st.DB, wt); err != nil || !s.finished() || !strings.HasPrefix(s.token, "changed:") {
+		t.Errorf("successful hook left unfinished index state: %+v, %v", s, err)
 	}
 }

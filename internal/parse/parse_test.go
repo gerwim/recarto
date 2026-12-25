@@ -413,3 +413,27 @@ func TestParseJavaScriptInheritance(t *testing.T) {
 		t.Errorf("js extends = %v, want Base", edgesOfKind(res.Edges, "extends"))
 	}
 }
+
+func TestTemplateSurvivesUnexpandedHeaderMacro(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	const header = "#define SDK_API\nSDK_API void init();\n" +
+		"template <typename T> T clamp(T x) { return x; }\n"
+	got, err := r.ParseFile("c", "range.h", []byte(header))
+	if err != nil || got.Language != "cpp" {
+		t.Fatalf("header parsed as %s, error %v", got.Language, err)
+	}
+	for _, sym := range got.Symbols {
+		if sym.Name != "clamp" {
+			continue
+		}
+		if sym.Kind != "function" || sym.NameLine != 3 || header[sym.StartByte:sym.EndByte] != "template <typename T> T clamp(T x) { return x; }" {
+			t.Fatalf("wrong definition: %+v", sym)
+		}
+		return
+	}
+	t.Fatal("missing template function")
+}

@@ -78,7 +78,7 @@ const memoryHeader = "Recarto memory for this repo/branch:\n"
 // titles-only recent-bugs tier — followed by the
 // record nudge.
 //
-// It also returns the IDs of the memories it actually rendered (full or title-only,
+// It also returns the fields and IDs it rendered (full or title-only,
 // excluding any dropped under budget pressure). The caller marks those as surfaced
 // so the just-in-time read/edit hooks do not re-inject a guardrail/bug/todo already
 // sitting in this block — duplicate context is pure token waste. A memory dropped
@@ -92,19 +92,20 @@ const memoryHeader = "Recarto memory for this repo/branch:\n"
 // tools f turns off is left out.
 func formatSessionContext(header, reposLine string, results []memory.RecallResult, wsName string, wsResults []memory.RecallResult,
 	arch graph.Architecture, mapLine string, bugs []*memory.Record,
-	deltas []graph.Delta, deltaTotal int, deltaBaselineMs int64, repoBudget, wsBudget int, f features.Set) (string, []string) {
+	deltas []graph.Delta, deltaTotal int, deltaBaselineMs int64, repoBudget, wsBudget int, f features.Set) (string, sessionPage) {
 	var b strings.Builder
 	memories := f.On(features.SessionMemories)
 	memoryTools := f.On(features.MemoryTools)
+	fullMemoryTools := memoryTools && f.On(fullCatalogue)
 	if memories {
 		b.WriteString(header)
 	}
-	mem, emitted := formatMemories(results, bugs, repoBudget, memoryTools)
+	mem, emitted := formatMemories(results, bugs, repoBudget, fullMemoryTools)
 	b.WriteString(mem)
 	if len(results) == 0 && len(bugs) == 0 && memories {
 		b.WriteString("(no prior memories yet)\n")
 	}
-	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
+	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, fullMemoryTools)
 	b.WriteString(ws)
 	emitted = append(emitted, wsEmitted...)
 
@@ -132,7 +133,7 @@ func formatSessionContext(header, reposLine string, results []memory.RecallResul
 		}
 	}
 
-	if tier := formatDeltaTier(deltas, deltaTotal, deltaBaselineMs, f.On(features.GraphTools)); tier != "" {
+	if tier := formatDeltaTier(deltas, deltaTotal, deltaBaselineMs, f.On(features.GraphTools) && f.On(fullCatalogue)); tier != "" {
 		b.WriteString(tier)
 	}
 
@@ -154,8 +155,8 @@ func alsoServing(names []string) string {
 
 // formatResumeContext renders the memory tiers alone, for a resumed conversation:
 // the repo memories under header, then the workspace tier. It returns the
-// IDs it rendered, and "" when there are none.
-func formatResumeContext(header string, results []memory.RecallResult, wsName string, wsResults []memory.RecallResult, repoBudget, wsBudget int, memoryTools bool) (string, []string) {
+// displays it rendered, and "" when there are none.
+func formatResumeContext(header string, results []memory.RecallResult, wsName string, wsResults []memory.RecallResult, repoBudget, wsBudget int, memoryTools bool) (string, sessionPage) {
 	var b strings.Builder
 	mem, emitted := formatMemories(results, nil, repoBudget, memoryTools)
 	if mem != "" {
@@ -308,16 +309,11 @@ func assembleGroupedMemories(groups [3]strings.Builder, memoryTools bool) string
 }
 
 // formatMemories renders the repo memory entries and recent bugs within budget
-// and returns the IDs of those it rendered.
-func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget int, memoryTools bool) (string, []string) {
+// and returns the actual displays for accounting.
+func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget int, memoryTools bool) (string, sessionPage) {
 	var groups [3]strings.Builder
 	var paid [3]bool
-	var emitted []string
-	markEmitted := func(r memory.RecallResult) {
-		if r.Record != nil && r.Record.ID != "" {
-			emitted = append(emitted, r.Record.ID)
-		}
-	}
+	var emitted sessionPage
 
 	budgetCap := budget - cerebrumReserve
 	if budgetCap < 0 {
@@ -341,12 +337,13 @@ func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget
 			groups[g].WriteString(pinLine)
 			paid[g] = true
 			used += hc + ledger.EstimateTokensCeil(pinLine)
-			markEmitted(r)
+			emitted.add(0, r.Record, title, r.Record.Body)
 			continue
 		}
 		// Gate on the RAW body cost so a large-bodied memory degrades to title-only,
 		// but emit (and account) the trimmed one-line display.
-		fullDisplay := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, trimOneLine(r.Record.Body)) + caveatLine
+		body := trimOneLine(r.Record.Body)
+		fullDisplay := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, body) + caveatLine
 		fullCost := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, r.Record.Body) + caveatLine
 		titleOnly := fmt.Sprintf("- [%s] %s%s\n", r.Record.Kind, tag, title) + caveatLine
 		switch {
@@ -354,12 +351,12 @@ func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget
 			groups[g].WriteString(fullDisplay)
 			paid[g] = true
 			used += hc + ledger.EstimateTokensCeil(fullDisplay)
-			markEmitted(r)
+			emitted.add(0, r.Record, title, body)
 		case used+hc+ledger.EstimateTokensCeil(titleOnly) <= budgetCap:
 			groups[g].WriteString(titleOnly)
 			paid[g] = true
 			used += hc + ledger.EstimateTokensCeil(titleOnly)
-			markEmitted(r)
+			emitted.add(0, r.Record, title, "")
 		}
 	}
 
@@ -367,7 +364,8 @@ func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget
 		var bugLines strings.Builder
 		bugHeadPaid := false
 		for _, r := range bugs {
-			line := fmt.Sprintf("- %s%s\n", shortIDTag(r.ID), noteTitle(r))
+			title := noteTitle(r)
+			line := fmt.Sprintf("- %s%s\n", shortIDTag(r.ID), title)
 			need := ledger.EstimateTokensCeil(line)
 			if !bugHeadPaid {
 				need += ledger.EstimateTokensCeil(recentBugsHeader(memoryTools))
@@ -382,9 +380,7 @@ func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget
 			used += need
 			bugHeadPaid = true
 			paid[groupPrior] = true
-			if r.ID != "" {
-				emitted = append(emitted, r.ID)
-			}
+			emitted.add(0, r, title, "")
 		}
 		if bugLines.Len() > 0 {
 			groups[groupPrior].WriteString(recentBugsHeader(memoryTools))
@@ -396,20 +392,15 @@ func formatMemories(results []memory.RecallResult, bugs []*memory.Record, budget
 }
 
 // formatWorkspaceMemories renders the cross-repo workspace tier within wsBudget
-// and returns the IDs it rendered.
-func formatWorkspaceMemories(name string, rs []memory.RecallResult, wsBudget int, memoryTools bool) (string, []string) {
+// and returns the actual displays for accounting.
+func formatWorkspaceMemories(name string, rs []memory.RecallResult, wsBudget int, memoryTools bool) (string, sessionPage) {
 	if len(rs) == 0 {
 		return "", nil
 	}
 	tierHeader := fmt.Sprintf("\nWorkspace memory (%s, shared across repos):\n", name)
 	var groups [3]strings.Builder
 	var paid [3]bool
-	var emitted []string
-	markEmitted := func(r memory.RecallResult) {
-		if r.Record != nil && r.Record.ID != "" {
-			emitted = append(emitted, r.Record.ID)
-		}
-	}
+	var emitted sessionPage
 
 	used := 0
 	tierPaid := false
@@ -443,11 +434,12 @@ func formatWorkspaceMemories(name string, rs []memory.RecallResult, wsBudget int
 				paid[g] = true
 				used += tierCost + hc + pinTokens
 				pinsUsed += pinTokens
-				markEmitted(r)
+				emitted.add(srcWorkspace, r.Record, title, r.Record.Body)
 			}
 			continue
 		}
-		fullDisplay := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, trimOneLine(r.Record.Body)) + caveatLine
+		body := trimOneLine(r.Record.Body)
+		fullDisplay := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, body) + caveatLine
 		fullCost := fmt.Sprintf("- [%s] %s%s\n  %s\n", r.Record.Kind, tag, title, r.Record.Body) + caveatLine
 		titleOnly := fmt.Sprintf("- [%s] %s%s\n", r.Record.Kind, tag, title) + caveatLine
 		switch {
@@ -456,13 +448,13 @@ func formatWorkspaceMemories(name string, rs []memory.RecallResult, wsBudget int
 			tierPaid = true
 			paid[g] = true
 			used += tierCost + hc + ledger.EstimateTokensCeil(fullDisplay)
-			markEmitted(r)
+			emitted.add(srcWorkspace, r.Record, title, body)
 		case used+tierCost+hc+ledger.EstimateTokensCeil(titleOnly) <= wsBudget:
 			groups[g].WriteString(titleOnly)
 			tierPaid = true
 			paid[g] = true
 			used += tierCost + hc + ledger.EstimateTokensCeil(titleOnly)
-			markEmitted(r)
+			emitted.add(srcWorkspace, r.Record, title, "")
 		}
 	}
 	if len(emitted) == 0 {

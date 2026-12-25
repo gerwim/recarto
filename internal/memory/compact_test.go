@@ -59,7 +59,7 @@ func TestGCSupersededDeletesRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n, err := e.gcSuperseded(ctx, false)
+	n, err := gcSupersededTest(ctx, e, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,13 +67,17 @@ func TestGCSupersededDeletesRows(t *testing.T) {
 		t.Errorf("gc'd %d superseded rows, want 1", n)
 	}
 	var remaining int
-	e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='superseded'`).Scan(&remaining)
+	if err := e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='superseded'`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
 	if remaining != 0 {
 		t.Errorf("%d superseded rows remain after GC", remaining)
 	}
 	// The superseding (active) row survives.
 	var active int
-	e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='active'`).Scan(&active)
+	if err := e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='active'`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
 	if active != 1 {
 		t.Errorf("active rows = %d, want 1", active)
 	}
@@ -90,12 +94,14 @@ func TestGCSupersededDryRunCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n, err := e.gcSuperseded(ctx, true) // dry-run
+	n, err := gcSupersededTest(ctx, e, true) // dry-run
 	if err != nil || n != 1 {
 		t.Fatalf("dry-run count = %d (err %v), want 1", n, err)
 	}
 	var remaining int
-	e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='superseded'`).Scan(&remaining)
+	if err := e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='superseded'`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
 	if remaining != 1 {
 		t.Errorf("dry-run must not delete; remaining superseded = %d, want 1", remaining)
 	}
@@ -109,7 +115,7 @@ func insertActive(t *testing.T, e *Engine, kind Kind, body string, lastUsedEpoch
 	ctx := context.Background()
 	id := ids.New()
 	nm := NewMemory{Kind: kind, Body: body}
-	st := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	st := nm.searchText()
 	set := shingleSet(nm.Body)
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		if err := e.insert(ctx, c, id, nm, st, simHash64(set), bandHashes(minHashSignature(set)), 1, nil); err != nil {
@@ -138,7 +144,7 @@ func TestEvictQuietRepoInvariant(t *testing.T) {
 	ctx := context.Background()
 	id := insertActive(t, e, KindLearning, "a small but still-true fact", 1)
 	// Epoch advanced far into the future, but the store is tiny.
-	archived, _, _, err := e.evictToBudget(ctx, 100000, DefaultBudgetTokens, false)
+	archived, _, _, err := evictTest(ctx, e, 100000, DefaultBudgetTokens, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +166,7 @@ func TestEvictArchivesLowestScoredFirst(t *testing.T) {
 	rowTok := ledger.EstimateTokens(body + " one")               // each row ~ same size
 	budget := 2*rowTok + 1                                       // fits exactly two rows
 
-	archived, before, after, err := e.evictToBudget(ctx, 100, budget, false)
+	archived, before, after, err := evictTest(ctx, e, 100, budget, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +187,7 @@ func TestEvictExemptKindsNeverArchived(t *testing.T) {
 	dec := insertActive(t, e, KindDecision, "a durable architectural decision record", 1)
 	bug := insertActive(t, e, KindBug, "a fix we never want to lose from history", 1)
 	// Force eviction pressure with a tiny budget.
-	if _, _, _, err := e.evictToBudget(ctx, 100, 1, false); err != nil {
+	if _, _, _, err := evictTest(ctx, e, 100, 1, false); err != nil {
 		t.Fatal(err)
 	}
 	if statusOf(t, e, dec) != "active" || statusOf(t, e, bug) != "active" {
@@ -205,7 +211,7 @@ func TestEvictSkipsPinned(t *testing.T) {
 	unpinned := insertActive(t, e, KindLearning, "an unpinned learning that may be evicted away", 1)
 
 	// Tiny budget => eviction pressure on both rows.
-	if _, _, _, err := e.evictToBudget(ctx, 100, 1, false); err != nil {
+	if _, _, _, err := evictTest(ctx, e, 100, 1, false); err != nil {
 		t.Fatal(err)
 	}
 	if statusOf(t, e, pinned) != "active" {
@@ -220,10 +226,10 @@ func TestEvictRemovesFromFTS(t *testing.T) {
 	e := newTestEngine(t, clock.NewFake(time.UnixMilli(14_300_000)))
 	ctx := context.Background()
 	insertActive(t, e, KindLearning, "uniquetoken about archival removal from index", 1)
-	if _, _, _, err := e.evictToBudget(ctx, 100, 1, false); err != nil {
+	if _, _, _, err := evictTest(ctx, e, 100, 1, false); err != nil {
 		t.Fatal(err)
 	}
-	res, err := e.lex.Search(ctx, "uniquetoken", 10)
+	res, err := e.lex.Search(ctx, "uniquetoken", "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +243,7 @@ func TestEvictDryRunDoesNotArchive(t *testing.T) {
 	ctx := context.Background()
 	id := insertActive(t, e, KindLearning, "an evictable learning under dry-run pressure", 1)
 	// Tiny budget => the row WOULD be archived, but dry-run must not write.
-	archived, _, _, err := e.evictToBudget(ctx, 100, 1, true)
+	archived, _, _, err := evictTest(ctx, e, 100, 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +263,7 @@ func TestDedupSweepMergesNearDuplicates(t *testing.T) {
 	a := insertActive(t, e, KindLearning, "set busy timeout so writers wait instead of erroring", 5)
 	b := insertActive(t, e, KindLearning, "set busy timeout so writers wait instead of erroring", 5)
 
-	merged, err := e.dedupSweep(ctx, false, defaultDedupBuckets)
+	merged, err := sweepTest(ctx, e)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,12 +273,14 @@ func TestDedupSweepMergesNearDuplicates(t *testing.T) {
 	// Exactly one of {a,b} is now superseded; the other is the active canonical
 	// with a bumped reinforcement_count.
 	sa, sb := statusOf(t, e, a), statusOf(t, e, b)
-	if !((sa == "superseded") != (sb == "superseded")) {
+	if (sa == "superseded") == (sb == "superseded") {
 		t.Fatalf("expected exactly one superseded; got a=%s b=%s", sa, sb)
 	}
 	var rc int
-	e.st.DB.QueryRowContext(ctx,
-		`SELECT reinforcement_count FROM memories WHERE status='active'`).Scan(&rc)
+	if err := e.st.DB.QueryRowContext(ctx,
+		`SELECT reinforcement_count FROM memories WHERE status='active'`).Scan(&rc); err != nil {
+		t.Fatal(err)
+	}
 	if rc < 1 {
 		t.Errorf("canonical reinforcement_count = %d, want >= 1", rc)
 	}
@@ -284,7 +292,7 @@ func TestDedupSweepRespectsKind(t *testing.T) {
 	a := insertActive(t, e, KindLearning, "identical body across two different kinds here", 5)
 	b := insertActive(t, e, KindPreference, "identical body across two different kinds here", 5)
 
-	merged, err := e.dedupSweep(ctx, false, defaultDedupBuckets)
+	merged, err := sweepTest(ctx, e)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +362,9 @@ func TestCompactDryRunDoesNotWrite(t *testing.T) {
 		t.Errorf("dry-run advanced the epoch %d -> %d", before, after)
 	}
 	var superseded int
-	e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='superseded'`).Scan(&superseded)
+	if err := e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE status='superseded'`).Scan(&superseded); err != nil {
+		t.Fatal(err)
+	}
 	if superseded != 1 {
 		t.Error("dry-run must not delete superseded rows")
 	}
@@ -372,23 +382,25 @@ func TestArchiveGCRespectsGrace(t *testing.T) {
 	}
 
 	// At epoch within grace: not collected.
-	n, err := e.gcArchived(ctx, 1+archiveGraceEpochs-1, false)
+	n, err := gcArchivedTest(ctx, e, 1+archiveGraceEpochs-1)
 	if err != nil || n != 0 {
 		t.Fatalf("within grace gc'd %d (err %v), want 0", n, err)
 	}
 	// At the exact grace boundary (delta == archiveGraceEpochs): the strict `>`
 	// means the row survives. This pins the boundary semantics.
-	n, err = e.gcArchived(ctx, 1+archiveGraceEpochs, false)
+	n, err = gcArchivedTest(ctx, e, 1+archiveGraceEpochs)
 	if err != nil || n != 0 {
 		t.Fatalf("at grace boundary gc'd %d (err %v), want 0", n, err)
 	}
 	// At epoch past grace: collected.
-	n, err = e.gcArchived(ctx, 1+archiveGraceEpochs+1, false)
+	n, err = gcArchivedTest(ctx, e, 1+archiveGraceEpochs+1)
 	if err != nil || n != 1 {
 		t.Fatalf("past grace gc'd %d (err %v), want 1", n, err)
 	}
 	var total int
-	e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE id=?`, id).Scan(&total)
+	if err := e.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM memories WHERE id=?`, id).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
 	if total != 0 {
 		t.Error("archived row past grace should be hard-deleted")
 	}
@@ -441,7 +453,9 @@ func TestCompactSingleFlightIsConsistent(t *testing.T) {
 		t.Error("at least one concurrent pass should have run")
 	}
 	var integrity string
-	e.st.DB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity)
+	if err := e.st.DB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatal(err)
+	}
 	if integrity != "ok" {
 		t.Errorf("integrity_check = %q", integrity)
 	}
@@ -479,17 +493,17 @@ func TestStampRecalledPassiveAndNoisyHygiene(t *testing.T) {
 	}
 
 	// Baseline recall (SessionStart) does not refresh last_used_epoch for either.
-	if err := e.stampRecalled(ctx, []RecallResult{
+	if err := e.NoteDisplayed(ctx, SessionDisplay, fullDisplays([]RecallResult{
 		{Record: &Record{ID: noisyID}},
 		{Record: &Record{ID: cleanID}},
-	}, false); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 	// Non-baseline recall refreshes cleanID, but NOT unverified noisyID.
-	if err := e.stampRecalled(ctx, []RecallResult{
+	if err := e.NoteDisplayed(ctx, LookupDisplay, fullDisplays([]RecallResult{
 		{Record: &Record{ID: noisyID}},
 		{Record: &Record{ID: cleanID}},
-	}, true); err != nil {
+	})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -509,7 +523,53 @@ func TestStampRecalledPassiveAndNoisyHygiene(t *testing.T) {
 	}
 }
 
-func TestEvictToBudgetPenalizesNoisyAndHighImpression(t *testing.T) {
+func TestPassiveDisplaysLeaveRankingAndEvictionUnchanged(t *testing.T) {
+	ctx := t.Context()
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(10_000_000)))
+	add := func(body string, confidence float64) string {
+		t.Helper()
+		id, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Body: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.st.DB.Exec(`UPDATE memories SET confidence=? WHERE id=?`, confidence, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	shown := add("SQLite checkpoint scheduling avoids writer starvation", 1)
+	other := add("Formatting Markdown tables with aligned pipes", 0.75)
+	read := func() RecallResult {
+		t.Helper()
+		rs, err := e.Ranked(ctx, RecallQuery{TaskHint: "SQLite checkpoint", LexicalOnly: true})
+		if err != nil || len(rs) != 1 || rs[0].Record.ID != shown {
+			t.Fatalf("ranking: %+v, %v", rs, err)
+		}
+		return rs[0]
+	}
+	initial := read()
+	for range 25 {
+		if err := e.NoteDisplayed(ctx, SessionDisplay, fullDisplays([]RecallResult{initial})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := read()
+	if current.Record.RecallCount != 25 || current.Score != initial.Score {
+		t.Errorf("count %d, score %g, want 25 and %g", current.Record.RecallCount, current.Score, initial.Score)
+	}
+	live, err := e.LiveTokens(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, err := evictTest(ctx, e, 1, live-1, false); err != nil || n != 1 {
+		t.Fatalf("evicted %d, want one: %v", n, err)
+	}
+	if r, err := e.GetByID(ctx, other); err != nil || r.Status != "archived" {
+		t.Errorf("expected lower-confidence item to be archived: %+v, %v", r, err)
+	}
+}
+
+func TestEvictToBudgetPenalizesExplicitNoise(t *testing.T) {
 	ctx := context.Background()
 	clk := clock.NewFake(time.UnixMilli(10_000_000))
 	e := newTestEngine(t, clk)
@@ -538,7 +598,7 @@ func TestEvictToBudgetPenalizesNoisyAndHighImpression(t *testing.T) {
 	}
 
 	// Under large budget: evicts nothing.
-	archived, _, _, err := e.evictToBudget(ctx, 1, 10000, false)
+	archived, _, _, err := evictTest(ctx, e, 1, 10000, false)
 	if err != nil || archived != 0 {
 		t.Fatalf("under budget archived=%d err=%v, want 0", archived, err)
 	}
@@ -548,7 +608,7 @@ func TestEvictToBudgetPenalizesNoisyAndHighImpression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	archived, _, _, err = e.evictToBudget(ctx, 1, live-1, false)
+	archived, _, _, err = evictTest(ctx, e, 1, live-1, false)
 	if err != nil || archived != 1 {
 		t.Fatalf("over budget archived=%d err=%v, want 1", archived, err)
 	}
@@ -557,4 +617,71 @@ func TestEvictToBudgetPenalizesNoisyAndHighImpression(t *testing.T) {
 	if verRec.Status != "active" || noisyRec.Status != "archived" {
 		t.Fatalf("ver=%s noisy=%s, want active/archived", verRec.Status, noisyRec.Status)
 	}
+}
+
+func TestLiveTokensMatchesRecallForNonASCIIContent(t *testing.T) {
+	e := newTestEngine(t, clock.Real{})
+	ctx := t.Context()
+	var want int
+	for i, rec := range []Record{{Title: "日本語", Body: "reporting \x00 problems 🙂"}, {Body: "Résumé du rapport"}, {}} {
+		if _, err := e.st.DB.Exec(`INSERT INTO memories(id,title,kind,body,created_at,updated_at)
+       VALUES(?,?,'learning',?,1,1)`, i, rec.Title, rec.Body); err != nil {
+			t.Fatal(err)
+		}
+		expected := ledger.EstimateTokens(rec.Title + " " + rec.Body)
+		if rec.estimatedTokens() != expected {
+			t.Fatalf("bytes %d, text %d", rec.estimatedTokens(), expected)
+		}
+		want += expected
+	}
+	if n, err := e.LiveTokens(ctx); err != nil || n != want {
+		t.Fatalf("got %d tokens, want %d: %v", n, want, err)
+	}
+}
+
+func sweepTest(ctx context.Context, e *Engine) (int, error) {
+	r, err := e.Compact(ctx, CompactOptions{Force: true})
+	return r.Deduped, err
+}
+
+func gcSupersededTest(ctx context.Context, e *Engine, dry bool) (int, error) {
+	r, err := e.Compact(ctx, CompactOptions{Force: true, DryRun: dry})
+	return r.SupersededGCd, err
+}
+
+// Exercise one budget step in isolation. Some fixtures intentionally use
+// similar bodies so that every row has the same token cost.
+func evictTest(ctx context.Context, e *Engine, epoch int64, budget int, dry bool) (archived, before, after int, err error) {
+	now := e.clk.Now().UnixMilli()
+	run := e.st.WriteTx
+	if dry {
+		run = e.st.ReadTx
+	}
+	err = run(ctx, func(c store.Conn) error {
+		active, err := loadActive(ctx, c, false)
+		if err != nil {
+			return err
+		}
+		before = active.tokens()
+		ids, n := active.evictions(epoch, now, budget)
+		archived, after = len(ids), n
+		if dry {
+			return nil
+		}
+		return e.archiveRows(ctx, c, ids, epoch, now)
+	})
+	return
+}
+
+func gcArchivedTest(ctx context.Context, e *Engine, epoch int64) (int, error) {
+	n := 0
+	err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		old, err := collectGarbage(ctx, c, epoch, false)
+		if err != nil {
+			return err
+		}
+		n = len(old.archived)
+		return e.deleteMemoryRows(ctx, c, old.archived)
+	})
+	return n, err
 }

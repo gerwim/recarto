@@ -34,6 +34,10 @@ type cachedIdentity struct {
 	At      int64 // unix ms
 }
 
+func gitOverrides() bool {
+	return os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" || os.Getenv("GIT_COMMON_DIR") != ""
+}
+
 // ResolveCached is Resolve(r, dir) remembered across processes under cacheDir.
 // Resolve costs four git spawns (one walks the whole history for the root
 // commit) — the bulk of every short-lived hook's start-up. A recorded identity
@@ -45,7 +49,7 @@ type cachedIdentity struct {
 // fault falls back to Resolve.
 func ResolveCached(cacheDir string, r Runner, dir string) (Context, error) {
 	dir = filepath.Clean(dir)
-	if cacheDir == "" || os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" || os.Getenv("GIT_COMMON_DIR") != "" {
+	if cacheDir == "" || gitOverrides() {
 		return Resolve(r, dir)
 	}
 	now, ok := stampOf(dir)

@@ -12,6 +12,10 @@ import (
 	"github.com/gerwim/recarto/internal/store"
 )
 
+func (e *Engine) memoryVectors(ctx context.Context, kind Kind) (map[string][]float32, error) {
+	return e.loadMemoryVectors(ctx, kind, vectorRequest{persist: true})
+}
+
 type countingEmbedder struct {
 	mu    sync.Mutex
 	id    string
@@ -68,6 +72,55 @@ func TestSemanticBackfillPersistsAndReuses(t *testing.T) {
 	}
 	if got := fake.count(); got != 5 {
 		t.Fatalf("Embed calls after warm recall = %d, want 5 (three docs + two queries)", got)
+	}
+
+	// A new engine must be able to read the persisted bytes with no
+	// dependency on the warm engine's in-process snapshot.
+	second := New(e.st, e.led, e.clk)
+	second.SetEmbedder(fake)
+	vecs, err := second.memoryVectors(ctx, "")
+	if err != nil || len(vecs) != 3 || fake.count() != 5 {
+		t.Fatalf("restart: vectors=%d calls=%d, %v", len(vecs), fake.count(), err)
+	}
+	for id, vec := range vecs {
+		if len(vec) != 2 || vec[0] != 1 || vec[1] != 0 {
+			t.Errorf("%s reloaded as %v", id, vec)
+		}
+	}
+}
+
+func TestConcurrentVectorReadersAcrossEdits(t *testing.T) {
+	e := newAnchoredStore(t, 30)
+	e.SetEmbedder(&countingEmbedder{id: "local", vec: []float32{1, 0}})
+	ctx := t.Context()
+	var group sync.WaitGroup
+	for range 4 {
+		group.Go(func() {
+			for range 15 {
+				docs, err := e.memoryVectors(ctx, "")
+				if err != nil || len(docs) != 30 || len(docs["rule0001"]) != 2 {
+					t.Errorf("incomplete snapshot: got %d docs, %v", len(docs), err)
+					return
+				}
+			}
+		})
+	}
+	for range 8 {
+		if _, err := e.st.DB.ExecContext(ctx, `UPDATE memories SET body=body||'!' WHERE id='rule0001'`); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	group.Wait()
+	if _, err := e.memoryVectors(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	var revision int64
+	if err := e.st.DB.QueryRowContext(ctx, `SELECT revision FROM memory_vector_state`).Scan(&revision); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.vectors.Load(); got == nil || got.revision != revision {
+		t.Errorf("final reader did not observe revision %d", revision)
 	}
 }
 
@@ -139,6 +192,95 @@ func TestSemanticReembedsChangedMemory(t *testing.T) {
 	}
 	if got := fake.count(); got != 5 {
 		t.Fatalf("Embed calls after one changed memory = %d, want 5 (one doc + one query)", got)
+	}
+}
+
+func TestVectorFreshnessAcrossConnections(t *testing.T) {
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(123)))
+	emb := &countingEmbedder{id: "local", vec: []float32{1, 0}}
+	e.SetEmbedder(emb)
+	ctx := t.Context()
+	other, err := store.Open(e.st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	exec := func(query string) {
+		t.Helper()
+		if _, err := other.DB.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(kind Kind, size, calls int) {
+		t.Helper()
+		vecs, err := e.memoryVectors(ctx, kind)
+		if err != nil || len(vecs) != size || emb.count() != calls {
+			t.Fatalf("vectors for %q: size=%d, embeds=%d, err=%v, want %d/%d", kind, len(vecs), emb.count(), err, size, calls)
+		}
+	}
+
+	check("", 0, 0)
+	exec(`INSERT INTO memories(id,kind,title,body,created_at,updated_at)
+          VALUES ('a','learning','first','one',123,123)`)
+	check("", 1, 1)
+	exec(`UPDATE memories SET recall_count=recall_count+1 WHERE id='a'`)
+	check("", 1, 1)
+	// A sync or another writer can replace text at the same timestamp.
+	exec(`UPDATE memories SET body='two' WHERE id='a'`)
+	check("", 1, 2)
+	exec(`UPDATE memories SET title='second' WHERE id='a'`)
+	check("", 1, 3)
+	if got := emb.calls[2]; got != "second\ntwo" {
+		t.Fatalf("embedded %q", got)
+	}
+	check(KindBug, 0, 3)
+	exec(`UPDATE memories SET kind='bug' WHERE id='a'`)
+	check(KindBug, 1, 3)
+	exec(`UPDATE memories SET status='archived' WHERE id='a'`)
+	check(KindBug, 0, 3)
+	exec(`UPDATE memories SET status='active' WHERE id='a'`)
+	check(KindBug, 1, 3)
+	check("", 1, 3)
+	exec(`DELETE FROM memories WHERE id='a'`)
+	check("", 0, 3)
+}
+
+type editDuringEmbedding struct {
+	Embedder
+	edit func()
+}
+
+func (e editDuringEmbedding) Embed(text string) []float32 {
+	e.edit()
+	return e.Embedder.Embed(text)
+}
+
+func TestVectorWriteCannotResurrectStaleText(t *testing.T) {
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(123)))
+	ctx := t.Context()
+	id, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Title: "Data", Body: "old content"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb := &countingEmbedder{id: "local", vec: []float32{1, 0}}
+	e.SetEmbedder(editDuringEmbedding{Embedder: emb, edit: func() {
+		if _, err := e.st.DB.ExecContext(ctx, `UPDATE memories SET body='fresh content' WHERE id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	if _, err := e.memoryVectors(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := e.st.DB.QueryRowContext(ctx, `SELECT count(*) FROM memory_vectors WHERE memory_id=?`, id).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("a slow embedding replaced a concurrent edit: count=%d, err=%v", count, err)
+	}
+	e.SetEmbedder(emb)
+	if _, err := e.memoryVectors(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if emb.count() != 2 || emb.calls[1] != "Data\nfresh content" {
+		t.Fatalf("calls=%q", emb.calls)
 	}
 }
 

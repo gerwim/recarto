@@ -1,55 +1,77 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 
 	"github.com/gerwim/recarto/internal/app"
+	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/store"
 )
 
-// Status prints repo identity, per-kind active memory counts, and lifetime
-// ledger counters.
+func parseStatusFlags(w io.Writer, args []string) (helped bool, err error) {
+	fs := flag.NewFlagSet("recarto status", flag.ContinueOnError)
+	fs.SetOutput(w)
+	helped, err = parseFlags(fs, args)
+	if helped || err != nil {
+		return helped, err
+	}
+	if fs.NArg() != 0 {
+		return false, fmt.Errorf("usage: recarto status")
+	}
+	return false, nil
+}
+
+// Status renders a single database snapshot. Release the reader before
+// writing to a pipe or terminal that may block indefinitely.
 func Status(ctx context.Context, a *app.App, w io.Writer) error {
-	fmt.Fprintf(w, "repo:     %s (%s)\n", a.Git.RepoName, a.Git.RepoID)
-	fmt.Fprintf(w, "branch:   %s\n", a.Git.Branch)
-	fmt.Fprintf(w, "worktree: %s\n", a.Git.Worktree)
 	fi, err := os.Stat(a.Store.Path())
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "store:    %s (%s)\n", a.Store.Path(), sizeText(fi.Size())); err != nil {
-		return err
-	}
-	wts, err := a.Graph.Worktrees(ctx)
+	var report bytes.Buffer
+	err = a.Store.ReadTx(ctx, func(c store.Conn) error {
+		return writeStatus(ctx, c, a, &report, fi.Size())
+	})
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "graph:    %d worktree(s) indexed\n", len(wts)); err != nil {
+	_, err = report.WriteTo(w)
+	return err
+}
+
+func writeStatus(ctx context.Context, c store.Conn, a *app.App, w *bytes.Buffer, size int64) error {
+	var worktrees int
+	if err := c.QueryRowContext(ctx, `SELECT count(DISTINCT worktree) FROM files`).Scan(&worktrees); err != nil {
+		return err
+	}
+	usage, err := memory.ReadUsage(ctx, c)
+	if err != nil {
+		return err
+	}
+	counters, err := ledger.CountersIn(ctx, c, "lifetime")
+	if err != nil {
 		return err
 	}
 
-	rows, err := a.Store.DB.QueryContext(ctx,
-		`SELECT kind, count(*) FROM memories WHERE status='active' GROUP BY kind ORDER BY kind`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
+	fmt.Fprintf(w, "repo:     %s (%s)\n", a.Git.RepoName, a.Git.RepoID)
+	fmt.Fprintf(w, "branch:   %s\n", a.Git.Branch)
+	fmt.Fprintf(w, "worktree: %s\n", a.Git.Worktree)
+	fmt.Fprintf(w, "store:    %s (%s)\n", a.Store.Path(), sizeText(size))
+	fmt.Fprintf(w, "graph:    %d worktree(s) indexed\n", worktrees)
 	fmt.Fprintln(w, "memories:")
 	total := 0
-	for rows.Next() {
-		var kind string
-		var n int
-		if err := rows.Scan(&kind, &n); err != nil {
-			return err
-		}
+	for _, kind := range slices.Sorted(maps.Keys(usage.Active)) {
+		n := usage.Active[kind]
 		fmt.Fprintf(w, "  %-14s %d\n", kind, n)
 		total += n
-	}
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	fmt.Fprintf(w, "  %-14s %d\n", "total", total)
 
@@ -57,60 +79,30 @@ func Status(ctx context.Context, a *app.App, w io.Writer) error {
 	for _, m := range []string{
 		"memories_recorded", "memories_recalled", "recall_tokens_injected",
 		"recall_misses", "reads", "repeated_reads_blocked",
-		"repeated_augments_blocked", "large_reads_nudged", "graph_index_runs",
+		"repeated_augments_blocked", "large_reads_nudged", "graph_index_runs", "graph_queries",
 	} {
-		v, err := a.Ledger.Get(ctx, "lifetime", m)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "  %-24s %d\n", m, v)
+		fmt.Fprintf(w, "  %-24s %d\n", m, counters[m])
 	}
-
-	// Compaction / decay state.
-	epoch, err := a.Engine.Epoch(ctx)
-	if err != nil {
-		return err
-	}
-	live, err := a.Engine.LiveTokens(ctx)
-	if err != nil {
-		return err
-	}
-	var archived int
-	if err := a.Store.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM memories WHERE status='archived'`).Scan(&archived); err != nil {
-		return err
-	}
+	fmt.Fprintf(w, "  %-24s %d (estimated from snippets vs full files)\n", "graph_tokens_saved", counters["graph_tokens_saved"])
 	fmt.Fprintln(w, "compaction:")
-	fmt.Fprintf(w, "  %-14s %d\n", "epoch", epoch)
-	fmt.Fprintf(w, "  %-14s %d\n", "archived", archived)
-	fmt.Fprintf(w, "  %-14s %d / %d\n", "live tokens", live, memory.DefaultBudgetTokens)
-
+	fmt.Fprintf(w, "  %-14s %d\n", "epoch", usage.Epoch)
+	fmt.Fprintf(w, "  %-14s %d\n", "archived", usage.Archived)
+	fmt.Fprintf(w, "  %-14s %d / %d\n", "live tokens", usage.LiveTokens, memory.DefaultBudgetTokens)
 	fmt.Fprintln(w, "ledger (compaction):")
 	for _, m := range []string{"compactions", "memories_archived", "memories_deduped", "memories_gc"} {
-		v, err := a.Ledger.Get(ctx, "lifetime", m)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "  %-24s %d\n", m, v)
+		fmt.Fprintf(w, "  %-24s %d\n", m, counters[m])
 	}
-
 	fmt.Fprintln(w, "sync:")
 	if a.Sync == nil {
 		fmt.Fprintln(w, "  disabled (set RECARTO_SYNC_URL/RECARTO_SYNC_KEY; repo needs a root commit or RECARTO_SYNC_REPO)")
 		return nil
 	}
 	var cursor string
-	if err := a.Store.DB.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='sync_cursor'`).Scan(&cursor); err != nil {
-		cursor = "0"
-	}
-	var pending int
-	if err := a.Store.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM memory_sync_outbox`).Scan(&pending); err != nil {
-		return err
-	}
-	var pendingTombs int
-	if err := a.Store.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM memory_tombstones WHERE pushed=0`).Scan(&pendingTombs); err != nil {
+	var pending, pendingTombs int
+	if err := c.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT value FROM meta WHERE key='sync_cursor'),'0'),
+		(SELECT count(*) FROM memory_sync_outbox),
+		(SELECT count(*) FROM memory_tombstones WHERE pushed=0)`).Scan(&cursor, &pending, &pendingTombs); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "  %-24s %s\n", "repo key", a.Sync.RepoKeyValue())

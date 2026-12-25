@@ -12,6 +12,7 @@ import (
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // gatedSource blocks List until its gate closes, simulating a long first index
@@ -182,7 +183,7 @@ func BenchmarkGraphFresh(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(b, st)
 	e, err := New(st, ledger.New(st), clock.NewFake(time.UnixMilli(1_700_000_000_000)))
 	if err != nil {
 		b.Fatal(err)

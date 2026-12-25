@@ -34,14 +34,14 @@ func TestSyncImportsOnceThenSkipsUntilChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ins, err := SyncOnSessionStart(ctx, eng, st, dir)
+	ins, err := SyncOnSessionStart(ctx, eng, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ins != 1 {
 		t.Fatalf("first sync should import 1, got %d", ins)
 	}
-	ins, err = SyncOnSessionStart(ctx, eng, st, dir)
+	ins, err = SyncOnSessionStart(ctx, eng, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestSyncImportsOnceThenSkipsUntilChanged(t *testing.T) {
 	), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ins, err = SyncOnSessionStart(ctx, eng, st, dir)
+	ins, err = SyncOnSessionStart(ctx, eng, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestSyncOnSessionStartDoesNotResurrectForgottenMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ins, err := SyncOnSessionStart(ctx, eng, st, dir)
+	ins, err := SyncOnSessionStart(ctx, eng, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestSyncNoFileIsNoop(t *testing.T) {
 		}
 	})
 	eng := memory.New(st, ledger.New(st), clock.Real{})
-	ins, err := SyncOnSessionStart(ctx, eng, st, t.TempDir())
+	ins, err := SyncOnSessionStart(ctx, eng, t.TempDir())
 	if err != nil {
 		t.Fatalf("missing file must not error, got %v", err)
 	}

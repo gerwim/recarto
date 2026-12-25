@@ -1,0 +1,57 @@
+title	body	task
+Payment retries	Keep a stable idempotency key when submitting a charge again after a timeout.	A customer was billed twice after a network failure. How should the next payment attempt work?
+Delayed receipts	Move the receipt email into the outbound event queue. A temporary SMTP error must not roll back checkout.	Why does a mail server outage stop buyers from placing an order?
+Account deletion	The cleanup worker anonymizes personal fields after a thirty day grace period. Retain the invoice totals for audit.	How long can we wait before erasing a former user's details?
+Tenant-scoped cache keys	Include the organization identifier in the Redis prefix to keep customer dashboards isolated.	Fix the cached dashboard showing data from a different company
+Invoice rounding	Use integer minor units and round tax once per line, before calculating the grand total.	Do we apply the sales tax rounding rule to each item or the whole bill?
+Inventory reservation	Reserved stock expires after 15 minutes. Release quantities back to the warehouse when a cart is abandoned.	Why are units still unavailable after a shopper leaves their basket?
+Search result pagination	Use the last product ID as a secondary cursor when several products have the same price.	Scrolling through items sorted by price sometimes skips entries at a page boundary
+Refund currency	Issue refunds in the original purchase denomination. A later exchange rate must not alter the amount.	Which currency do we use when returning money to an international customer?
+Bulk catalog import	Skip malformed CSV rows and collect their row numbers for a downloadable report.	Should one bad record abort a merchant's spreadsheet upload?
+Discount stacking	Only the largest promotion applies when several valid coupons are present.	Can customers combine two promotional codes in one order?
+Database migration rollout	Introduce nullable columns first. Backfill existing rows before enabling a required constraint.	How do we make the new column mandatory without breaking older deployments?
+Slow order lookup	A composite index on account ID and creation time avoids a full table scan on the order history screen.	Why does opening past purchases get slower for long-standing accounts?
+Concurrent job claims	Workers must claim queued tasks with a conditional update before they start processing.	Two consumers picked up the same pending job. What prevents that race?
+Worker shutdown	Stop accepting messages on termination and drain in-flight tasks before closing the connection.	How should the background service handle SIGTERM while processing a message?
+Network retry policy	Use exponential backoff with jitter for transient upstream failures. Respect Retry-After on HTTP 429.	The API throttled our client. How do we decide how long to wait?
+Event ordering	Partition the message stream by aggregate ID so events for one entity remain in sequence.	Can two updates for one object arrive out of order on the queue?
+Nightly report window	Calculate report boundaries in the store's local time zone, including daylight saving changes.	What time zone determines the start of the day in a sales summary?
+Timestamp serialization	Encode timestamps as UTC ISO 8601 strings and include the trailing Z in API responses.	What format should dates have on the wire?
+Build cache invalidation	Hash the dependency lockfile as part of the CI cache key. Reusing an old package directory caused inconsistent builds.	Why does the pipeline keep installing yesterday's dependencies?
+Test database isolation	Give each parallel test worker a separate schema and drop it after the run.	The integration tests pass alone but share rows when the suite runs in parallel
+Release rollback	Keep the previous container digest so a failed deployment can restore the exact image without recompilation.	How can we undo a bad release without building another container?
+Readiness checks	The health endpoint is ready only after the database pool connects and required migrations finish.	When should the load balancer start sending traffic to a new instance?
+Tracing asynchronous work	Copy the request correlation ID into queue headers. Continue the same trace in the background handler.	I need to follow one web request through a worker in the logs
+Log redaction	Mask email addresses and telephone numbers before writing structured application logs.	Which personal data needs to be hidden from log output?
+Browser session expiry	An inactive login expires after an hour. Background polling must not refresh the idle timer.	Why do users stay signed in forever when a tab is left open?
+Password reset mail	Links are single use. Invalidate previous requests when sending a replacement reset message.	Should an old recovery link still work after someone requests another one?
+Screen reader announcements	Expose form validation failures through an ARIA live region and focus the first invalid input.	How do we tell assistive technology that a field contains an error?
+Translation fallback	Resolve locale variants through the base language before falling back to English.	If a Brazilian Portuguese string is missing, what language should appear instead?
+Mobile image sizing	Serve a thumbnail in the list and load the original photograph only on the detail page.	Reduce the bandwidth used by product pictures on phones
+Optimistic profile edits	Undo the local display name change if the server rejects the update. Show an error next to the input.	The new name stays visible even though saving the profile failed
+Offline synchronization	Replay pending edits in creation order when connectivity returns. Let the server resolve version conflicts.	What happens to changes made on an airplane once the device reconnects?
+Desktop keyboard navigation	The escape key closes the topmost dialog and returns focus to the button that opened it.	Where should focus go when I dismiss a modal with Esc?
+Rust workspace builds	Run cargo test --workspace at the repository root so all crates are covered.	How can I check every Rust package in this monorepo at once?
+C# cancellation	Pass the caller's CancellationToken to all async repository reads. Avoid blocking on Task.Result.	What should our .NET data access code do when an HTTP request is cancelled?
+Go goroutine lifetime	Start the renewal loop with a child context and defer cancellation so the ticker exits with its parent.	Investigate a leaking Go routine that refreshes leases after the owner has stopped
+Python package discovery	Use the src layout and install the project in editable mode before running pytest.	Why does pytest fail to import the module from a fresh checkout?
+-	-	Add a dark theme to the settings page
+-	-	How do we connect to a Bluetooth printer?
+-	-	Move the documentation site to Astro
+-	-	What is the maximum size for a video attachment?
+-	-	Implement a chess board with legal move highlighting
+-	-	Can this app parse a YAML configuration?
+-	-	Generate an OpenAPI client for the external weather service
+-	-	Where is the font used on a PDF shipping label configured?
+-	-	Find the right place for a calendar week selector
+-	-	Why is the Linux installer missing an icon?
+-	-	Support importing contact lists from vCard
+-	-	Implement a live chat over WebSockets
+-	-	Is there a policy for accepting third party licenses?
+-	-	Upgrade the video player to use hardware decoding
+-	-	How should I record a voice memo in the browser?
+-	-	Add a map showing the user's current location
+-	-	Move customer service tickets into a new help desk
+-	-	Document the supported versions of Ruby
+-	-	Implement a plugin that exports markdown
+-	-	What do we use for full text indexing in Elasticsearch?

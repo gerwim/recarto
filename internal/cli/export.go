@@ -8,11 +8,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/gerwim/recarto/internal/cache"
 	"github.com/gerwim/recarto/internal/clock"
+	"github.com/gerwim/recarto/internal/fileio"
 	"github.com/gerwim/recarto/internal/fullexport"
 	"github.com/gerwim/recarto/internal/gitctx"
 	"github.com/gerwim/recarto/internal/remotesync"
@@ -36,6 +38,7 @@ const importHTTPTimeout = 5 * time.Minute
 // portable memory/tombstone tables, exactly like the ordinary sync wire.
 func Export(ctx context.Context, w io.Writer, args []string) error {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	fs.SetOutput(w)
 	out := fs.String("out", "", "output file (default: recarto-export-<date>.ndjson.gz; \"-\" for stdout)")
 	repoOnly := fs.Bool("repo", false, "restrict the export to the current directory's repo only")
 	push := fs.Bool("push", false, "upload the archive to the sync server after writing it")
@@ -78,68 +81,85 @@ func Export(ctx context.Context, w io.Writer, args []string) error {
 		return err
 	}
 
-	var f *os.File
+	opts := fullexport.Options{Only: only, OnlyKey: onlyKey}
+	var stats fullexport.Stats
+	write := func(dst io.Writer) error {
+		gw := gzip.NewWriter(dst)
+		var writeErr error
+		stats, writeErr = fullexport.ExportAll(ctx, cacheDir, clock.Real{}, gw, opts)
+		if writeErr != nil {
+			// Do not finish a failed stream with a valid gzip trailer.
+			return writeErr
+		}
+		return gw.Close()
+	}
 	if outPath == "-" {
-		f = os.Stdout
-	} else {
-		f, err = os.Create(outPath)
-		if err != nil {
+		if err := write(w); err != nil {
 			return err
 		}
-		defer f.Close()
+		return reportExport(os.Stderr, outPath, stats)
 	}
 
-	gw := gzip.NewWriter(f)
-	stats, err := fullexport.ExportAll(ctx, cacheDir, clock.Real{}, gw, fullexport.Options{Only: only, OnlyKey: onlyKey})
+	parent, name := filepath.Split(outPath)
+	if parent == "" {
+		parent = "."
+	}
+	if name == "" {
+		return fmt.Errorf("export requires a file name, got %q", outPath)
+	}
+	dir, err := os.OpenRoot(parent)
 	if err != nil {
-		_ = gw.Close() // the archive is incomplete either way; the export error is the one to report
 		return err
 	}
-	if err := gw.Close(); err != nil {
+	defer func() { _ = dir.Close() }()
+	info, err := fileio.Replace(ctx, dir, name, write)
+	if err != nil {
+		return fmt.Errorf("export %s: %w", outPath, err)
+	}
+	if err := reportExport(w, outPath, stats); err != nil {
 		return err
 	}
-
-	// When the archive itself goes to stdout, human-readable status must go to
-	// stderr instead — writing both to stdout would corrupt the archive.
-	logw := w
-	if outPath == "-" {
-		logw = os.Stderr
-	}
-	fmt.Fprintf(logw, "exported %d repos, %d records, %d tombstones to %s\n",
-		stats.Repos, stats.Records, stats.Tombstones, outPath)
-	if stats.Skipped > 0 {
-		fmt.Fprintf(logw, "skipped %d repo(s) with no resolvable server key (shallow clone / no root commit; "+
-			"cd into each and run `RECARTO_SYNC_REPO=<key> recarto export --repo --push` to export it on its own "+
-			"— a whole-machine export can't apply one override across many unrelated projects): %s\n",
-			stats.Skipped, strings.Join(stats.SkippedRepos, ", "))
+	if !*push {
+		return nil
 	}
 
-	if *push {
-		return uploadArchive(ctx, w, outPath, *url, *key)
+	// Upload only the archive just produced, even if a different process
+	// replaced the destination after the rename.
+	f, err := fileio.OpenRegular(dir, name, info)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer func() { _ = f.Close() }()
+	client, err := importClient(*url, *key)
+	if err != nil {
+		return err
+	}
+	return uploadArchive(ctx, w, "push", client, f)
 }
 
-// uploadArchive re-opens the archive written to path and streams it to the
-// sync server's bulk import endpoint (internal/remotesync.Client.Import).
-func uploadArchive(ctx context.Context, w io.Writer, path, urlFlag, keyFlag string) error {
-	client, err := importClient(urlFlag, keyFlag)
-	if err != nil {
+func reportExport(w io.Writer, path string, stats fullexport.Stats) error {
+	if _, err := fmt.Fprintf(w, "exported %d repos, %d records, %d tombstones to %s\n",
+		stats.Repos, stats.Records, stats.Tombstones, path); err != nil {
 		return err
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+	if stats.Skipped == 0 {
+		return nil
 	}
-	defer f.Close()
+	_, err := fmt.Fprintf(w, "skipped %d repo(s) with no resolvable server key (%s). "+
+		"To export one, run `RECARTO_SYNC_REPO=<key> recarto export --repo --push` from its directory.\n", stats.Skipped, strings.Join(stats.SkippedRepos, ", "))
+	return err
+}
 
-	resp, err := client.Import(ctx, f)
+func uploadArchive(ctx context.Context, w io.Writer, op string, client *remotesync.Client, r io.Reader) error {
+	// The HTTP stack closes request bodies. Keep the underlying file
+	// owned by the command that opened it.
+	resp, err := client.Import(ctx, io.NopCloser(r))
 	if err != nil {
-		return fmt.Errorf("push: %w", err)
+		return fmt.Errorf("%s: %w", op, err)
 	}
-	fmt.Fprintf(w, "push: %d/%d records accepted across %d repo(s)\n",
-		resp.TotalAccepted, resp.TotalEntries, len(resp.Repos))
-	return nil
+	_, err = fmt.Fprintf(w, "%s: %d/%d records accepted across %d repo(s)\n",
+		op, resp.TotalAccepted, resp.TotalEntries, len(resp.Repos))
+	return err
 }
 
 // importClient resolves a remotesync.Client from explicit flags, falling

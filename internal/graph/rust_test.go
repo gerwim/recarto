@@ -1,12 +1,11 @@
 package graph
 
 import (
-	"context"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 var rustShapes = []byte(`pub trait Area {
@@ -78,7 +77,7 @@ SELECT sn.qualified_name, dn.qualified_name, ec.method
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer storetest.Close(t, rows)
 	var out []string
 	for rows.Next() {
 		var src, dst, method string
@@ -97,30 +96,14 @@ SELECT sn.qualified_name, dn.qualified_name, ec.method
 // call never binds a same-named method, and impl blocks stay out of the way of
 // their type in snippet lookups.
 func TestRustGraph(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	wt := t.TempDir() // snippets read source back from the worktree
+	ctx := t.Context()
 	files := map[string][]byte{
 		"src/shapes.rs": rustShapes, "src/main.rs": rustMain,
 		// more impl blocks of Circle, each in its own file
 		"src/fmt.rs": []byte("impl std::fmt::Display for Circle {}\n"),
 		"src/eq.rs":  []byte("impl PartialEq for Circle {}\n"),
 	}
-	for path, src := range files {
-		full := filepath.Join(wt, filepath.FromSlash(path))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, src, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.IndexFile(ctx, wt, path, src, 1, int64(len(src))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := e.Resolve(ctx, wt, noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
+	e, wt := indexedWorktree(t, files)
 
 	got := callCandidates(t, e)
 	for _, want := range []string{
@@ -212,9 +195,7 @@ func TestRustGraph(t *testing.T) {
 // TestRustPathSymbols: Rust writes item paths with "::" (Body::let_go) while
 // qualified names are dotted (Body.let_go); every symbol lookup accepts both.
 func TestRustPathSymbols(t *testing.T) {
-	e := newTestEngine(t)
-	ctx := context.Background()
-	wt := t.TempDir()
+	ctx := t.Context()
 	src := []byte(`pub struct Body;
 
 impl Body {
@@ -228,18 +209,7 @@ pub mod geo {
 
 fn run(b: &Body) { b.let_go(); }
 `)
-	if err := os.MkdirAll(filepath.Join(wt, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wt, "src", "lib.rs"), src, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.IndexFile(ctx, wt, "src/lib.rs", src, 1, int64(len(src))); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Resolve(ctx, wt, noopProgress{}); err != nil {
-		t.Fatal(err)
-	}
+	e, wt := indexedWorktree(t, map[string][]byte{"src/lib.rs": src})
 
 	if snip, cands, err := e.SnippetByName(ctx, wt, "Body::let_go"); err != nil || !snip.Found || snip.QualifiedName != "Body.let_go" {
 		t.Errorf("SnippetByName(Body::let_go) = %+v, candidates %+v, err %v; want Body.let_go", snip, cands, err)
@@ -247,7 +217,8 @@ fn run(b: &Body) { b.let_go(); }
 	if snip, err := e.Snippet(ctx, wt, "src/lib.rs", "Body::let_go"); err != nil || !snip.Found || snip.QualifiedName != "Body.let_go" {
 		t.Errorf("Snippet(src/lib.rs, Body::let_go) = %+v, err %v; want Body.let_go", snip, err)
 	}
-	chains, sugg, err := e.TraceCallPathFiltered(ctx, wt, "Body::let_go", "callers", 3, 0)
+	result, err := e.TraceCallPath(ctx, wt, "Body::let_go", "callers", 3, 0)
+	chains, sugg := result.Chains, result.Suggestions
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,5 +257,125 @@ fn run(b: &Body) { b.let_go(); }
 	}
 	if len(nodes) != 1 || nodes[0].QualifiedName != "Body.let_go" {
 		t.Errorf("Query(name Body::let_go) = %+v; want Body.let_go", nodes)
+	}
+}
+
+func TestRustConstGraph(t *testing.T) {
+	const code = `pub const trait Lookup { fn find(&self) -> usize; }
+pub struct Directory<A>(A);
+const impl<A: [const] Provider + [const] Destruct> Lookup for Directory<A> {
+    #[inline]
+    fn find(&self) -> usize { 3 }
+}
+impl<A> Directory<A> {
+    pub const fn contains(&self, f: impl [const] Fn(usize) -> bool) -> bool { f(self.find()) }
+}
+`
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": []byte(code)})
+	ctx := t.Context()
+	impls, err := e.Implementations(ctx, wt, "Lookup", "down", 10)
+	if err != nil || len(impls) != 1 || impls[0].QualifiedName != "Directory" || impls[0].Line != 3 {
+		t.Fatalf("implementations: %+v, %v", impls, err)
+	}
+	for name, want := range map[string]string{
+		"Directory::find":     "#[inline]\n    fn find(&self) -> usize { 3 }",
+		"Directory::contains": "pub const fn contains(&self, f: impl [const] Fn(usize) -> bool) -> bool { f(self.find()) }",
+	} {
+		r, _, err := e.LookupSnippet(ctx, wt, "", name)
+		if err != nil || !r.Found || strings.TrimSpace(r.Snippet) != want {
+			t.Errorf("snippet for %s: %+v, %v", name, r, err)
+		}
+	}
+}
+
+func TestRustDeclarativeMacroReferences(t *testing.T) {
+	const code = `pub(crate) macro send($x:expr) { dispatch($x) }
+fn dispatch(value: u8) {}
+pub fn run() { send!(build()); }
+fn build() -> u8 { 5 }
+`
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": []byte(code)})
+	ctx := t.Context()
+	got, _, err := e.LookupSnippet(ctx, wt, "", "send")
+	if err != nil || !got.Found || strings.TrimSpace(got.Snippet) != strings.SplitN(code, "\n", 2)[0] {
+		t.Fatalf("macro snippet: %+v, %v", got, err)
+	}
+	refs, meta, err := e.References(ctx, wt, "send", 10)
+	if err != nil || !meta.Resolved || meta.Truncated || len(refs) != 1 || refs[0].Match != "resolved" || refs[0].From != "run" {
+		t.Errorf("macro references: %+v, %+v, %v", refs, meta, err)
+	}
+}
+
+func TestRustImplOwnersReachTheGraph(t *testing.T) {
+	ctx := t.Context()
+	src := []byte(`trait Report { fn report(&self); }
+impl Report for str { fn report(&self) {} }
+impl Report for u32 { fn report(&self) {} }
+impl Report for &[u8] { fn report(&self) {} }
+impl Report for *const u32 { fn report(&self) {} }
+impl Report for (u32, u32) { fn report(&self) {} }
+fn report_all(s: &str, x: u32, p: *const u32, a: &[u8]) {
+    s.report(); x.report(); p.report(); a.report();
+}
+`)
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": src})
+	impls, err := e.Implementations(ctx, wt, "Report", "down", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := relNames(impls)
+	candidates := callCandidates(t, e)
+	for _, name := range []string{"str", "u32", "[u8]", "*const u32", "(u32, u32)"} {
+		if !names[name] || len(impls) != 5 {
+			t.Errorf("missing owner %q: %+v", name, impls)
+		}
+		snip, _, err := e.SnippetByName(ctx, wt, name+"::report")
+		if err != nil || !snip.Found || snip.Snippet != "fn report(&self) {}" {
+			t.Errorf("method %q: %+v, %v", name, snip, err)
+		}
+		if name != "(u32, u32)" && !slices.Contains(candidates, "report_all -> "+name+".report (typed)") {
+			t.Errorf("missing typed call to %q: %+v", name, candidates)
+		}
+	}
+	if err := e.ReindexFileIncremental(ctx, wt, "lib.rs", src, 2, int64(len(src))); err != nil {
+		t.Fatal(err)
+	}
+	if after := callCandidates(t, e); !slices.Equal(after, candidates) {
+		t.Errorf("incremental resolution changed calls: %v vs %v", candidates, after)
+	}
+}
+
+func TestRustNegativeImplIsAUseButNotAnImplementation(t *testing.T) {
+	ctx := t.Context()
+	src := []byte(`trait Safe {}
+struct Local;
+struct Shared;
+impl !Safe for Local {}
+impl Safe for Shared {}
+`)
+	e, wt := indexedWorktree(t, map[string][]byte{"lib.rs": src})
+	for _, symbol := range []string{"Safe", "Local"} {
+		dir, want := "up", 0
+		if symbol == "Safe" {
+			dir, want = "down", 1
+		}
+		hits, err := e.Implementations(ctx, wt, symbol, dir, 10)
+		if err != nil || len(hits) != want || (want > 0 && hits[0].Name != "Shared") {
+			t.Errorf("%s %s: %+v, %v", symbol, dir, hits, err)
+		}
+	}
+	refs, _, err := e.References(ctx, wt, "Safe", 10)
+	if err != nil || !slices.ContainsFunc(refs, func(r Reference) bool {
+		return r.Line == 4 && r.Kind == "references" && r.Match == "resolved"
+	}) {
+		t.Errorf("missing negative trait reference: %+v, %v", refs, err)
+	}
+	positive := []byte(strings.Replace(string(src), "!Safe", "Safe", 1))
+	if err := e.ReindexFileIncremental(ctx, wt, "lib.rs", positive, 2, int64(len(positive))); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := e.Implementations(ctx, wt, "Safe", "down", 10)
+	if err != nil || len(hits) != 2 {
+		t.Errorf("after adding a positive implementation: %+v, %v", hits, err)
 	}
 }

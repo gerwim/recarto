@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,15 +32,17 @@ type Conn interface {
 
 // Store wraps the SQLite connection pool plus an in-process write mutex.
 type Store struct {
-	DB   *sql.DB
-	wmu  sync.Mutex
-	path string
+	DB    *sql.DB
+	wmu   sync.Mutex
+	watch sync.Mutex
+	path  string
 }
 
 // openConfig holds Open's optional behaviour.
 type openConfig struct {
 	// quickCheck enables the proactive check when non-nil and bounds it.
-	quickCheck context.Context
+	quickCheck       context.Context
+	beforeFirstIndex context.Context
 }
 
 // Option customises Open.
@@ -68,6 +71,13 @@ type Option func(*openConfig)
 // must be readable and writable when the database is not.
 func WithQuickCheck(ctx context.Context) Option {
 	return func(c *openConfig) { c.quickCheck = ctx }
+}
+
+// BeforeFirstIndex checks an empty graph's store before its first bulk
+// load, just as a server would before auto-indexing. Existing indexes
+// keep the server's usual check schedule and cheap incremental CLI path.
+func BeforeFirstIndex(ctx context.Context) Option {
+	return func(c *openConfig) { c.beforeFirstIndex = ctx }
 }
 
 // Open creates (if needed) and opens the store at path, applies PRAGMAs on
@@ -127,6 +137,13 @@ func openWith(path string, busyTimeoutMs int, cfg openConfig, mayRepair bool) (*
 	return openWith(path, busyTimeoutMs, cfg, false)
 }
 
+// sqliteURI keeps a filesystem path separate from driver parameters.
+// SQLite interprets #, ? and percent escapes in file: URIs. An unescaped
+// "C# project" directory can otherwise point multiple stores to the same file.
+func sqliteURI(path string) string {
+	return "file:" + (&url.URL{Path: path}).EscapedPath()
+}
+
 // openPool builds the connection pool for a store, applying the standard
 // per-connection PRAGMAs. It performs no I/O of its own (sql.Open is lazy).
 func openPool(path string, busyTimeoutMs int) (*sql.DB, error) {
@@ -138,11 +155,11 @@ func openPool(path string, busyTimeoutMs int) (*sql.DB, error) {
 	// build its transient database, which can be as large as the whole store, in RAM:
 	// an OOM hazard on a multi-GB database. Scoping both to the bulk write transaction
 	// keeps the resolve win while leaving VACUUM and every other connection on disk.
-	dsn := fmt.Sprintf("file:%s"+
+	dsn := sqliteURI(path) + fmt.Sprintf(
 		"?_pragma=busy_timeout(%d)"+
-		"&_pragma=journal_mode(WAL)"+
-		"&_pragma=synchronous(NORMAL)"+
-		"&_pragma=foreign_keys(ON)", path, busyTimeoutMs)
+			"&_pragma=journal_mode(WAL)"+
+			"&_pragma=synchronous(NORMAL)"+
+			"&_pragma=foreign_keys(ON)", busyTimeoutMs)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -159,11 +176,11 @@ func openPool(path string, busyTimeoutMs int) (*sql.DB, error) {
 // the file goes into service. A single connection keeps the final
 // wal_checkpoint(TRUNCATE) from being blocked by an idle pooled reader.
 func openRepairTarget(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s"+
+	db, err := sql.Open("sqlite", sqliteURI(path)+
 		"?_pragma=busy_timeout(5000)"+
 		"&_pragma=journal_mode(WAL)"+
 		"&_pragma=synchronous(NORMAL)"+
-		"&_pragma=foreign_keys(OFF)", path))
+		"&_pragma=foreign_keys(OFF)")
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +195,7 @@ func openRepairTarget(path string) (*sql.DB, error) {
 // and apply the existing WAL, which is where the most recently recorded
 // memories live.
 func openRepairSource(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(2000)")
+	db, err := sql.Open("sqlite", sqliteURI(path)+"?_pragma=busy_timeout(2000)")
 	if err != nil {
 		return nil, err
 	}
@@ -190,14 +207,23 @@ func openRepairSource(path string) (*sql.DB, error) {
 // optional proactive integrity check. Every error it returns is classified by
 // IsCorrupt, so openWith can route damage to Repair.
 func prepare(db *sql.DB, path string, cfg openConfig) error {
-	if err := db.Ping(); err != nil {
-		return err
-	}
+	// Migrate acquires the first connection inside its busy retry loop.
+	// A separate Ping can fail while another opener enables WAL on a
+	// new file, before SQLite can use the configured busy timeout.
 	if err := Migrate(db); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	if cfg.quickCheck != nil {
 		return runQuickCheck(cfg.quickCheck, db, path)
+	}
+	if ctx := cfg.beforeFirstIndex; ctx != nil {
+		var indexed bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM files)").Scan(&indexed); err != nil {
+			return err
+		}
+		if !indexed {
+			return runQuickCheck(ctx, db, path)
+		}
 	}
 	return nil
 }
@@ -389,18 +415,23 @@ func (s *Store) Checkpoint(ctx context.Context) error {
 // setBusyTimeout sets conn's busy timeout to ms and returns the function that
 // restores the prior one.
 func setBusyTimeout(ctx context.Context, conn *sql.Conn, ms int64) (restore func(), err error) {
+	return setConnectionPragma(ctx, conn, "busy_timeout", ms)
+}
+
+// setConnectionPragma only takes fixed PRAGMA names from this package.
+// Do not let a cancelled writer leave its settings on a pooled connection.
+func setConnectionPragma(ctx context.Context, conn *sql.Conn, name string, value int64) (restore func(), err error) {
+	pragma := "PRAGMA " + name
 	var prior int
-	if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&prior); err != nil {
+	if err := conn.QueryRowContext(ctx, pragma).Scan(&prior); err != nil {
 		return nil, err
 	}
 	restore = func() {
-		if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf(`PRAGMA busy_timeout=%d`, prior)); err != nil {
-			// A connection left with another busy timeout would fail later writers
-			// at once or make them wait too long; drop it from the pool.
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("%s=%d", pragma, prior)); err != nil {
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, ms)); err != nil {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("%s=%d", pragma, value)); err != nil {
 		restore()
 		return nil, err
 	}
@@ -410,7 +441,7 @@ func setBusyTimeout(ctx context.Context, conn *sql.Conn, ms int64) (restore func
 // writeDeadlineKey is the context key of WithWriteDeadline's deadline.
 type writeDeadlineKey struct{}
 
-// WithWriteDeadline returns ctx whose writes (WriteTx, WriteTxBulk) wait for another writer's
+// WithWriteDeadline returns ctx whose writes wait for another writer's
 // lock only until t, then fail with the busy error; reads are unaffected. It lets a caller skip
 // best-effort writes while another process holds the writer.
 func WithWriteDeadline(ctx context.Context, t time.Time) context.Context {
@@ -437,7 +468,7 @@ const maxWriteRetries = 6
 // `BEGIN IMMEDIATE` that loses the race for the write lock makes no changes, so
 // the whole transaction is safely retried with bounded backoff on SQLITE_BUSY.
 func (s *Store) WriteTx(ctx context.Context, fn func(c Conn) error) error {
-	return s.writeTx(ctx, fn, false)
+	return s.writeTx(ctx, fn, nil)
 }
 
 // ReadTx runs fn in one read transaction: every read in fn sees the same state
@@ -473,7 +504,7 @@ func bulkCacheKB() int {
 	return mb * 1024
 }
 
-// WriteTxBulk is WriteTx with a bulk-write connection profile: a large page cache
+// WriteTxBulk is WriteTxIndex with a bulk-write connection profile: a large page cache
 // (128 MiB, or RECARTO_BULK_CACHE_MB), an in-memory temp store, and foreign-key
 // enforcement OFF for the duration of the transaction. All three are applied to the
 // checked-out connection before BEGIN IMMEDIATE (foreign_keys and temp_store cannot be
@@ -489,14 +520,46 @@ func bulkCacheKB() int {
 // keys off, SQLite performs no such cascade and the store would be left with
 // dangling children.
 func (s *Store) WriteTxBulk(ctx context.Context, fn func(c Conn) error) error {
-	return s.writeTx(ctx, fn, true)
+	return s.writeTx(ctx, fn, func(ctx context.Context, conn *sql.Conn) (func(), error) {
+		restoreCheckpoints, err := indexCheckpoints(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		restoreBulk, err := applyBulkProfile(ctx, conn)
+		if err != nil {
+			restoreCheckpoints()
+			return nil, err
+		}
+		return func() {
+			restoreBulk()
+			restoreCheckpoints()
+		}, nil
+	})
 }
 
-// writeTx is the shared retry loop for WriteTx / WriteTxBulk. bulk selects the
-// bulk-write connection profile for each attempt.
-func (s *Store) writeTx(ctx context.Context, fn func(c Conn) error, bulk bool) error {
+// WriteTxIndex groups passive WAL checkpoints across file batches, index
+// rebuilds, resolution and the final marks. The default threshold can force two
+// syncs on almost every batch, repeatedly copying the same pages back to disk.
+// Keep the usual transaction boundaries, foreign keys and synchronous mode.
+// Reconcile still explicitly checkpoints periodically and on completion.
+func (s *Store) WriteTxIndex(ctx context.Context, fn func(c Conn) error) error {
+	return s.writeTx(ctx, fn, indexCheckpoints)
+}
+
+func indexCheckpoints(ctx context.Context, conn *sql.Conn) (func(), error) {
+	var pageSize int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return nil, err
+	}
+	return setConnectionPragma(ctx, conn, "wal_autocheckpoint", (64<<20)/pageSize)
+}
+
+type writeProfile func(context.Context, *sql.Conn) (restore func(), err error)
+
+// writeTx applies the connection profile separately on each attempt.
+func (s *Store) writeTx(ctx context.Context, fn func(c Conn) error, profile writeProfile) error {
 	for attempt := 0; ; attempt++ {
-		err := s.writeTxOnce(ctx, fn, bulk)
+		err := s.writeTxOnce(ctx, fn, profile)
 		if IsCorrupt(err) {
 			return corruptGuidance(err)
 		}
@@ -616,7 +679,7 @@ func applyBulkProfile(ctx context.Context, conn *sql.Conn) (restore func(), err 
 // writeTxOnce performs a single attempt of the serialized transaction. wmu is
 // held only for the duration of one attempt so backoff between retries does not
 // block other in-process writers.
-func (s *Store) writeTxOnce(ctx context.Context, fn func(c Conn) error, bulk bool) error {
+func (s *Store) writeTxOnce(ctx context.Context, fn func(c Conn) error, profile writeProfile) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 
@@ -626,8 +689,8 @@ func (s *Store) writeTxOnce(ctx context.Context, fn func(c Conn) error, bulk boo
 	}
 	defer conn.Close()
 
-	if bulk {
-		restore, err := applyBulkProfile(ctx, conn)
+	if profile != nil {
+		restore, err := profile(ctx, conn)
 		if err != nil {
 			return err
 		}

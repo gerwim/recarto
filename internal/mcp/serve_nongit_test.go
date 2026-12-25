@@ -59,7 +59,7 @@ func TestServeNonGitCwdWithWorkspaceSync(t *testing.T) {
 	ct, st := sdk.NewInMemoryTransports()
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, sv, func(ctx context.Context) (*app.App, error) { return app.OpenContext(ctx, cfg) }, st)
+		done <- AllTools.serve(ctx, sv, func(ctx context.Context) (*app.App, error) { return app.OpenContext(ctx, cfg) }, st)
 	}()
 
 	client := sdk.NewClient(&sdk.Implementation{Name: "test", Version: "v0"}, nil)

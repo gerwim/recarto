@@ -389,3 +389,94 @@ func TestSnippetResultFoundAndMiss(t *testing.T) {
 		t.Error("expected Found=false for unknown symbol")
 	}
 }
+
+func TestSnippetSameLineOverloads(t *testing.T) {
+	e, wt, ctx := newTestEngine(t), t.TempDir(), context.Background()
+	indexInto(t, e, wt, "Calc.cs", "namespace N; class Calc { int Add(int n) => n + 1; long Add(long n) => n + 2; }")
+	for _, path := range []string{"", "Calc.cs"} {
+		r, _, err := e.LookupSnippet(ctx, wt, path, "Calc.Add")
+		if err != nil || !r.Found || strings.Count(r.Snippet, "n + 1") != 1 || strings.Count(r.Snippet, "n + 2") != 1 || strings.Contains(r.Snippet, "class ") {
+			t.Fatalf("path %q: overloads must each appear exactly once: %+v, %v", path, r, err)
+		}
+	}
+}
+
+func TestSnippetRefPinsOneDefinitionAndVersion(t *testing.T) {
+	e, wt, ctx := newTestEngine(t), t.TempDir(), context.Background()
+	const code = "namespace N; class A { int Run() => 1; } class B { int Run() => 2; }"
+	indexInto(t, e, wt, "Run.cs", code)
+	r, candidates, err := e.LookupSnippet(ctx, wt, "Run.cs", "Run")
+	if err != nil || r.Found || len(candidates) != 2 {
+		t.Fatalf("file still has two definitions: %+v %+v %v", r, candidates, err)
+	}
+	hits, err := e.SymbolsNamed(ctx, wt, []string{"N.B.Run"}, 1)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("search: %v %v", hits, err)
+	}
+	ref := hits[0].Ref()
+	if ref == "" || ref != candidates[1].Ref {
+		t.Fatalf("reference mismatch: %q %+v", ref, candidates)
+	}
+	r, _, err = e.SnippetByName(ctx, wt, ref)
+	if err != nil || !r.Found || !strings.Contains(r.Snippet, "=> 2") || strings.Contains(r.Snippet, "=> 1") {
+		t.Fatalf("wrong definition: %+v %v", r, err)
+	}
+	if ok, err := e.HasSymbol(ctx, wt, "Other.cs", ref); ok || err != nil {
+		t.Fatalf("cross-file ref: %v %v", ok, err)
+	}
+	other := t.TempDir()
+	indexInto(t, e, other, "Run.cs", code)
+	if r, _, err := e.SnippetByName(ctx, other, ref); err != nil || r.Found {
+		t.Fatalf("cross-worktree reference: %+v %v", r, err)
+	}
+	updated := strings.Replace(code, "=> 2", "=> 9", 1)
+	writeFile(t, wt, "Run.cs", updated)
+	for _, sym := range []string{ref, "B.Run"} {
+		if r, _, err := e.SnippetByName(ctx, wt, sym); err == nil || r.Found || !strings.Contains(err.Error(), "reindex") {
+			t.Fatalf("unindexed same-size edit returned %q: %+v %v", sym, r, err)
+		}
+	}
+	indexInto(t, e, wt, "Run.cs", updated)
+	if r, _, err := e.SnippetByName(ctx, wt, ref); err == nil || r.Found || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale ref after reindex: %+v %v", r, err)
+	}
+	if r, _, err := e.SnippetByName(ctx, wt, "B.Run"); err != nil || !strings.Contains(r.Snippet, "=> 9") {
+		t.Fatalf("fresh name: %+v %v", r, err)
+	}
+}
+
+func TestDottedSymbolMatchIsLiteral(t *testing.T) {
+	e, wt, ctx := newTestEngine(t), t.TempDir(), context.Background()
+	indexInto(t, e, wt, "lib.rs", "mod core { struct Foo; impl Foo { fn get_x() {} } }")
+	for _, sym := range []string{"foo::get_x", "Foo.get%x", "Foo.get__"} {
+		if ok, err := e.HasSymbol(ctx, wt, "", sym); ok || err != nil {
+			t.Errorf("unexpected match for %q: %v %v", sym, ok, err)
+		}
+	}
+	if ok, err := e.HasSymbol(ctx, wt, "", "Foo::get_x"); !ok || err != nil {
+		t.Fatalf("literal Rust suffix missed: %v %v", ok, err)
+	}
+}
+
+func TestQualifiedSuffixWithDottedDeclarationName(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"api.cs":   []byte("namespace Acme.Payments.Api; class Ledger { void Read() {} }"),
+		"other.cs": []byte("namespace Acme.Payments.ApiV2; class Other { void Read() {} }"),
+	})
+	for symbol, want := range map[string]bool{
+		"Payments.Api": true, "ments.Api": false, "Payments.API": false,
+		"Api.Ledger.Read": true, "Payments.Ledger.Read": false, "Api.Other.Read": false,
+	} {
+		ok, err := e.HasSymbol(t.Context(), wt, "", symbol)
+		if err != nil || ok != want {
+			t.Errorf("HasSymbol(%q) = %v, %v, want %v", symbol, ok, err, want)
+		}
+	}
+	// The same query must remain correct during a bulk rebuild.
+	if err := dropIndexes(t.Context(), e.st.DB); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.HasSymbol(t.Context(), wt, "", "Payments.Api"); err != nil || !ok {
+		t.Errorf("without indexes: %v, %v", ok, err)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/ledger"
@@ -24,6 +25,10 @@ type Engine struct {
 	clk clock.Clock
 	reg *parse.Registry
 	emb Embedder // optional semantic tier; nil => lexical-only search
+
+	descriptions descriptionCache // bounded code embeddings for question reranking
+	goMethods    goMethodCache
+	searchAfter  atomic.Int64 // pause overlapping Git and search after a concurrent write
 
 	// Background-refresh singleflight (see EnsureFresh): at most one in-flight
 	// reconcile per worktree in this process; failed runs linger for a cooldown.
@@ -51,56 +56,20 @@ func sha256hex(b []byte) string {
 // NormalizedFileHash returns a 64-bit (16 lowercase hex char) SHA-256 prefix
 // of src with CRLF line endings normalized to LF.
 func NormalizedFileHash(src []byte) string {
-	norm := bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
+	norm := src
+	if bytes.Contains(src, []byte("\r\n")) {
+		norm = bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
+	}
 	sum := sha256.Sum256(norm)
 	return hex.EncodeToString(sum[:8])
 }
 
-// span is a node id with its byte range, used to attribute an edge to the
-// innermost enclosing definition.
-type span struct {
-	id    string
-	start uint
-	end   uint
-}
-
-// enclosing returns the id of the innermost span containing byte b, or "".
-func enclosing(spans []span, b uint) string {
-	best := ""
-	var bestLen uint
-	for _, s := range spans {
-		if b >= s.start && b < s.end {
-			if l := s.end - s.start; best == "" || l < bestLen {
-				best, bestLen = s.id, l
-			}
-		}
+// The indexer already has a full hash for the file freshness check.
+func anchorHashFor(src []byte, fullHash string) string {
+	if !bytes.Contains(src, []byte("\r\n")) {
+		return fullHash[:16]
 	}
-	return best
-}
-
-// innermostContainerIdx returns the index of the innermost span (other than
-// spans[i] itself) whose byte range fully contains spans[i]'s range, or -1. It
-// gives a node its single direct structural parent: a method's parent is its
-// class, the class's parent its namespace, and so on — building a containment
-// tree. Precomputing this once per file (rather than re-deriving it per symbol
-// inside qualifiedName) is what keeps the index near-linear on huge generated
-// files; the innermost/first-on-tie rule is unchanged.
-func innermostContainerIdx(spans []span, i int) int {
-	child := spans[i]
-	best := -1
-	var bestLen uint
-	for j := range spans {
-		if j == i {
-			continue
-		}
-		s := spans[j]
-		if s.start <= child.start && child.end <= s.end {
-			if l := s.end - s.start; best == -1 || l < bestLen {
-				best, bestLen = j, l
-			}
-		}
-	}
-	return best
+	return NormalizedFileHash(src)
 }
 
 // parentSegment returns a symbol's immediate enclosing scope name: the
@@ -118,12 +87,4 @@ func parentSegment(qn string) string {
 		return head[prev+1:]
 	}
 	return head
-}
-
-// nullStr maps "" -> SQL NULL.
-func nullStr(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
 }

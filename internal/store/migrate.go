@@ -3,12 +3,21 @@ package store
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"fmt"
 	"time"
 )
 
-// schemaVersion is the number of applied migrations.
-const schemaVersion = 32
+// Use the same version for repair verification and PRAGMA user_version.
+// The array length is a constant. Tests pin the on-disk contract separately.
+const schemaVersion = len(migrations)
+
+// A fixed prefix for a brand new database. Append future migrations as
+// usual. They run on top of this schema as well as on existing stores.
+const freshVersion = 73
+
+//go:embed schema73.sql
+var freshSchema string
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -19,7 +28,7 @@ type migration struct {
 }
 
 // migrations are applied in order; index+1 becomes user_version.
-var migrations = []migration{
+var migrations = [...]migration{
 	// v1: core schema (no FTS yet — FTS5 is added in Phase 1B).
 	{sql: `
 CREATE TABLE meta (
@@ -736,6 +745,617 @@ CREATE TABLE IF NOT EXISTS issue_occurrences (
 CREATE INDEX IF NOT EXISTS idx_issue_occurrences_issue
   ON issue_occurrences(issue_id);
 `},
+	// v33: preserve reference syntax, method dispatch and the
+	// visibility of local functions at each call's byte offset.
+	// Rebuild derived data once: existing languages have new extraction rules
+	// and a worktree's freshness token cannot see newly supported languages.
+	{run: func(ctx context.Context, c Conn) error {
+		const intFlag = "INTEGER NOT NULL DEFAULT 0"
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "dispatch", "TEXT NOT NULL DEFAULT ''"},
+			{"nodes", "local_start_byte", intFlag}, {"nodes", "local_end_byte", intFlag},
+			{"edges", "syntax", "TEXT NOT NULL DEFAULT ''"}, {"edges", "start_byte", intFlag},
+		}); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_nodes_local
+			ON nodes(file_id, name) WHERE local_end_byte > 0`); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v34: keep the target index sparse. The composite binding index
+	// also handles by-file deletes. Keep each candidate in a single tree.
+	{sql: `
+DROP INDEX IF EXISTS idx_edges_dst;
+CREATE INDEX idx_edges_dst ON edges(dst_node_id) WHERE dst_node_id IS NOT NULL;
+DROP INDEX IF EXISTS idx_type_bindings_file;
+DROP INDEX IF EXISTS idx_type_bindings_name;
+CREATE INDEX IF NOT EXISTS idx_nodes_dotted ON nodes(qualified_name) WHERE instr(name,'.') > 0;
+CREATE TABLE candidates_v34 (
+  edge_id     TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+  dst_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  confidence  REAL NOT NULL DEFAULT 0,
+  method      TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (edge_id, dst_node_id)
+) WITHOUT ROWID;
+INSERT INTO candidates_v34 SELECT edge_id, dst_node_id, confidence, method FROM edge_candidates;
+DROP TABLE edge_candidates;
+ALTER TABLE candidates_v34 RENAME TO edge_candidates;
+CREATE INDEX idx_edge_candidates_dst ON edge_candidates(dst_node_id);
+`},
+	// v35: the stemmed index also covers declaration, path and doc words.
+	// Older rows cannot recover documentation without reading source.
+	// Rebuild the derived graph once, retaining the memory and edit history.
+	{sql: `
+DROP TABLE IF EXISTS nodes_fts_stem;
+CREATE VIRTUAL TABLE nodes_fts_stem USING fts5(
+  node_id UNINDEXED, name, qualified_name, declaration, location, documentation,
+  tokenize = 'porter unicode61'
+);
+`, run: wipeCodeGraph},
+	// v36: multiple processes can edit a memory in the same millisecond.
+	// Invalidate derived vectors by content, and provide a revision for
+	// readers that retain a snapshot. Recall counters do not affect it.
+	{sql: `
+DELETE FROM memory_vectors;
+CREATE TABLE IF NOT EXISTS memory_vector_state (
+  id       INTEGER PRIMARY KEY CHECK (id = 1),
+  revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO memory_vector_state(id, revision) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS memory_vector_insert AFTER INSERT ON memories BEGIN
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_vector_delete AFTER DELETE ON memories BEGIN
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_vector_update
+AFTER UPDATE OF id, title, body, updated_at, kind, status ON memories BEGIN
+  DELETE FROM memory_vectors WHERE memory_id=OLD.id
+    AND (OLD.title IS NOT NEW.title OR OLD.body IS NOT NEW.body);
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+`},
+	// v37: only notes shortlisted for contextual reranking need a
+	// second vector. Share the static vector's lifetime and edit guards.
+	{run: func(ctx context.Context, c Conn) error {
+		return ensureColumns(ctx, c, []migrationColumn{
+			{"memory_vectors", "context_model", "TEXT"},
+			{"memory_vectors", "context_vec", "BLOB"},
+		})
+	}},
+	// v38: diagnosis is part of a bug's lexical and semantic document.
+	{sql: `
+CREATE TRIGGER IF NOT EXISTS memory_vector_bug AFTER UPDATE OF extra,kind ON memories
+WHEN CASE WHEN OLD.kind='bug' THEN OLD.extra ELSE '{}' END
+  IS NOT CASE WHEN NEW.kind='bug' THEN NEW.extra ELSE '{}' END
+BEGIN
+  DELETE FROM memory_vectors WHERE memory_id=OLD.id;
+  UPDATE memory_vector_state SET revision=revision+1;
+END;
+`, run: migrateBugSearch},
+	// v39: record tests embedded in source files. Rebuild the derived
+	// graph for new Rust syntax, documentation terms and call locations.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "is_test", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v40: a rooted type or static receiver must match the full
+	// namespace. Reparse to distinguish global:: and assembly aliases.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"edges", "rooted", "INTEGER NOT NULL DEFAULT 0"},
+			{"type_bindings", "rooted", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v41: match C# overloads by the accepted argument range.
+	// Negative parameter or argument counts mean unknown.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "min_args", "INTEGER NOT NULL DEFAULT 0"},
+			{"nodes", "param_count", "INTEGER NOT NULL DEFAULT -1"},
+			{"nodes", "variadic", "INTEGER NOT NULL DEFAULT 0"},
+			{"edges", "arg_count", "INTEGER NOT NULL DEFAULT -1"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v42: keep the declared types used for C# argument inference.
+	// Argument edges and their enclosing calls always share a file.
+	{sql: `
+CREATE TABLE IF NOT EXISTS call_arguments (
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    parent_id TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    elements INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_call_arguments_parent ON call_arguments(parent_id);
+`, run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "parameters", "TEXT NOT NULL DEFAULT ''"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v43: record private methods for C# name-only call filtering.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "is_private", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v44: store the declaring type of fields and properties. Keep
+	// chained receiver lookups sparse and tied to their call sites.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"type_bindings", "member_owner", "TEXT NOT NULL DEFAULT ''"},
+		}); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS member_receivers(
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    receiver TEXT NOT NULL,
+    member TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_receiver_member ON member_receivers(member);
+CREATE INDEX IF NOT EXISTS idx_member_types ON type_bindings(name,member_owner) WHERE member_owner<>'';
+`); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v45: retain C# factory result types and their dependent receivers.
+	{sql: `
+CREATE TABLE IF NOT EXISTS call_results (
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    producer_id TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+    type_name TEXT NOT NULL DEFAULT '',
+    rooted INTEGER NOT NULL DEFAULT 0,
+    awaited INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_results_producer ON call_results(producer_id);
+CREATE INDEX IF NOT EXISTS idx_results_type ON call_results(type_name) WHERE type_name<>'';
+`, run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "result_type", "TEXT NOT NULL DEFAULT ''"},
+			{"nodes", "awaited_type", "TEXT NOT NULL DEFAULT ''"},
+		}); err != nil {
+			return err
+		}
+		return wipeCodeGraph(ctx, c)
+	}},
+	// v46: plural acronyms changed the tokenizer. Keep the existing
+	// graph usable while each worktree refreshes its search documents.
+	// Retain a nonempty token for a previously completed Git index.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "refresh_terms", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+UPDATE files SET refresh_terms=1;
+UPDATE meta SET value='v45:' || value WHERE key GLOB 'graph_token:*' AND value<>'';`)
+		return err
+	}},
+	// v47: reuse the document refresh to annotate existing operations.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"nodes", "body_form", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+UPDATE files SET refresh_terms=1 WHERE id IN (SELECT file_id FROM nodes WHERE kind IN ('function','method','constructor'));
+UPDATE meta SET value='v46:' || value WHERE key GLOB 'graph_token:*' AND value<>'';`)
+		return err
+	}},
+	// v48: syntax changes need a real parse, including references in
+	// files whose declarations are unchanged. Keep existing graphs
+	// usable until their individual worktrees are refreshed.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "reparse", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+UPDATE files SET reparse=1 WHERE language IN ('javascript','typescript','tsx','vue','svelte','graphql');
+UPDATE meta SET value='v47:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=1
+);`)
+		return err
+	}},
+	// v49: a contentless file index supplies candidates for source searches.
+	// Backfill on reconcile. Unchanged files need no parse or graph rewrite.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "source_rowid", "INTEGER"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
+    tags, content='', contentless_delete=1, detail='none', tokenize='ascii'
+);
+-- Each batch of source fingerprints adds many distinct terms. Merge
+-- less often during bulk loads to avoid rewriting the same postings.
+INSERT INTO source_fts(source_fts,rank) VALUES('automerge',12);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_source ON files(source_rowid);
+CREATE TRIGGER IF NOT EXISTS files_source_delete AFTER DELETE ON files
+WHEN old.source_rowid IS NOT NULL BEGIN
+    DELETE FROM source_fts WHERE rowid=old.source_rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS files_source_replace AFTER UPDATE OF source_rowid ON files
+WHEN old.source_rowid IS NOT NULL AND old.source_rowid IS NOT new.source_rowid BEGIN
+    DELETE FROM source_fts WHERE rowid=old.source_rowid;
+END;
+UPDATE meta SET value='v48:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE source_rowid IS NULL
+);`)
+		return err
+	}},
+	// v50: a compact search document for each production declaration.
+	// Keep invalidation in SQLite so an older writer cannot leave a
+	// document pointing at a reused FTS row. A null recipe queues a file
+	// for reconstruction from indexed, filtered fields on reconciliation.
+	{sql: `
+CREATE TABLE IF NOT EXISTS semantic_files (
+    worktree TEXT NOT NULL,
+    path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    recipe TEXT,
+    documents BLOB,
+    PRIMARY KEY (worktree, path),
+    FOREIGN KEY (worktree, path) REFERENCES files(worktree, path)
+        ON DELETE CASCADE ON UPDATE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_semantic_pending
+    ON semantic_files(worktree, path) WHERE recipe IS NULL;
+INSERT OR IGNORE INTO semantic_files(worktree, path, language)
+    SELECT worktree, path, language FROM files;
+CREATE TRIGGER IF NOT EXISTS semantic_file_insert AFTER INSERT ON files BEGIN
+    INSERT INTO semantic_files(worktree, path, language)
+        VALUES(new.worktree, new.path, new.language);
+END;
+CREATE TRIGGER IF NOT EXISTS semantic_file_update
+    AFTER UPDATE OF content_hash, source_rowid, language, path ON files BEGIN
+    UPDATE semantic_files SET language=new.language, recipe=NULL, documents=NULL
+        WHERE worktree=new.worktree AND path=new.path;
+END;
+`},
+	// v51: a loop-closing macro can hide later C or C++ definitions.
+	// Keep the existing graph until the worktree is available. The
+	// refresh screens for the old parse error before rewriting a file.
+	{sql: `
+UPDATE files SET reparse=2 WHERE language IN ('c','cpp') AND reparse=0;
+UPDATE meta SET value='v50:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=2
+);`},
+	// v52: numbered terms in identifiers, comments and source postings.
+	// Keep any pending full refresh. Reconciliation checks the original
+	// bytes before refreshing derived data, including for unchanged files.
+	{sql: `
+UPDATE files SET refresh_terms=2 WHERE refresh_terms=0;
+UPDATE meta SET value='v51:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE refresh_terms=2
+);`},
+	// v53: a Rust tests.rs module also contains unannotated helpers.
+	// Mark helpers in place. Reset only these files' source postings:
+	// the update trigger clears their semantic documents and reindexing
+	// restores literal search without production word matches.
+	{sql: `
+UPDATE nodes SET is_test=1 WHERE file_id IN (
+    SELECT id FROM files WHERE language='rust'
+      AND (lower(path)='tests.rs' OR lower(path) GLOB '*/tests.rs')
+) AND is_test=0;
+UPDATE files SET source_rowid=NULL WHERE language='rust'
+  AND (lower(path)='tests.rs' OR lower(path) GLOB '*/tests.rs');
+UPDATE meta SET value='v52:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND source_rowid IS NULL
+      AND (lower(path)='tests.rs' OR lower(path) GLOB '*/tests.rs')
+);`},
+	// v54: imports and exports are separate from lexical call names.
+	// Keep every possible file match, even a file with no exports, so
+	// an ambiguous path cannot silently choose one implementation.
+	// Preserve earlier requests to reparse the same file.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_paths(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    specifier TEXT NOT NULL,
+    PRIMARY KEY (file_id, specifier)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_specifier ON module_paths(specifier);
+CREATE TABLE IF NOT EXISTS module_exports(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    PRIMARY KEY (file_id, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_export_node ON module_exports(node_id);
+CREATE TABLE IF NOT EXISTS module_calls(
+    edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    specifier TEXT NOT NULL,
+    name TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_call_specifier ON module_calls(specifier);
+UPDATE files SET reparse=3 WHERE language IN ('javascript','typescript','tsx') AND reparse=0;
+UPDATE meta SET value='v53:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=3
+);`},
+	// v55: a Python package can define an attribute that takes precedence
+	// over a submodule. Track this dependency for receiver calls made
+	// through a from-import. Reuse the call-only backfill introduced in v54.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"module_calls", "package_key", "TEXT NOT NULL DEFAULT ''"},
+			{"module_exports", "uncertain", "INTEGER NOT NULL DEFAULT 0"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_module_call_package ON module_calls(package_key) WHERE package_key<>'';
+CREATE TABLE IF NOT EXISTS module_members(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    PRIMARY KEY (file_id, name)
+) WITHOUT ROWID;
+UPDATE files SET reparse=3 WHERE language='python' AND reparse=0;
+UPDATE meta SET value='v54:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='python' AND reparse=3
+);`)
+		return err
+	}},
+	// v56: unqualified calls to package functions use the existing
+	// module tables. Refresh the bindings without rewriting search terms.
+	{sql: `
+UPDATE files SET reparse=3 WHERE language='go' AND reparse=0;
+UPDATE meta SET value='v55:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='go' AND reparse=3
+);`},
+	// v57: earlier Go grammars can lose complete declarations after
+	// new(value). A pending module pass also checks for this damage.
+	{sql: `
+CREATE INDEX IF NOT EXISTS idx_module_member_name ON module_members(name);
+UPDATE files SET reparse=4 WHERE language='go' AND reparse=0;
+UPDATE meta SET value='v56:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='go' AND reparse=4
+);`},
+	// v58: recover the receiver syntax of Rust impl blocks. No new
+	// search documents, graph edges or journal entries are required.
+	{sql: `
+UPDATE files SET reparse=5 WHERE language='rust' AND reparse=0
+    AND id IN (SELECT file_id FROM nodes WHERE kind='impl');
+UPDATE meta SET value='v57:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND reparse=5
+);`},
+	// v59: a C++ template can disambiguate a .h file despite errors
+	// elsewhere. The next index checks C headers and rewrites only
+	// those that change language. Keep earlier refresh work intact.
+	{sql: `
+UPDATE files SET reparse=6 WHERE language='c' AND path GLOB '*.h' AND reparse=0;
+UPDATE meta SET value='v58:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=6
+);`},
+	// v60: record explicit relative ES module re-exports. The source of
+	// the forwarding file determines these keys. A changing destination
+	// must be resolved again without rewriting its importers.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_reexports(
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    specifier TEXT NOT NULL,
+    target TEXT NOT NULL,
+    PRIMARY KEY (file_id, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_reexport_source ON module_reexports(specifier);
+UPDATE files SET reparse=7 WHERE language IN ('javascript','typescript','tsx') AND reparse=0;
+UPDATE meta SET value='v59:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=7
+);`},
+	// v61: distinguish the package declaring a Go method and the
+	// qualifier of an imported receiver type. A Go graph refresh
+	// includes the package and syntax passes requested in v56–57.
+	{run: func(ctx context.Context, c Conn) error {
+		if err := ensureColumns(ctx, c, []migrationColumn{
+			{"files", "go_package", "TEXT NOT NULL DEFAULT ''"},
+			{"call_results", "result_index", "INTEGER NOT NULL DEFAULT 0"},
+			{"call_results", "result_count", "INTEGER NOT NULL DEFAULT 1"},
+		}); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, `
+-- The package pass also checks for changed syntax. Only affected files
+-- need a new graph. Both paths refresh method bindings.
+UPDATE files SET reparse=3 WHERE language='go' AND reparse=4;
+UPDATE files SET reparse=8 WHERE language='go' AND reparse=0;
+UPDATE meta SET value='v60:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='go'
+);`)
+		return err
+	}},
+	// v62: a qualified script base used to keep only its last name.
+	// The web grammar pass also supplies pending module and re-export
+	// metadata. Check existing clauses, including embedded script blocks.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_bases (
+  edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+  specifier TEXT NOT NULL,
+  namespace TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_base_specifier ON module_bases(specifier);
+UPDATE files SET reparse=9 WHERE language IN ('javascript','typescript','tsx','vue','svelte') AND reparse=0;
+UPDATE meta SET value='v61:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language IN ('javascript','typescript','tsx','vue','svelte')
+);`},
+	// v63: revisit Rust self calls with competing targets. Reuse the
+	// receiver refresh from v58 to preserve symbol handles and the journal.
+	{sql: `
+UPDATE files SET reparse=5 WHERE language='rust' AND reparse=0 AND EXISTS (
+    SELECT 1 FROM edges e WHERE e.file_id=files.id AND e.kind='calls' AND e.dst_recv IN ('self','Self')
+      AND EXISTS (SELECT 1 FROM edge_candidates ec WHERE ec.edge_id=e.id LIMIT 1 OFFSET 1)
+);
+UPDATE meta SET value='v62:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='rust' AND reparse=5
+);`},
+	// v64: the order of Python bases affects inherited calls in other
+	// files too. The graph already has the source positions. Check the
+	// file hash and refresh calls without parsing unchanged files.
+	{sql: `
+UPDATE files SET reparse=10 WHERE language='python' AND reparse=0 AND EXISTS (
+    SELECT 1 FROM edges e WHERE e.file_id=files.id AND e.kind='extends' AND e.src_node_id IS NOT NULL
+     GROUP BY e.src_node_id HAVING count(*)>1
+);
+UPDATE meta SET value='v63:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=10
+);`},
+	// v65: resolve Python receiver annotations and constructor assignments
+	// through direct module imports. Refresh existing module metadata
+	// for importers and class providers without replacing declarations.
+	{sql: `
+CREATE TABLE IF NOT EXISTS module_types (
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    local_name TEXT NOT NULL,
+    specifier TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (file_id,local_name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_module_type_specifier ON module_types(specifier);
+UPDATE files SET reparse=3 WHERE language='python' AND reparse IN (0,10) AND (
+    EXISTS (SELECT 1 FROM nodes n WHERE n.file_id=files.id AND n.kind='class') OR
+    (EXISTS (SELECT 1 FROM type_bindings b WHERE b.file_id=files.id)
+     AND EXISTS (SELECT 1 FROM edges e WHERE e.file_id=files.id AND e.kind='imports')) OR
+    EXISTS (SELECT 1 FROM edges e CROSS JOIN module_calls mc ON mc.edge_id=e.id
+            WHERE e.file_id=files.id AND e.dst_recv='' AND mc.name<>e.dst_name)
+);
+UPDATE meta SET value='v64:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='python' AND reparse=3
+);`},
+	// v66: Java method calls and constructions now carry argument
+	// counts. Refresh both sides of the link in each affected worktree.
+	{sql: `
+UPDATE files SET reparse=1 WHERE language='java';
+UPDATE meta SET value='v65:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='java'
+);`},
+	// v67: store explicit argument types for Java overloads. A file
+	// pending the v66 refresh can supply both in the same pass.
+	{sql: `
+CREATE TABLE IF NOT EXISTS java_arguments(
+ edge_id TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+ types TEXT NOT NULL
+) WITHOUT ROWID;
+UPDATE meta SET value='v66:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='java' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='java';`},
+	// v68: a standalone macro can hide a template in a C++ source
+	// file or leave an ambiguous header indexed as C. Reuse the v59
+	// template check and keep pending loop recovery in the same pass.
+	{sql: `
+UPDATE meta SET value='v67:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE reparse=0 AND
+      (language='cpp' OR (language='c' AND path GLOB '*.h'))
+);
+UPDATE files SET reparse=6 WHERE reparse=0 AND
+  (language='cpp' OR (language='c' AND path GLOB '*.h'));`},
+	// v69: C# overloads need both the declaration types and the
+	// argument types on calls, including callers in other files.
+	{sql: `
+UPDATE meta SET value='v68:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='csharp' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='csharp';`},
+	// v70: Qualify PHP references at their source. A target may be
+	// external or imported under an alias in another namespace.
+	{sql: `
+UPDATE meta SET value='v69:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='php' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='php';`},
+	// v71: Preserve Kotlin import paths and the owner of companion
+	// members. Include importable properties and marker annotations.
+	{sql: `
+UPDATE meta SET value='v70:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='kotlin' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='kotlin';`},
+	// v72: Keep Kotlin property bindings visible to sibling methods.
+	// Recheck callers that could match a variable as a static receiver.
+	{sql: `
+UPDATE meta SET value='v71:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='kotlin' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='kotlin';`},
+	// v73: Retain the namespace and root of Ruby constructor and base
+	// class references, even if a closer class has the same leaf name.
+	{sql: `
+UPDATE meta SET value='v72:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='ruby' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='ruby';`},
+	// v74: Record array element and length argument types for Java
+	// calls. Reconsider overloads that take a reference array.
+	{sql: `
+UPDATE meta SET value='v73:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='java' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='java';`},
+	// v75: Preserve the file identity and metadata change time seen by
+	// the indexer. Keep completed clean Git tokens. The next listing on
+	// a system with these fields checks older rows against their hashes.
+	{run: func(ctx context.Context, c Conn) error {
+		return ensureColumns(ctx, c, []migrationColumn{
+			{"files", "inode", "INTEGER NOT NULL DEFAULT 0"},
+			{"files", "ctime_ns", "INTEGER NOT NULL DEFAULT 0"},
+		})
+	}},
+	// v76: Recover C++ namespaces and conditional methods. Both the
+	// declaration and the caller can supply a new argument count.
+	{sql: `
+UPDATE meta SET value='v75:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='cpp' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='cpp';`},
+	// v77: A post-edit hook could update declarations, leave the prior
+	// Git token in place, and miss a later undo. Keep completed graphs
+	// available but require a new listing before treating one as current.
+	{sql: `UPDATE meta SET value='v76:' || value WHERE key GLOB 'graph_token:*' AND value<>'';`},
+}
+
+type migrationColumn struct{ table, name, def string }
+
+// Additive migrations may be replayed after a version rollback. All
+// identifiers and type declarations here come from the migration list.
+func ensureColumns(ctx context.Context, c Conn, columns []migrationColumn) error {
+	for _, col := range columns {
+		var exists bool
+		if err := c.QueryRowContext(ctx,
+			"SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)", col.table, col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := c.ExecContext(ctx, "ALTER TABLE "+col.table+" ADD COLUMN "+col.name+" "+col.def); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // wipeCodeGraph runs inside the migration's transaction, rebuilding the code
@@ -781,10 +1401,9 @@ func Migrate(db *sql.DB) error {
 	// attempt, and this bounded backoff covers the case where even that is exceeded
 	// under a sustained concurrent write lock (e.g. a long graph reconcile). Without
 	// it a single contended BEGIN IMMEDIATE hard-failed with "database is locked",
-	// taking down MCP startup and doctor. An already-migrated store makes each
-	// attempt a cheap no-op apart from its lock acquisition.
+	// taking down MCP startup and doctor. A current store needs one version read.
 	for attempt := 0; ; attempt++ {
-		err := migrateOnce(ctx, db, migrations)
+		err := applySchema(ctx, db, migrations[:], true)
 		if err == nil || !IsBusy(err) || attempt >= maxWriteRetries {
 			return err
 		}
@@ -792,7 +1411,7 @@ func Migrate(db *sql.DB) error {
 	}
 }
 
-func migrateOnce(ctx context.Context, db *sql.DB, list []migration) error {
+func applySchema(ctx context.Context, db *sql.DB, list []migration, fresh bool) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -816,7 +1435,10 @@ func migrateOnce(ctx context.Context, db *sql.DB, list []migration) error {
 	if current >= len(list) {
 		return nil
 	}
+	return migratePending(ctx, conn, list, fresh)
+}
 
+func migratePending(ctx context.Context, conn *sql.Conn, list []migration, fresh bool) error {
 	// Slow path: a migration is pending. Take the IMMEDIATE write lock and
 	// re-read user_version under it — another process may have applied the
 	// migrations between our lock-free read and acquiring the lock, so the apply
@@ -830,8 +1452,33 @@ func migrateOnce(ctx context.Context, db *sql.DB, list []migration) error {
 		return e
 	}
 
+	var current int
 	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
 		return rollback(err)
+	}
+	if current < 0 {
+		return rollback(fmt.Errorf("invalid schema version %d", current))
+	}
+	if current >= len(list) {
+		// A newer binary may have won the lock. Never lower its version
+		// stamp or its next open could replay completed migrations.
+		_, err := conn.ExecContext(ctx, "ROLLBACK")
+		return err
+	}
+	// Check emptiness only under the same lock as the version recheck.
+	// An unversioned database may already contain tables. In that case
+	// preserve the ordinary migration path, including any errors.
+	if fresh && current == 0 && len(list) >= freshVersion {
+		var empty bool
+		if err := conn.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)").Scan(&empty); err != nil {
+			return rollback(err)
+		}
+		if empty {
+			if _, err := conn.ExecContext(ctx, freshSchema); err != nil {
+				return rollback(fmt.Errorf("create schema %d: %w", freshVersion, err))
+			}
+			current = freshVersion
+		}
 	}
 	for i := current; i < len(list); i++ {
 		if err := list[i].apply(ctx, conn); err != nil {

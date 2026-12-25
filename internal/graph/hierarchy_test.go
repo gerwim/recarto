@@ -91,7 +91,7 @@ export class C extends Base implements I1, I2 {}
 		{"IndexQueue", "up", []string{"Source implements"}},
 		{"C", "up", []string{"Base extends", "I1 implements", "I2 implements"}},
 		{"I1", "down", []string{"C implements"}},
-		{"Base", "down", []string{"C implements"}},
+		{"Base", "down", []string{"C extends"}},
 	} {
 		got, err := e.Implementations(ctx, "/wt", tc.symbol, tc.direction, 10)
 		if err != nil {
@@ -116,7 +116,7 @@ export class C extends Base implements I1, I2 {}
 	}
 }
 
-func relNames(rs []TypeRelation) map[string]bool {
+func relNames(rs []SearchResult) map[string]bool {
 	out := map[string]bool{}
 	for _, r := range rs {
 		out[r.Name] = true
@@ -130,4 +130,81 @@ func keys(m map[string]bool) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestImplementationsScopeAndEvidence(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"service.cs": []byte(`namespace App.Services;
+interface IJob {}
+class Worker : IJob {}
+class Specialized : Worker {}
+class Other : Vendor.IJob {}
+`),
+		"extra.cs": []byte(`namespace Extra;
+interface IJob {}
+class ExtraWorker : IJob {}
+`),
+	})
+	ctx := t.Context()
+	results, err := e.Search(ctx, wt, "App.Services.IJob", "", "", 1)
+	if err != nil || len(results) != 1 || results[0].QualifiedName != "App.Services.IJob" {
+		t.Fatalf("definition %+v %v", results, err)
+	}
+	for _, name := range []string{"Services.IJob", "App.Services.IJob", results[0].Ref()} {
+		hits, err := e.Implementations(ctx, wt, name, "down", 10)
+		if err != nil || len(hits) != 1 || hits[0].Name != "Worker" || hits[0].Relation != "implements" {
+			t.Errorf("%s down: %v, %v", name, hits, err)
+		}
+	}
+	for _, tc := range []struct{ name, dir, want, relation string }{
+		{"Services.Worker", "up", "IJob", "implements"},
+		{"Services.Worker", "down", "Specialized", "extends"},
+		{"Services.Specialized", "up", "Worker", "extends"},
+		{"Vendor.IJob", "down", "Other", "extends"},
+	} {
+		hits, err := e.Implementations(ctx, wt, tc.name, tc.dir, 10)
+		if err != nil || len(hits) != 1 || hits[0].Name != tc.want || hits[0].Relation != tc.relation || hits[0].NameOnly() != (tc.name == "Vendor.IJob") {
+			t.Errorf("%s %s: %v, %v", tc.name, tc.dir, hits, err)
+		}
+	}
+	if _, err := e.Implementations(ctx, wt, "Worker", "sideways", 10); err == nil {
+		t.Error("invalid direction silently treated as down")
+	}
+	if _, err := e.Implementations(ctx, wt, results[0].Ref()+"bad", "down", 10); err == nil {
+		t.Error("stale reference accepted")
+	}
+}
+
+func TestImplementationRefsIsolateSameNamedBases(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"one.py": []byte("class Root: pass\nclass First(Root): pass\n"),
+		"two.py": []byte("class Root: pass\nclass Second(Root): pass\n"),
+	})
+	ctx := t.Context()
+	rows, err := e.TaskSymbols(ctx, wt, TaskHints{Names: []string{"Root"}}, 10)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("expected two roots: %+v %v", rows, err)
+	}
+	for _, root := range rows {
+		hits, err := e.Implementations(ctx, wt, root.Ref(), "down", 10)
+		if err != nil || len(hits) != 1 || hits[0].Path != root.Path || hits[0].Relation != "extends" {
+			t.Errorf("%s %+v, %v", root.Path, hits, err)
+		}
+	}
+}
+
+func TestRustSupertypesFromTypeRef(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"model.rs": []byte("pub trait Report {}\npub struct Item;\n"),
+		"impl.rs":  []byte("impl Report for Item {}\n"),
+	})
+	ctx := t.Context()
+	hits, err := e.Search(ctx, wt, "Item", "struct", "rust", 1)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("item: %v, %v", hits, err)
+	}
+	sup, err := e.Implementations(ctx, wt, hits[0].Ref(), "up", 10)
+	if err != nil || len(sup) != 1 || sup[0].Name != "Report" || sup[0].Relation != "implements" {
+		t.Errorf("from type: %+v, %v", sup, err)
+	}
 }

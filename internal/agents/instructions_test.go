@@ -10,7 +10,19 @@ import (
 
 func TestInstructionsCoachesCandidateSymbols(t *testing.T) {
 	if !strings.Contains(Instructions(nil), "candidate_symbols") {
-		t.Error("Instructions block should coach agents to pass candidate_symbols to search_graph")
+		t.Error("Instructions should distinguish suggested names from the original question")
+	}
+}
+
+func TestInstructionsOfferSeparateSourceOptions(t *testing.T) {
+	// The MCP handler rejects requests that combine these options.
+	guide := Instructions(features.Set{features.MemoryTools: false})
+	if !strings.Contains(guide, "original question as `task` with `evidence=\"auto_v1\"`") || !strings.Contains(guide, "`include_snippet=true` for one body or `evidence=\"passages_v1\"`") {
+		t.Error("guide should present the source options as alternatives")
+	}
+	off := Instructions(features.Set{features.GraphTools: false})
+	if strings.Contains(off, "include_snippet") || strings.Contains(off, "passages_v1") || strings.Contains(off, "auto_v1") || strings.Contains(off, "candidate_symbols") {
+		t.Error("source options require graph tools")
 	}
 }
 
@@ -48,8 +60,8 @@ func TestInstructionsExplainJustInTimeAnchoring(t *testing.T) {
 }
 
 func TestInstructionsFitBudget(t *testing.T) {
-	if n := len(recartoBlockBegin + "\n" + Instructions(nil) + "\n" + recartoBlockEnd); n > 2500 {
-		t.Errorf("instructions block is %d characters with every feature on, want at most 2500", n)
+	if n := len(recartoBlockBegin + "\n" + Instructions(nil) + "\n" + recartoBlockEnd); n > 1550 {
+		t.Errorf("instructions block is %d characters with every feature on, want at most 1550", n)
 	}
 }
 
@@ -76,6 +88,7 @@ var (
 		"get_memory", "list_memory", "complete_todo", "forget_memory", "rate_memory",
 	}
 	graphNames = []string{
+		"get_task_context", "analyze_impact",
 		"search_graph", "trace_call_path", "get_architecture", "query_graph",
 		"search_content", "get_code_snippet", "get_file_outline",
 		"find_implementations", "find_annotated", "find_references", "get_graph_delta",

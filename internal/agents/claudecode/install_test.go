@@ -259,16 +259,17 @@ func TestInstallAddsPerCommandShellHooks(t *testing.T) {
 // reporting them present.
 func TestSyncHooksRefreshesChangedIf(t *testing.T) {
 	settings := map[string]any{}
-	for _, hs := range hookSpecs("recarto") {
+	desired := hookSpecs("recarto", agents.Paths{})
+	for _, hs := range desired {
 		if hs.ifRule != "" {
 			hs.ifRule = "Bash(*)"
 		}
 		appendHook(settings, hs)
 	}
-	if got := syncHooks(settings, "recarto"); got == "already present" {
+	if got := syncHooks(settings, desired); got == "already present" {
 		t.Fatalf("syncHooks = %q with stale if filters", got)
 	}
-	if got := syncHooks(settings, "recarto"); got != "already present" {
+	if got := syncHooks(settings, desired); got != "already present" {
 		t.Errorf("second syncHooks = %q, want already present", got)
 	}
 }
@@ -361,6 +362,7 @@ func windowsHandlers(t *testing.T, settingsPath, binary string) map[string]int {
 // wantWindowsHandlers is every recarto hook once, in exec form.
 func wantWindowsHandlers() map[string]int {
 	want := map[string]int{
+		"UserPromptSubmit\t\t\thook task-context --agent claude":   1,
 		"SessionStart\t\t\thook session-start --agent claude":      1,
 		"PostToolUse\tRead\t\thook post-read --agent claude":       1,
 		"PostToolUse\tEdit|Write\t\thook post-edit --agent claude": 1,

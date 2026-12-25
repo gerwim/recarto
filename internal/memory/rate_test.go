@@ -449,7 +449,7 @@ func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
 	skewRateID := "skew-rate-target"
 	skewRateRec := ToWireRecord(&Record{
 		ID: skewRateID, Kind: KindDecision, Title: "skew rate",
-		Body: "configure timeout parameter alpha for remote worker pool",
+		Body:      "configure timeout parameter alpha for remote worker pool",
 		CreatedAt: futureAt, UpdatedAt: futureAt, Status: "active", Confidence: 1.0,
 	})
 	if _, _, err := origin.SyncApply(ctx, skewRateRec); err != nil {
@@ -471,7 +471,7 @@ func TestRateSameMillisecondReplacementSyncConvergence(t *testing.T) {
 	skewRecID := "skew-record-target"
 	skewRecWire := ToWireRecord(&Record{
 		ID: skewRecID, Kind: KindLearning, Title: "skew record",
-		Body: "enable legacy cache backend v1 for local development",
+		Body:      "enable legacy cache backend v1 for local development",
 		CreatedAt: futureAt, UpdatedAt: futureAt, Status: "active", Confidence: 1.0,
 	})
 	if _, _, err := origin.SyncApply(ctx, skewRecWire); err != nil {

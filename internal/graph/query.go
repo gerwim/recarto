@@ -47,6 +47,10 @@ type QueryNode struct {
 	Line          int
 }
 
+// Keep SQLite's case-insensitive ASCII substring matching while treating
+// punctuation in an identifier as data, including the escape character.
+var escapeLike = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
 // Query runs a constrained structured query over the worktree's graph.
 func (e *Engine) Query(ctx context.Context, worktree string, spec QuerySpec) ([]QueryNode, error) {
 	if spec.IsEmpty() {
@@ -67,8 +71,8 @@ SELECT n.id, n.name, n.qualified_name, n.kind, f.path, n.start_line, n.signature
 		args = append(args, spec.Kind)
 	}
 	if spec.NameLike != "" {
-		b.WriteString(" AND (n.name LIKE ? OR n.qualified_name LIKE ?)")
-		like := "%" + canonicalSymbol(spec.NameLike) + "%"
+		b.WriteString(" AND (n.name LIKE ? ESCAPE '!' OR n.qualified_name LIKE ? ESCAPE '!')")
+		like := "%" + escapeLike.Replace(canonicalSymbol(spec.NameLike)) + "%"
 		args = append(args, like, like)
 	}
 	if spec.Path != "" {
@@ -89,14 +93,14 @@ SELECT n.id, n.name, n.qualified_name, n.kind, f.path, n.start_line, n.signature
 	}
 	// path+line break qualified-name ties (partial classes) so the page is
 	// stable across reindexes instead of following insertion order.
-	b.WriteString(" ORDER BY n.qualified_name, f.path, n.start_line LIMIT ?")
+	b.WriteString(" ORDER BY n.qualified_name, f.path, n.start_line, n.start_byte, n.kind LIMIT ?")
 	args = append(args, limit)
 
 	rows, err := e.st.DB.QueryContext(ctx, b.String(), args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []QueryNode
 	for rows.Next() {
 		var n QueryNode

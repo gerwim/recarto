@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestCheckpointTruncatesWAL: after a run of committed writes grows the WAL,
@@ -18,7 +20,7 @@ func TestCheckpointTruncatesWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	ctx := context.Background()
 	for i := range 300 {

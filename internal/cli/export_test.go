@@ -5,12 +5,14 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/gerwim/recarto/internal/clock"
+	"github.com/gerwim/recarto/internal/fullexport"
 	"github.com/gerwim/recarto/internal/gitctx"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/memory"
@@ -28,7 +30,11 @@ func seedCacheStore(t *testing.T, cacheDir, dirName, rootCommit, body string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := st.WriteTx(ctx, func(c store.Conn) error {
 		for _, kv := range [][2]string{{"repo_name", dirName}, {"root_commit", rootCommit}} {
 			if _, err := c.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES (?, ?)`, kv[0], kv[1]); err != nil {
@@ -52,7 +58,11 @@ func readArchiveEntries(t *testing.T, path string) []syncwire.ExportEntry {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	gzr, err := gzip.NewReader(f)
 	if err != nil {
 		t.Fatal(err)
@@ -167,4 +177,85 @@ func TestExportPushWithStdoutOutputIsRejected(t *testing.T) {
 
 func contains(haystack, needle string) bool {
 	return bytes.Contains([]byte(haystack), []byte(needle))
+}
+
+func TestExportFailureKeepsPreviousArchive(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("RECARTO_CACHE_DIR", cache)
+	if err := os.MkdirAll(filepath.Join(cache, "broken", "store.db"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	output := t.TempDir()
+	path := filepath.Join(output, "history.gz")
+	if err := os.WriteFile(path, []byte("prior backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	if err := Export(t.Context(), &log, []string{"--out", path}); err == nil {
+		t.Fatal("opened a directory as a store")
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != "prior backup" {
+		t.Fatalf("old export changed: %q, %v", after, err)
+	}
+	if files, err := os.ReadDir(output); err != nil || len(files) != 1 {
+		t.Fatalf("stray temporary output: %v, %v", files, err)
+	}
+	if log.Len() != 0 {
+		t.Errorf("success message after failure: %s", log.String())
+	}
+}
+
+func TestExportToStreamReturnsOnlyArchive(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("RECARTO_CACHE_DIR", cache)
+	seedCacheStore(t, cache, "project", "0123456789abcdef0123456789abcdef01234567", "verify compressed output")
+	var out bytes.Buffer
+	if err := Export(t.Context(), &out, []string{"--out", "-"}); err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := gz.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	stats, err := fullexport.Read(gz, func(syncwire.ExportEntry) error { return nil })
+	if err != nil || stats.Records != 1 {
+		t.Fatalf("output was not a clean archive: %+v, %v", stats, err)
+	}
+}
+
+func TestExportReportsClosedOutput(t *testing.T) {
+	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
+	for _, out := range []string{"-", filepath.Join(t.TempDir(), "history.gz")} {
+		r, w := io.Pipe()
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err := Export(t.Context(), w, []string{"--out", out})
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("closed output for %q: %v", out, err)
+		}
+	}
+}
+
+func TestExportDeclinesSymlinkDestination(t *testing.T) {
+	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "other"), filepath.Join(dir, "export.gz")
+	if err := os.WriteFile(target, []byte("untouched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := Export(t.Context(), io.Discard, []string{"--out", link}); err == nil {
+		t.Fatal("accepted a symlink")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "untouched" {
+		t.Errorf("symlink target changed: %q, %v", got, err)
+	}
 }

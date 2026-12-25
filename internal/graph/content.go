@@ -3,17 +3,12 @@ package graph
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io/fs"
-	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
-	"regexp/syntax"
-	"runtime"
-	"sort"
+	"slices"
 	"strings"
-	"sync"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
@@ -22,12 +17,16 @@ import (
 // with the enclosing symbol from the graph so the LLM gets grep-style recall
 // plus structural context in a single result.
 type ContentMatch struct {
+	isTest bool
 	Path   string // repo-relative, slash-separated
 	Line   int    // 1-based line number
 	Text   string // the matching line, trimmed and length-capped
 	Symbol string // qualified name of the enclosing definition, or "" at file scope
 	Kind   string // kind of the enclosing definition (method, class, …)
 }
+
+// IsTest covers test files and inline tests identified by the index.
+func (m ContentMatch) IsTest() bool { return m.isTest || isTestPath(m.Path) }
 
 // ContentSearchOpts tunes a content search.
 type ContentSearchOpts struct {
@@ -39,6 +38,7 @@ type ContentSearchOpts struct {
 	MaxPerFile int    // max matches per file (default 5)
 	Offset     int    // skip the first N matches of the stable result order (paging)
 	NoSymbols  bool   // leave matches without enclosing-symbol attribution
+	CountOnly  bool   // compute totals without collecting lines or symbols
 }
 
 // ListError is a content search that could not list its worktree's files.
@@ -49,8 +49,8 @@ func (e *ListError) Unwrap() error { return e.Err }
 
 // CanList reports, as a *ListError, why worktree's files cannot be listed the
 // way a content search without language lists them (git, else a walk).
-func CanList(worktree string) error {
-	_, err := listSearchableFiles(worktree)
+func CanList(ctx context.Context, worktree string) error {
+	_, err := listSearchableFiles(ctx, worktree)
 	if err != nil {
 		return &ListError{Err: err}
 	}
@@ -62,22 +62,26 @@ func CanList(worktree string) error {
 // truncate silently and grep-style "I've seen every hit" reasoning is wrong.
 type ContentMeta struct {
 	Total         int  // every matching line across all matching files, both caps ignored
+	Unreadable    int  // regular files skipped because of a read failure
+	Available     int  // lines reachable by paging after the per-file cap
 	Shown         int  // number of matches actually returned (== len(result))
-	Truncated     bool // Total > Shown: some matches were withheld
+	Truncated     bool // lines remain beyond this page or were withheld by the per-file cap
 	PerFileCapped bool // at least one file had more matches than MaxPerFile
 }
 
-// nodeSpan carries a node's identity and byte range for enclosing-symbol lookup.
-type nodeSpan struct {
-	qn, kind   string
-	start, end int64
+// ReadWarning distinguishes a partial scan from an exhaustive miss.
+func (m ContentMeta) ReadWarning() string {
+	if m.Unreadable == 0 {
+		return ""
+	}
+	if m.Unreadable == 1 {
+		return "Incomplete search. One file could not be read."
+	}
+	return fmt.Sprintf("Incomplete search. %d files could not be read.", m.Unreadable)
 }
 
-// SearchContent runs a full-text (literal or regex) search over the worktree's
-// indexed source files, returning each matching line annotated with its enclosing
-// symbol. It is the structural counterpart to grep: same recall over arbitrary
-// text (string literals, error messages, config keys, call sites inside bodies),
-// but every hit is placed in the code graph.
+// SearchContent searches the live worktree, including unindexed text.
+// Hits in unchanged source files also include their enclosing symbol.
 func (e *Engine) SearchContent(ctx context.Context, worktree, pattern string, opts ContentSearchOpts) ([]ContentMatch, error) {
 	matches, _, err := e.SearchContentWithMeta(ctx, worktree, pattern, opts)
 	return matches, err
@@ -88,50 +92,33 @@ func (e *Engine) SearchContent(ctx context.Context, worktree, pattern string, op
 // global limit and the per-file cap) so the caller can report "showing N of M"
 // instead of presenting a silently-truncated page as the whole answer.
 func (e *Engine) SearchContentWithMeta(ctx context.Context, worktree, pattern string, opts ContentSearchOpts) ([]ContentMatch, ContentMeta, error) {
-	if opts.Limit <= 0 {
+	re, err := compilePattern(pattern, opts.Regex, opts.IgnoreCase)
+	if err != nil {
+		return nil, ContentMeta{}, err
+	}
+	matcher := newLineMatcher(re)
+	page, meta, err := e.searchContent(ctx, worktree, matcher, opts)
+	if err == nil {
+		_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
+	}
+	return page, meta, err
+}
+
+// searchContent is shared by plain text searches and the reference
+// fallback. Only the public operation records a query in the ledger.
+func (e *Engine) searchContent(ctx context.Context, worktree string, matcher lineMatcher, opts ContentSearchOpts) ([]ContentMatch, ContentMeta, error) {
+	if opts.CountOnly {
+		opts.Offset, opts.Limit = 0, 0
+	} else if opts.Limit <= 0 {
 		opts.Limit = DefaultContentLimit
 	}
 	if opts.MaxPerFile <= 0 {
 		opts.MaxPerFile = 5
 	}
 	var meta ContentMeta
-
-	re, err := compilePattern(pattern, opts.Regex, opts.IgnoreCase)
+	paths, err := e.contentPaths(ctx, worktree, opts.Language)
 	if err != nil {
 		return nil, meta, err
-	}
-
-	// File set. A language filter only makes sense for parsed code, so it stays
-	// scoped to the index (files table). Without one, grep scans the whole
-	// worktree — including config/build/docs/data files the indexer never parsed
-	// (.csproj, .json, .md, .yaml) — so it is a true ripgrep replacement and an
-	// agent never has to shell out for a file the graph happens not to cover.
-	var paths []string
-	if opts.Language != "" {
-		rows, err := e.st.DB.QueryContext(ctx,
-			`SELECT path FROM files WHERE worktree = ? AND language = ? ORDER BY path`,
-			worktree, opts.Language)
-		if err != nil {
-			return nil, meta, err
-		}
-		for rows.Next() {
-			var p string
-			if err := rows.Scan(&p); err != nil {
-				rows.Close()
-				return nil, meta, err
-			}
-			paths = append(paths, p)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, meta, err
-		}
-	} else {
-		all, lerr := listSearchableFiles(worktree)
-		if lerr != nil {
-			return nil, meta, &ListError{Err: lerr}
-		}
-		paths = all
 	}
 	if opts.PathGlob != "" {
 		kept := paths[:0]
@@ -143,241 +130,106 @@ func (e *Engine) SearchContentWithMeta(ctx context.Context, worktree, pattern st
 		paths = kept
 	}
 
-	// Scan files in parallel: reading + matching is embarrassingly parallel and
-	// dominated by bytes throughput (a serial pass over a multi-hundred-MB
-	// worktree was the whole latency). Workers fill results[i] for paths[i]; the
-	// merge below runs sequentially in path order, so output order, caps, and
-	// meta are byte-identical to the serial form.
-	//
-	// requiredLiteral is the second lever: a literal that provably occurs in
-	// every match lets the common no-match file be rejected with one
-	// bytes.Contains pass instead of a full regex scan.
-	prefilter := requiredLiteral(re.String())
-	results := make([]*fileScan, len(paths))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.NumCPU())
-	for i, p := range paths {
-		if hasBinaryExt(p) {
-			continue // image/archive/compiled blob: never grep-able text
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(i int, p string) {
-			defer func() { <-sem; wg.Done() }()
-			results[i] = e.scanFile(ctx, worktree, p, re, prefilter, opts.MaxPerFile, opts.NoSymbols)
-		}(i, p)
+	root, err := openWorktree(worktree)
+	if err != nil {
+		return nil, meta, &ListError{Err: err}
 	}
-	wg.Wait()
-
-	var hand, gen []ContentMatch
-	for _, r := range results {
-		if r == nil || r.err != nil {
-			continue // unreadable/binary/no-match files contribute nothing
-		}
-		bucket := &hand
-		if isGeneratedPath(r.path) {
-			bucket = &gen
-		}
-		*bucket = append(*bucket, r.matches...)
-		meta.Total += r.total
-		if r.total > opts.MaxPerFile {
-			meta.PerFileCapped = true
+	defer func() { _ = root.Close() }()
+	opts.Offset = max(0, opts.Offset)
+	scans := scanContent(ctx, root, orderedTextFiles(paths), matcher, opts)
+	if err := ctx.Err(); err != nil {
+		return nil, meta, err
+	}
+	page, meta := contentPage(scans, opts)
+	if !opts.NoSymbols {
+		if err := e.attributeContent(ctx, worktree, page); err != nil {
+			return nil, meta, err
 		}
 	}
-	// Generated-file matches sink below hand-written ones (mirrors search), then
-	// the combined list is capped to the budget. Nothing hand-written is dropped
-	// before a generated hit.
-	out := append(hand, gen...)
-	// Offset pages through the MATERIALIZED ordering (hand-written before
-	// generated, path order, after the per-file cap) — the same stable order
-	// every call returns, so offset+limit walks it without overlap. Matches
-	// withheld by MaxPerFile are never in this list: when per_file_capped is
-	// set, paging deeper cannot reach them — raise MaxPerFile instead.
-	// Overshooting is an empty page, not an error.
-	if opts.Offset > 0 {
-		if opts.Offset >= len(out) {
-			out = out[:0]
-		} else {
-			out = out[opts.Offset:]
-		}
+	out := make([]ContentMatch, len(page))
+	for i := range page {
+		out[i] = page[i].ContentMatch
 	}
-	if len(out) > opts.Limit {
-		out = out[:opts.Limit]
-	}
-	meta.Shown = len(out)
-	meta.Truncated = meta.Total > opts.Offset+meta.Shown
-	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
 	return out, meta, nil
 }
 
-// fileScan is one file's scan result: its kept (capped) matches and the true
-// per-line match count, produced by a parallel worker and merged in path order.
-type fileScan struct {
-	path    string
-	matches []ContentMatch
-	total   int
-	err     error
+// Without a language filter, search text files of any type. A language
+// filter restricts the scan to the index. Re-check live Git membership
+// because an ignore rule can change before the next index refresh.
+func (e *Engine) contentPaths(ctx context.Context, worktree, language string) ([]string, error) {
+	if language == "" {
+		paths, err := listSearchableFiles(ctx, worktree)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, &ListError{Err: err}
+		}
+		return paths, nil
+	}
+	listed, err := liveGitPaths(ctx, worktree)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := e.st.DB.QueryContext(ctx, `SELECT path FROM files WHERE worktree=? AND language=? ORDER BY path`, worktree, language)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if listed == nil || listed[p] {
+			paths = append(paths, p)
+		}
+	}
+	return paths, rows.Err()
 }
 
-// scanFile greps one file. It returns nil when the file contributes nothing (a
-// vanished/binary file, or simply no match) so the merge can skip it without
-// distinguishing the cases. The per-LINE regex semantics are preserved exactly:
-// each line is matched on its own, so ^ anchors to the line and a cross-line
-// pattern never matches — identical to the original SplitAfter loop, but
-// without materializing the file as strings.
-func (e *Engine) scanFile(ctx context.Context, worktree, p string, re *regexp.Regexp, prefilter string, maxPerFile int, noSymbols bool) *fileScan {
-	content, err := os.ReadFile(filepath.Join(worktree, filepath.FromSlash(p)))
-	if err != nil {
-		return nil // file vanished since listing; skip
+// liveGitPaths checks indexed candidates against Git's current ignore
+// rules. A nil set means the worktree is outside Git.
+func liveGitPaths(ctx context.Context, worktree string, paths ...string) (map[string]bool, error) {
+	if !hasGitDir(worktree) {
+		return nil, nil
 	}
-	if looksBinary(content) {
-		return nil // NUL byte in the head ⇒ binary; lines would be garbage tokens
-	}
-	// Whole-file pre-filter: the large majority of files contain no match. When a
-	// required literal is known, one sub-string pass rejects them; otherwise an
-	// unanchored pattern is gated by one whole-file regex pass. An ^/$-anchored
-	// pattern means something different against the whole file than against each
-	// line (the loop below matches per line), so the regex gate is unsound for it
-	// — the old form silently made `^foo` match nothing — and is skipped.
-	switch {
-	case prefilter != "":
-		if !bytes.Contains(content, []byte(prefilter)) {
-			return nil
-		}
-	case !hasLineAnchors(re.String()):
-		if !re.Match(content) {
-			return nil
-		}
-	}
-	var spans fileSpanSet
-	if !noSymbols {
-		var serr error
-		spans, serr = e.fileSpans(ctx, worktree, p)
-		if serr != nil {
-			return &fileScan{path: p, err: serr}
-		}
-	}
-	fs := &fileScan{path: p}
-	var off int64
-	lineNo := 1
-	for rest := content; len(rest) > 0; lineNo++ {
-		line := rest
-		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
-			line = rest[:i+1]
-		}
-		rest = rest[len(line):]
-		if loc := re.FindIndex(line); loc != nil {
-			fs.total++
-			if fs.total <= maxPerFile {
-				fs.matches = append(fs.matches, ContentMatch{
-					Path:   p,
-					Line:   lineNo,
-					Text:   capLine(strings.TrimSpace(strings.TrimRight(string(line), "\n"))),
-					Symbol: spans.symbolAt(off + int64(loc[0])),
-					Kind:   spans.kindAt(off + int64(loc[0])),
-				})
+	listed := make(map[string]bool, len(paths))
+	list := func(includeUntracked bool, names []string) error {
+		found, err := gitFileList(ctx, worktree, "", includeUntracked, names)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			return &ListError{Err: err}
 		}
-		off += int64(len(line))
-	}
-	if fs.total == 0 {
+		for _, p := range found {
+			listed[p] = true
+		}
 		return nil
 	}
-	return fs
-}
-
-// requiredLiteral returns a literal substring that EVERY match of the pattern
-// must contain, or "" when none can be proven. It is deliberately conservative:
-// alternations and case-folded literals yield "" (scan everything) rather than
-// risk skipping a matching file. Zero-width assertions (\b, ^, $) are skipped
-// without invalidating their siblings, so the common `\bIdentifier\b` reference
-// search gets its identifier as the filter.
-func requiredLiteral(expr string) string {
-	re, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return ""
-	}
-	return reqLit(re.Simplify())
-}
-
-func reqLit(re *syntax.Regexp) string {
-	switch re.Op {
-	case syntax.OpLiteral:
-		if re.Flags&syntax.FoldCase != 0 {
-			return "" // (?i) literal: bytes.Contains would miss folded variants
+	// With paths in unrelated directories, --others can walk the entire
+	// checkout. The index alone suffices when every candidate is tracked.
+	if len(paths) > 1 {
+		if err := list(false, paths); err != nil {
+			return nil, err
 		}
-		return string(re.Rune)
-	case syntax.OpConcat:
-		best := ""
-		for _, s := range re.Sub {
-			if l := reqLit(s); len(l) > len(best) {
-				best = l
+		var unknown []string
+		for _, p := range paths {
+			if !listed[p] {
+				unknown = append(unknown, p)
 			}
 		}
-		return best
-	case syntax.OpCapture:
-		return reqLit(re.Sub[0])
-	case syntax.OpPlus:
-		return reqLit(re.Sub[0]) // one occurrence is guaranteed
-	case syntax.OpRepeat:
-		if re.Min >= 1 {
-			return reqLit(re.Sub[0])
+		if len(unknown) == 0 {
+			return listed, nil
 		}
+		paths = unknown
 	}
-	return "" // alternation, star, quest, classes, …: nothing provably required
-}
-
-// hasLineAnchors reports whether the pattern uses ^/$ (or \A/\z) assertions,
-// which match differently against a whole file than against a single line.
-func hasLineAnchors(expr string) bool {
-	re, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return true // unparseable here ⇒ be conservative, skip the gate
+	if err := list(true, paths); err != nil {
+		return nil, err
 	}
-	var walk func(*syntax.Regexp) bool
-	walk = func(re *syntax.Regexp) bool {
-		switch re.Op {
-		case syntax.OpBeginText, syntax.OpEndText, syntax.OpBeginLine, syntax.OpEndLine:
-			return true
-		}
-		for _, s := range re.Sub {
-			if walk(s) {
-				return true
-			}
-		}
-		return false
-	}
-	return walk(re)
-}
-
-// maxLineLen caps a returned match line so one pathological minified/generated
-// line cannot blow the token budget.
-const maxLineLen = 240
-
-func capLine(s string) string {
-	if len(s) <= maxLineLen {
-		return s
-	}
-	return s[:maxLineLen] + " …"
-}
-
-// compilePattern builds the line matcher. A literal pattern is quoted so regex
-// metacharacters are matched verbatim; case-insensitivity is a regex flag either way.
-func compilePattern(pattern string, asRegex, ignoreCase bool) (*regexp.Regexp, error) {
-	expr := pattern
-	if !asRegex {
-		expr = regexp.QuoteMeta(pattern)
-	}
-	if ignoreCase {
-		expr = "(?i)" + expr
-	}
-	return regexp.Compile(expr)
-}
-
-// CheckPattern validates a content-search pattern without reading any files.
-func CheckPattern(pattern string, regex, ignoreCase bool) error {
-	_, err := compilePattern(pattern, regex, ignoreCase)
-	return err
+	return listed, nil
 }
 
 // listSearchableFiles enumerates every file grep should scan in worktree. When
@@ -386,32 +238,38 @@ func CheckPattern(pattern string, regex, ignoreCase bool) error {
 // filesystem under the directory denylist. Unlike the indexer's Source.List it
 // does NOT filter by code-language extension — grep must reach config, build,
 // docs, and data files the graph never parses.
-func listSearchableFiles(worktree string) ([]string, error) {
-	out, err := exec.Command("git", "-C", worktree,
-		"ls-files", "--cached", "--others", "--exclude-standard", "-z").Output()
+func listSearchableFiles(ctx context.Context, worktree string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	paths, err := lsFiles(ctx, worktree, "")
 	if err == nil {
-		seen := make(map[string]bool)
-		var paths []string
-		for _, rel := range strings.Split(string(out), "\x00") {
-			if rel == "" || seen[rel] {
-				continue
-			}
-			seen[rel] = true
-			paths = append(paths, rel)
-		}
-		sort.Strings(paths)
-		return paths, nil
+		slices.Sort(paths)
+		return slices.Compact(paths), nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// A failed listing inside a checkout gives us no reliable way to
+	// distinguish ignored files. Apply the same rule as the indexer.
+	if inGitRepo(ctx, worktree, "") {
+		return nil, err
 	}
 	// Not a git repo (or git missing): walk the filesystem, skipping the denylist.
-	var paths []string
 	werr := filepath.WalkDir(worktree, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if d.IsDir() {
 			if skipDir[d.Name()] {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		rel, rerr := filepath.Rel(worktree, p)
@@ -424,7 +282,7 @@ func listSearchableFiles(worktree string) ([]string, error) {
 	if werr != nil {
 		return nil, werr
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	return paths, nil
 }
 
@@ -445,10 +303,12 @@ func hasBinaryExt(p string) bool {
 	return binaryExt[strings.ToLower(filepath.Ext(p))]
 }
 
+const binaryProbe = 8000
+
 // looksBinary reports whether content is binary, detected by a NUL byte in the
 // head — the same heuristic grep and ripgrep use to skip non-text files.
 func looksBinary(content []byte) bool {
-	return bytes.IndexByte(content[:min(len(content), 8000)], 0) >= 0
+	return bytes.IndexByte(content[:min(len(content), binaryProbe)], 0) >= 0
 }
 
 // globMatch reports whether the repo-relative, slash-separated path p matches
@@ -465,55 +325,4 @@ func globMatch(glob, p string) bool {
 	}
 	ok, _ := doublestar.Match(glob, p)
 	return ok
-}
-
-// fileSpans loads the byte ranges of every definition node in a file, for
-// enclosing-symbol attribution.
-type fileSpanSet []nodeSpan
-
-func (e *Engine) fileSpans(ctx context.Context, worktree, path string) (fileSpanSet, error) {
-	rows, err := e.st.DB.QueryContext(ctx, `
-SELECT n.qualified_name, n.kind, n.start_byte, n.end_byte
-  FROM nodes n JOIN files f ON f.id = n.file_id
- WHERE f.worktree = ? AND f.path = ?`, worktree, path)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var spans fileSpanSet
-	for rows.Next() {
-		var s nodeSpan
-		if err := rows.Scan(&s.qn, &s.kind, &s.start, &s.end); err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
-	return spans, rows.Err()
-}
-
-// innermostAt returns the smallest-range span containing byte b, or nil.
-func (s fileSpanSet) innermostAt(b int64) *nodeSpan {
-	var best *nodeSpan
-	for i := range s {
-		if b >= s[i].start && b < s[i].end {
-			if best == nil || (s[i].end-s[i].start) < (best.end-best.start) {
-				best = &s[i]
-			}
-		}
-	}
-	return best
-}
-
-func (s fileSpanSet) symbolAt(b int64) string {
-	if n := s.innermostAt(b); n != nil {
-		return n.qn
-	}
-	return ""
-}
-
-func (s fileSpanSet) kindAt(b int64) string {
-	if n := s.innermostAt(b); n != nil {
-		return n.kind
-	}
-	return ""
 }

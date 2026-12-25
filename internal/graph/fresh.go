@@ -156,32 +156,42 @@ func (e *Engine) refreshResult(ctx context.Context, worktree, token string, r *r
 }
 
 // graphFresh reports whether worktree's stored graph already matches token and
-// carries no interrupted-recovery debt (pending resolve marker, missing
-// secondary indexes). Shared by EnsureFresh and ReconcileIfStale.
+// has all required indexes, with no pending resolution or document work.
+// Shared by EnsureFresh and ReconcileIfStale.
 func (e *Engine) graphFresh(ctx context.Context, worktree, token string) bool {
+	s, current := e.currentIndex(ctx, worktree, token)
+	return current && !s.needsDocuments()
+}
+
+func (e *Engine) currentIndex(ctx context.Context, worktree, token string) (indexState, bool) {
 	if token == "" {
-		return false
+		return indexState{}, false
 	}
 	s, err := readIndexState(ctx, e.st.DB, worktree)
-	return err == nil && s.finished() && s.token == token
+	return s, err == nil && s.finished() && s.token == token
+}
+
+func (s indexState) needsDocuments() bool {
+	return s.semanticPending && searchMode() == contextualSimilarity
 }
 
 // indexState is what the store records about a worktree's index.
 type indexState struct {
-	token     string // stamped by the last finished reconcile; "" when none
-	pending   bool   // a reconcile left committed writes unresolved
-	indexesOK bool   // every graph secondary index exists
-	built     bool   // outside git: a reconcile finished once (builtKey)
+	semanticPending bool   // code documents can be rebuilt without changing the graph
+	token           string // stamped by the last finished reconcile; "" when none
+	pending         bool   // a reconcile left committed writes unresolved
+	indexesOK       bool   // every graph secondary index exists
+	built           bool   // outside git: a reconcile finished once (builtKey)
 }
 
 // finished reports whether the stored graph is the output of a finished reconcile.
 func (s indexState) finished() bool { return s.token != "" && !s.pending && s.indexesOK }
 
-// readIndexState reads worktree's index state in one round trip on q; graphFresh
+// readIndexState reads worktree's index state in one round trip on q. Graph freshness
 // runs it on every graph tool call (~65µs on the bench box; see BenchmarkGraphFresh).
 func readIndexState(ctx context.Context, q store.Conn, worktree string) (indexState, error) {
-	args := make([]any, 0, len(graphSecondaryIndexes)+3)
-	args = append(args, graphTokenKey+worktree, resolvePendingKey(worktree), builtKey(worktree))
+	args := make([]any, 0, len(graphSecondaryIndexes)+4)
+	args = append(args, graphTokenKey+worktree, resolvePendingKey(worktree), builtKey(worktree), worktree)
 	ph := make([]string, len(graphSecondaryIndexes))
 	for i, ix := range graphSecondaryIndexes {
 		args = append(args, ix.name)
@@ -193,9 +203,10 @@ func readIndexState(ctx context.Context, q store.Conn, worktree string) (indexSt
 		`SELECT COALESCE((SELECT value FROM meta WHERE key=?1), ''),
 		        EXISTS(SELECT 1 FROM meta WHERE key=?2),
 		        EXISTS(SELECT 1 FROM meta WHERE key=?3),
+		        EXISTS(SELECT 1 FROM semantic_files WHERE worktree=?4 AND recipe IS NULL),
 		        (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (`+
 			strings.Join(ph, ",")+`))`, args...).
-		Scan(&s.token, &s.pending, &s.built, &indexes)
+		Scan(&s.token, &s.pending, &s.built, &s.semanticPending, &indexes)
 	s.indexesOK = indexes == len(graphSecondaryIndexes)
 	return s, err
 }

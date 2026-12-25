@@ -53,7 +53,7 @@ func assertClusterMembers(t *testing.T, c MemoryCluster, wantIDs ...string) {
 	}
 	got := make(map[string]bool, len(c.Members))
 	for i, m := range c.Members {
-		if i > 0 && !(c.Members[i-1].ID < m.ID) {
+		if i > 0 && c.Members[i-1].ID >= m.ID {
 			t.Fatalf("cluster members not strictly sorted by ID asc: %q >= %q", c.Members[i-1].ID, m.ID)
 		}
 		got[m.ID] = true

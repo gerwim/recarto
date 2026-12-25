@@ -31,7 +31,7 @@ func TestInsertAndGetByID(t *testing.T) {
 		Branch: "main",
 		Source: "cli",
 	}
-	st := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	st := nm.searchText()
 	set := shingleSet(nm.Body)
 	// insert runs on a transaction connection; wrap it in a WriteTx like Record does.
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {

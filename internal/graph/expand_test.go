@@ -29,6 +29,14 @@ func TestExpandQueryTermsSynonymBridge(t *testing.T) {
 	}
 }
 
+func TestCodeAbbreviationsInProse(t *testing.T) {
+	for _, pair := range [][2]string{{"incremented", "inc"}, {"versions", "ver"}, {"decrementing", "dec"}, {"receiving", "recv"}, {"comparison", "compare"}, {"compare", "cmp"}} {
+		if !MatchesTerm(pair[0], pair[1], false) || !slices.Contains(withSynonyms([]string{pair[0]}), pair[1]) {
+			t.Errorf("retrieval and reranking should both match %q with %q", pair[0], pair[1])
+		}
+	}
+}
+
 func TestOrMatchQuotesAndJoins(t *testing.T) {
 	if got := orMatch(nil); got != `""` {
 		t.Errorf("empty orMatch = %q, want \"\"", got)

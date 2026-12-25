@@ -1,6 +1,10 @@
 package ledger
 
-import "testing"
+import (
+	"math"
+	"strings"
+	"testing"
+)
 
 func TestEstimateTokens(t *testing.T) {
 	cases := []struct {
@@ -30,5 +34,30 @@ func TestEstimateTokensCeilBoundsTheWhole(t *testing.T) {
 		if sum < EstimateTokens(whole) {
 			t.Errorf("cut at %v: parts cost %d, whole %d", cut, sum, EstimateTokens(whole))
 		}
+	}
+}
+
+func TestByteLimitBoundsUnescapedText(t *testing.T) {
+	if ByteLimit(-1) != 0 || ByteLimit(0) != 0 || ByteLimit(math.MaxInt) != math.MaxInt {
+		t.Fatal("byte limit did not saturate")
+	}
+	text := strings.Repeat("x", 100_000)
+	for n := range len(text) + 1 {
+		cost := EstimateTokensCeil(text[:n])
+		if limit := ByteLimit(cost); limit < n || limit > n+4 {
+			t.Fatalf("%d bytes, cost %d, bound %d", n, cost, limit)
+		}
+	}
+}
+
+func TestCapacityMatchesRoundedBudget(t *testing.T) {
+	for n := 0; n <= 1200; n++ {
+		size := Capacity(n)
+		if EstimateTokensCeil(strings.Repeat("x", size)) > n || EstimateTokensCeil(strings.Repeat("x", size+1)) <= n {
+			t.Fatalf("capacity at %d: %d bytes", n, size)
+		}
+	}
+	if Capacity(math.MaxInt) != math.MaxInt || Capacity(-1) != 0 {
+		t.Error("capacity overflow")
 	}
 }

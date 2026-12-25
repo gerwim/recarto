@@ -4,11 +4,15 @@
 
 **AI-generated.** Recarto's code is written by AI coding agents, orchestrated with [Kanship](https://kanship.com).
 
-Recarto gives your coding agent a persistent brain: it remembers preferences,
-learnings, decisions, do-not-repeats and bugs across sessions, and it indexes your
-codebase into a tree-sitter symbol/call graph. Both are exposed as **MCP tools** and
-wired into each agent's **lifecycle hooks**, so the right context shows up
-automatically at session start and while you work.
+Recarto helps coding agents spend fewer tokens finding the right code and
+remembering earlier work. It indexes definitions and references with tree-sitter
+and stores decisions, fixes and preferences across sessions. An agent can ask
+for a single function, likely tests and relevant history in one MCP call.
+Lifecycle hooks supply short hints when the current request names indexed code.
+
+Use Recarto on its own or alongside an orchestrator such as Kanship. The
+orchestrator can keep its own task handoff. Recarto supplies reusable knowledge
+and code evidence for the current checkout.
 
 Everything lives in a shared per-repo SQLite cache **outside** your working tree
 (`~/.cache/recarto/<repo-id>/`), keyed by the repository and tagged per branch and
@@ -27,25 +31,52 @@ per host; see [Shell searches and file views](#shell-searches-and-file-views).
   floor; near-duplicates are reinforced, not duplicated.
 - **Bugs** — `record_bug` / `search_bugs`: searchable bug history (error, root cause,
   fix), surfaced just-in-time when you read or edit the related file.
+- **Task context** — `get_task_context` looks up code, [settings](#looking-up-settings),
+  quoted messages and related history. Use `evidence="auto_v1"` to let Recarto
+  choose locations or [source passages](#trying-source-passages) for the question.
+- **Impact** — `analyze_impact` follows incoming references up to four hops,
+  separates test code from other uses and reports confidence for each path.
 - **Code graph** — `search_graph` / `get_code_snippet` / `trace_call_path` /
   `find_implementations` / `find_annotated` / `search_content` / `get_architecture` /
   `query_graph`: query symbols, call paths, interface implementations, attribute/
   decorator usages and module structure instead of reading whole files. Re-indexed
   incrementally as the agent edits.
-  Searching by concept? Pass `search_graph` the identifier names you expect via
-  `candidate_symbols` — the agent supplies the semantic signal, the dependency-free
-  lexical engine does the lookup (no embedding model required). See
-  [the design](docs/superpowers/specs/2026-06-04-query-guided-search-design.md).
+  Ask a [plain-language question](#finding-code-by-intent) when you don't know
+  the symbol. If you have likely names, pass them in `candidate_symbols`.
 - **Session injection** — at session start Recarto injects the most relevant memories
   for the current branch, a compact module map, and recent bugs.
 - **HTTP memory sync** (optional) — converge memories across machines working the same
   repo, while staying fully functional offline. See
   [Sharing memory across machines](#sharing-memory-across-machines-http-sync).
 
-Memory recall embeds with the in-binary Model2Vec `potion-base-8M` model (MIT; its
-WordPiece vocabulary derives from BERT/BGE) and adds about 8 MB to the binary. Set
-`RECARTO_SEMANTIC=0` to use lexical-only ranking or `RECARTO_RECALL_FLOOR=0` to disable
-the relevance floor.
+Memory recall and code search use the local Model2Vec
+[`potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M)
+model (about 8 MB, MIT). For task descriptions of three or more words,
+memory recall also uses
+[`all-MiniLM-L6-v2`](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+(about 22 MiB, Apache-2.0) to rerank up to 24 candidates per store.
+Both models ship in the binary. Searches need no service, API key or download.
+
+Recarto computes and saves contextual MiniLM vectors in SQLite when a note
+is recorded (or on the first question about an imported note). Short notes
+use one 128-token WordPiece window over the title and start of the body;
+longer notes store up to six overlapping title-prefixed windows so details
+later in the body are covered without extra query-time transformer passes.
+BM25 and reference matching still cover the whole note. Session start and
+lexical hooks skip the extra pass.
+
+- Set `RECARTO_SEMANTIC=fast` to use only the lightweight model.
+- Set `RECARTO_SEMANTIC=0` to disable local embeddings.
+- Set `RECARTO_RECALL_FLOOR=0` to disable the memory relevance floor.
+
+Long-running MCP servers cache up to 16,384 full first-pass vectors per
+store. For larger stores the default model can keep compact bounds for up
+to 57,344 notes. Recarto skips a full vector only when it cannot change the
+shortlist. It scores contenders, text matches and any remaining notes using
+the original vectors. The revision check and reads share a SQLite snapshot
+so edits from other processes invalidate the cache. Restarting a server
+reuses embeddings saved in SQLite. Query vectors live for one request.
+Code search separately caches up to 2,048 encoded symbol descriptions.
 
 ## Install
 
@@ -144,6 +175,60 @@ recarto update --yes           # skip prompts (always installs the latest)
 read-only path (e.g. `/usr/local/bin`), re-run with the privileges needed to replace
 it. Development builds (non-release versions) are always offered the latest release.
 
+When upgrading from schema 33 to 45, Recarto rebuilds the derived code graph
+on the next index and refreshes cached memory embeddings on demand. Stored
+memories and graph change history survive the upgrade. For a large checkout,
+run `recarto index` once before starting the agent to cover the rebuild.
+Use the same Recarto version for all clients sharing the store.
+
+Upgrading from schema 47 to 49 refreshes the JavaScript, TypeScript, TSX,
+Vue, Svelte and GraphQL parsers. The next index reads unchanged files once
+to build a sparse text index. It stores fingerprints for candidate lookup.
+Returned code still has to match the current file. Run `recarto index`
+before a session to keep this first pass off the agent's critical path.
+
+Upgrading from schema 49 to 58 adds compact search records for
+declarations, updates identifier splitting and refreshes language metadata
+for the [affected files](docs/languages.md#indexing-and-upgrades). Run
+`recarto index` once in each active checkout. A checkout indexed with
+`RECARTO_SEMANTIC=fast` or `0` can finish building semantic records
+from the stored graph when the default mode is enabled again.
+
+Schemas 59 through 74 check C headers for C++ templates, refresh Go method
+calls, follow explicit JavaScript and TypeScript re-exports and qualified
+base types, and revisit ambiguous Rust calls on `self` and `Self`.
+They also check Python method order across multiple base classes and
+follow directly imported classes through aliases and instance calls.
+Java files are reparsed for imports, inheritance and overloads, including
+argument types that are visible in source. Schema 68 checks
+C++ files and C headers for specializations and templates hidden by
+a standalone macro. Schema 69 reparses C# files so explicit argument
+types can distinguish overloaded methods, including calls across files.
+Schema 70 refreshes PHP imports, base classes and typed receivers
+using their namespaces and aliases. Schema 71 reparses Kotlin files for
+qualified imports, companion members and importable properties.
+Schema 72 restores receiver types outside Kotlin property initializers.
+Upgrading across both Kotlin changes takes one reparse per Kotlin file.
+Schema 73 preserves Ruby namespaces when resolving base classes and
+calls to `new`. Schema 74 reparses Java files to distinguish overloads
+called with arrays, array elements or array lengths.
+
+Schema 75 records the inode and status change time on Linux and macOS.
+On the first file listing after upgrading from an earlier version, Recarto
+reads the files to check stored hashes. Unchanged declarations keep
+their IDs. Allow extra time for large checkouts.
+
+Schema 76 reparses C++ files for namespaces hidden by macros, methods
+inside conditional blocks and calls with too many arguments for an
+overload.
+
+Schema 77 rechecks each Git checkout once, even when it looks clean.
+This repairs indexes that still contain an edit undone with `git restore`.
+Unchanged checkouts can skip the file walk again after that check.
+
+Stop existing MCP servers before switching versions, run
+`recarto index` in each checkout and restart the clients.
+
 ### Releasing
 
 Tag a commit (`git tag X.Y.Z && git push origin X.Y.Z`). GitLab CI cross-compiles the
@@ -172,7 +257,7 @@ whether to install at **repo** scope (this project) or **user** scope (global).
 Flags:
 
 ```
-recarto init [--agent claude,opencode,copilot,agy] [--scope user|repo]
+recarto init [--agent claude,opencode,copilot,agy] [--scope user|repo] [--core | --task-only]
 ```
 
 What each agent gets:
@@ -203,7 +288,22 @@ written in the 1.x shape both read, unless your `opencode.json` already uses 2.x
 native `mcp.servers` map — then it goes there. Auto-detection also finds OpenCode 2's
 `opencode2` executable.
 
-For **Antigravity CLI (`agy`)**, `recarto init` marks the enabled subset of the 6 core tools (`recall_memory`, `record_memory`, `record_bug`, `search_graph`, `search_content`, `get_code_snippet`) with `"eager": true` in `mcp_config.json`; the remaining Recarto tools stay lazy until loaded. `--agent antigravity` is accepted as an alias for `agy`. User-scope installs write `~/.gemini/AGENTS.md` and leave `~/.gemini/GEMINI.md` untouched. Because `agy` does not emit hooks for `/compact`, `/clear`, or `-r` resume, and its `Stop` schema has no human-only message channel when allowing stop, those events are not hooked on `agy`.
+For **Antigravity CLI (`agy`)**, `recarto init` marks the enabled subset of
+`get_task_context`, `search_graph`, `search_content`, `get_code_snippet`,
+`recall_memory`, `record_memory` and `record_bug` as eager. Other tools load on
+demand. With `--core` the eight core tools (`get_memory` included) are eager and
+no extra tools are registered; with `--task-only` only `get_task_context` is eager.
+`--agent antigravity` aliases `agy`. User installs write
+`~/.gemini/AGENTS.md` and leave `~/.gemini/GEMINI.md` untouched. The CLI has no
+hook for `/compact`, `/clear` or `-r` resume. Its Stop hook has no human-only
+message channel when allowing stop.
+
+For noninteractive `agy --print`, a tool that needs confirmation can be
+declined even when the process exits successfully. Check the structured
+result's `denied_actions`. A runner can supply [Antigravity permissions](https://antigravity.google/docs/permissions/?tab=cli)
+for the current session, for example
+`--settings '{"permissions":{"allow":["mcp(recarto/get_task_context)"]}}'`.
+Recarto leaves permission decisions to the host.
 
 After `init`, **restart your agent** (Claude Code, OpenCode, Copilot CLI or Antigravity CLI) so it
 picks up the new MCP server and hooks. Verify the MCP server is connected with your
@@ -228,7 +328,9 @@ recarto memory show       render all active memory as markdown (--branch)
 recarto memory rate       rate a memory: rate <id> <verified|noisy|outdated|incorrect> [--reason "..."] [--allow-secret]
 recarto memory disputed   list active disputed memories (--include-drifted)
 recarto index             build/refresh the code graph for this worktree
-recarto graph <sub>       query the code graph (search|grep|callers|callees|impls|annotated|outline|arch|query|snippet)
+recarto index --force     check every source file by content and resolve calls again
+recarto graph languages   list language IDs, file extensions and special filenames
+recarto graph <sub>       query the code graph (context|impact|search|grep|refs|callers|callees|impls|annotated|outline|arch|query|snippet)
                           graph search [--symbol=Name ...] <concept words>  (candidate-guided)
                           graph impls <Type> [--super]  (implementations/subtypes; --super for supertypes)
                           graph annotated <Attribute>  (symbols decorated with [Attribute] / @decorator)
@@ -237,12 +339,303 @@ recarto compact           prune/decay memory + drop the graph of dead and unused
 recarto warm              index this worktree and the served repos, drop dead and unused worktrees' graphs (session start runs it in the background)
 recarto repair            rebuild a corrupt store, salvaging memories (--path <store.db>)
 recarto serve             run the MCP server over stdio (used by the agents)
+recarto serve --core      offer the 8 core code and memory tools to cut schema tokens
+recarto serve --task-only offer just get_task_context for clients with native file tools
 ```
 
-MCP tools exposed by `recarto serve`: `record_memory`, `recall_memory`, `get_memory`,
-`list_memory`, `rate_memory`, `record_bug`, `search_bugs`, `search_graph`,
-`search_content`, `get_code_snippet`, `get_file_outline`, `trace_call_path`,
-`find_implementations`, `find_annotated`, `get_architecture`, `query_graph`.
+### A smaller MCP tool list
+
+Recarto offers two reduced MCP tool catalogues alongside the full default:
+
+- **`--core` (8 tools — recommended for clients that load every tool schema up front, such as OpenCode and Copilot CLI):** keeps code navigation and read/write memory (`get_task_context`, `get_code_snippet`, `search_content`, `search_graph`, `recall_memory`, `get_memory`, `record_memory`, `record_bug`) while cutting MCP input-schema tokens by ~57% (`4,028 → 1,743` `o200k_base` tokens; `10,032 → 4,365` wire tokens). Requires `graph-tools` or `memory-tools` (recording requires `memory-write`, as usual).
+- **`--task-only` (1 tool — read-only):** exposes only `get_task_context` for clients that rely on native file tools and do not need to record or inspect memories through MCP. Requires `graph-tools`.
+
+For example, to install the 8-tool core catalogue across your clients in this checkout, run:
+
+```sh
+recarto init --agent claude,opencode,copilot,agy --scope repo --core
+```
+
+Or for the single-tool read-only profile:
+
+```sh
+recarto init --agent claude,opencode,agy --scope repo --task-only
+```
+
+`recarto init` writes the matching `recarto serve` flag (`--core` or `--task-only`),
+pass-through hook flags (so hooks never point at unregistered tools) and shortened
+managed instructions. Use the same option for clients sharing a repository's
+`AGENTS.md`, and repeat it when re-running `init`. To restore the full catalogue,
+run the same `init` command without `--core` or `--task-only` and restart the clients.
+
+With `--task-only`, pass the original question as `task` with `evidence="auto_v1"`
+to `get_task_context` and use the returned file and line to check any gap. Existing
+indexing, sync and hook settings still apply in both profiles. In
+local trials with Qwen,
+one tool reduced prompt size but sometimes lost correct answers, whereas live trials
+with `--core` cut end-to-end tokens per solve by 32–38% while matching or exceeding
+full-catalogue solve rates.
+
+## Finding code by intent
+
+Ask `get_task_context` about the behavior you want to understand. It can return
+the relevant definition, tests and a previous fix in a single call. Use
+`search_graph` for a ranked list of definitions with signatures.
+
+```sh
+recarto graph context 'How do refunds work?'
+recarto graph context refunds --overview
+recarto graph context 'Where do we retry a failed payment?' --include-snippet
+recarto graph context 'Which classes implement IPaymentGateway?'
+recarto graph context 'Who calls Payment.Retry?'
+recarto graph context 'What does Payment.Retry call?'
+recarto graph search 'Which function removes expired reservations?'
+recarto graph search --lang=rust 'Worker::run'
+```
+
+For an experimental overview, pass `{"task":"refunds","overview":true}` to
+`get_task_context` or ask `How do refunds work?`. Recarto looks for the
+main declaration, shared operations and code that calls them. It fits
+up to five locations first. When the index links them, `calls` points
+to the actual call sites. To check a missing step, pass the row's `caller`
+as `symbol` and `path` as `file` to `get_code_snippet`. A specific question
+like `How do refunds work after a timeout?` keeps the timeout in the search.
+
+For a question with several steps, name the subject and the actions you
+need to understand. For example, try `How does a frame get decoded and
+verified?`. Recarto looks for implementations of each step and code that
+calls them together. It can return up to two call sites between the
+ranked definitions. A shared receiver or a similar name alone never
+establishes a call. Static analysis can miss dynamic dispatch.
+
+Use `include_snippet=true` to request the whole leading definition if
+it fits alongside the locations. For source from multiple steps or a
+large function, try [source passages](#trying-source-passages).
+
+A named subject takes priority, including qualified names such as `Worker.run`.
+Quote an identifier in backticks to distinguish it from a product name.
+If a task names a source file, Recarto can rank definitions inside it. When
+several definitions tie for the requested name, `get_task_context` returns
+alternatives with versioned references. Pass the chosen `ref` as the `symbol`
+argument of `get_code_snippet`, `trace_call_path`, `find_implementations` or
+`analyze_impact`.
+
+For an explicit call question about one symbol, task context returns up to
+four direct calls in place of indirect test suggestions. Each row names the
+caller and callee and points to the call site in the caller. A question
+like `Which tests call Payment.Retry?` filters to test callers before taking
+the first four results. Only medium and high confidence bindings appear.
+Use `trace_call_path` for longer chains and weaker candidates, or
+`analyze_impact` for tests that exercise the code indirectly.
+
+For `Where is X defined?` Recarto looks for the declaration. For
+`What implements X?` or `What does X extend?` it follows direct type
+relationships. Use `find_implementations` for a larger page or to select
+a specific type by `ref`. A response with `match=name` has an unresolved base.
+For Go, `match=methods` means `T` implements the interface and
+`match=pointer_methods` means it requires `*T`. See the [language coverage limits](docs/languages.md).
+
+For behavior questions, Recarto searches names, declarations, paths and
+nearby documentation. BM25 finds candidates. Recarto scores how much of
+the question each one covers, including common abbreviations and compound
+names. For longer questions MiniLM can rerank 12 short descriptions.
+If the question has little overlap with the code, Recarto can also search
+the checkout by meaning. It scores compact records built from names, owners,
+paths and documentation, then checks up to 32 candidates with MiniLM.
+Both passes run locally. Recarto stores token IDs and normalization data
+for that search. It keeps prompts out of the index.
+
+When declarations and calls give a weak explanation, Recarto can use its
+file index to check up to 24 relevant files. It verifies the current file
+hashes, then combines the ranks of matching function bodies and declarations.
+Prompt hooks use code-shaped names and paths.
+
+If the vocabulary differs too much, a search can miss relevant code. Try
+the names you expect, or use `search_content` for a string in a function
+body. The following MCP arguments give `search_graph` two candidate names.
+
+```json
+{"query":"How do we convert an address to coordinates?","candidate_symbols":["Geocode","AddressLookup"],"limit":4}
+```
+
+Treat suggestions as guesses. For a prose question, ask for at least two
+results so Recarto has room for both the independent lead and a suggestion.
+`match="candidate"` identifies a suggested name outside the independent lead. For a known
+name, look it up directly. Add a separate sentence like `Exclude tests.`
+to leave out recognized test definitions.
+
+You can also supply up to eight likely API names with a prose question in
+`get_task_context`. Keep the question intact. For example, an agent
+with a guess about the vocabulary could send
+
+```json
+{"task":"How do we convert an address to coordinates?","candidate_symbols":["Geocode","AddressLookup"],"evidence":"auto_v1"}
+```
+
+Task context checks the exact, case-sensitive spellings against the selected
+repositories and the question. If room remains, it can append one unambiguous
+location marked `match="candidate"`. Verify it before relying on it.
+Guesses never displace the ordinary results or bring in snippets, tests,
+calls or memories. Omit them for precise lookups, history or settings.
+
+### Looking up settings
+
+Give `get_task_context` the original question. Include the build target or
+manifest path when different components might pin different versions.
+
+```json
+{"task":"Which version of Pebble is pinned in images/Dockerfile.worker? Which tests guard it?"}
+```
+
+Read `matches` for a verified setting, its path, line and optional enclosing
+scope. Equal candidates can come from different workspaces or manifests.
+A `reference` or `test_reference` identifies a textual use. Check it before
+inferring runtime behavior. Ask about a recorded decision when you need
+the rationale. Recarto keeps the current value separate from the record.
+
+For a question asking for a specific count, duration or field,
+`get_task_context` can leave out short notes with no sign of that detail.
+A related note can still describe a different property. Check the excerpt
+and use `get_memory` for the full record or `recall_memory` for a broader
+search. Asking explicitly for history keeps those related suggestions.
+
+The lookup covers common declarations in Dockerfiles, package manifests,
+JSON, YAML, TOML, XML and properties files. It reads a bounded set of live
+files, skips sensitive values and does not execute build tools or resolve
+environment overrides. `notes` and `truncated` signal incomplete evidence.
+Use `search_content` for a wider text search when the declaration is missing
+or generated.
+
+### Trying source passages
+
+For a mix of navigation and behavior questions, pass `evidence="auto_v1"`.
+Recarto can return a short definition location, one verified body, a pair
+of related statements or a passage with other ranked locations. Additional
+locations can guide a follow-up read. Only a call inside a displayed passage
+can connect it to another step. A feature map keeps its graph format.
+
+```json
+{"task":"How does the client handle redirects?","evidence":"auto_v1"}
+```
+
+Use `evidence="passages_v1"` to focus on source, such as a guard in one
+method and the exception raised by another. With Python Requests indexed,
+try these arguments to `get_task_context`.
+
+```json
+{"task":"Why does `Response.ok` return false for a 404 and which exception is caught?","evidence":"passages_v1","token_budget":550}
+```
+
+The same lookup works from a shell.
+
+```sh
+recarto graph context 'Why does `Response.ok` return false for a 404 and which exception is caught?' --evidence=passages_v1
+```
+
+- A `snippet` contains a whole definition. It can include an adjacent
+  comment explaining a rule. `line` locates the declaration and an
+  earlier `start_line` locates that comment. An `excerpt` contains a
+  smaller block. Cite its `path` and `start_line` through `end_line`.
+  To check omitted branches, pass its `ref` as `symbol` to `get_code_snippet`.
+- For a process question, Recarto can pair two blocks that explain
+  different steps. A `calls` row for the pair requires the call site in
+  the displayed code. A location without source is a lead to investigate.
+- For a unique named subject Recarto can include a second definition.
+  `calls` gives the indexed call site when it fits. `relation="same_owner"`
+  only means the definitions share a parent. Check the code before
+  inferring a runtime connection. In `auto_v1`, if a short entry point
+  delegates to a wrapper, Recarto can show one more operation when the
+  calling statement matches the question and both call sites fit.
+- When you name a type, `relation="member"` can point to an operation
+  that explains the behavior. For example, try “What does `Vec` return when I
+  pop an empty vector?” with the Rust standard library indexed. Check
+  the call site separately if the question is about a caller.
+- For a name with several definitions, Recarto can show short passages
+  from all of them together. Check the file, signature and `ref` before
+  choosing one. If the set is incomplete, narrow the request.
+- An excerpt can include a nearby assignment used in the next condition.
+  This is a syntactic clue. Check the surrounding code for other bindings.
+- For a location question with one quoted message, check `matches`.
+  This scan has time, file and byte limits. Use `search_content` directly
+  when you already know the literal or need a wider search.
+- `truncated=true` can mean an excerpt was used or another result was
+  omitted, even with budget left. Check `notes`. You may get only
+  locations when the source can't be verified or a complete statement
+  won't fit. Narrow an ambiguous name first. Structural overviews,
+  explicit test requests and relationship questions keep their existing
+  formats. Verify historical decisions and fixes against current code.
+
+Omit `include_snippet` with either evidence mode. Without these flags,
+task context favors locations for code questions. A ranked alternative
+alone cannot bring in unrelated memories. Named subjects, overview entries
+and selected passages can each have their own history. A note on the
+same topic may leave the requested detail unanswered. Read it with
+`get_memory` when you need the original wording.
+
+If a page answers only part of the question, identify the missing
+fact before spending more tokens. For a method pair, check the other
+method in the same file. For a returned constant, look up its declaration.
+On the public agent tasks,
+increasing the initial budget from 550 to 1,000 added no answers.
+A targeted read sometimes
+found the missing code.md).
+
+## Working within a token budget
+
+When the answer is already in the conversation, skip the lookup. When you need
+a definition, a likely test and the reason for an earlier fix, start with
+`get_task_context`. The following MCP arguments request the top matching body
+and up to 550 estimated tokens in total.
+
+```json
+{"task":"Review Invoice.ComputeTotal and its tests","include_snippet":true,"token_budget":550}
+```
+
+You can also run the same queries without an agent. Both commands print JSON.
+
+```sh
+recarto graph context 'Review Invoice.ComputeTotal and its tests' --include-snippet
+recarto graph impact Invoice.ComputeTotal --depth 2 --token-budget 500
+```
+
+| Need | Tool | Default estimated tokens |
+|---|---|---:|
+| Matching code, changes, likely tests and history | `get_task_context` | 550 |
+| Inbound uses and related test code | `analyze_impact` | 800 |
+| Source for a definition or batch | `get_code_snippet` | 2,000 |
+| Definition, text or structured search | `search_graph`, `search_content`, `query_graph` | 1,500 |
+| References, call paths, subtypes or annotations | `find_references`, `trace_call_path`, `find_implementations`, `find_annotated` | 1,500 |
+| File structure, modules or recent changes | `get_file_outline`, `get_architecture`, `get_graph_delta` | 1,500 |
+| Ranked history, fixes or recent memory previews | `recall_memory`, `search_bugs`, `list_memory` | 1,500 |
+
+These tools accept `token_budget` (minimum 32). Recarto estimates the compact
+JSON response, including escaping, metadata and results from all contributing
+stores, at 3.8 bytes per token. Actual costs depend on the tokenizer and host.
+An explicit budget reports `budget_used`. A response too small to hold required
+metadata or one indivisible row may ask for a larger budget.
+
+- Check `truncated`, freshness notes and any limit hints before assuming
+  completeness. Use `offset + count` as the next offset for `search_content`,
+  `get_file_outline` and `list_memory`. If `per_file_capped` is true, raise
+  `max_per_file` and start the text search again. For other lists narrow the
+  query or increase the budget and result limit.
+- To choose a precise definition, request `include_refs=true` in `search_graph`
+  or use a candidate's `ref` as the `symbol` in `get_code_snippet` or
+  `analyze_impact`. Re-search a stale ref. A name can return multiple overloads.
+  When a snippet has `next_cursor`, repeat the same single-symbol request with
+  that value as `cursor`. Concatenate the returned text in order. Restart if
+  the source changes. Fetch `skipped` batch entries individually.
+- Treat tests and impact paths as static evidence. A reported location may be
+  a helper in a test file. Verify dynamic calls and weak paths with
+  `find_references`, whose `match` distinguishes resolved, name-only and text
+  hits. Run the tests before relying on coverage.
+- Use `get_memory` by ID for an entire note, including code anchors and a
+  recorded root cause. A preview with `body_truncated` is partial.
+  `record_memory` and `record_bug` save durable knowledge. Anchor fixes and
+  decisions to the relevant files or symbols. Record preferences only when
+  they apply to future work. Use `rate_memory` to verify or dispute an entry,
+  `complete_todo` to close work and `forget_memory` to remove errors.
+  `report_recarto_issue` sends Recarto feedback to the maintainer's queue.
 
 ## Turning features on or off
 
@@ -252,7 +645,7 @@ saved at once and applies to new agent sessions.
 
 The agent instructions `recarto init` writes name only the MCP tools that are on.
 After you switch `memory-tools`, `todos`, `graph-tools` or `issue-reports`,
-`recarto config` asks you to re-run `recarto init` (same `--agent` and `--scope`)
+`recarto config` asks you to re-run `recarto init` (same agent, scope and tool options)
 to update them.
 
 ```sh
@@ -331,6 +724,27 @@ In a folder outside git that holds no code, while `RECARTO_REPOS` serves repos, 
 Hooks name each tool they point at as a recarto MCP tool. They point at a tool only while a `recarto serve` runs on this machine for the repo: started in any of its worktrees, or serving the repo through `RECARTO_REPOS`. Without one, hints and notes keep their symbols, bugs and notes and leave out the pointer, and the large-file, shell-search and Stop nudges and the Stop reminder are skipped and not counted as given. A server that exits or crashes stops counting once its process has ended.
 
 `recarto serve` also returns a short usage text in its `initialize` reply, naming only the tools that are on.
+Hooks installed with `recarto init --task-only` keep the source locations
+and notes, and omit reminders to use unavailable tools. This also applies
+when another client has a full server open in the same repository.
+Rerun the same `init` command at the original scope to upgrade older hooks.
+For a manual setup, pair `serve --task-only` with `hook <event> --task-only`.
+
+## Prompt hints
+
+Claude Code uses `UserPromptSubmit`, OpenCode uses its prompt and conversation
+hooks, and Antigravity uses the first `PreInvocation` of a turn. Upgrade the
+binary, rerun `recarto init` at the original scope and restart the agent.
+Copilot CLI keeps its existing search and file hooks.
+
+A prompt naming a symbol like `Invoice.ComputeTotal`, `Tax::from_order` or
+`flush()`, or a relative source path, can add up to four matching locations and
+two anchored notes. The hint is limited to 1,100 bytes. The local lookup
+uses the existing index with a 350 ms query timeout. It skips slash commands,
+prompts over 32 KiB and prompts flagged by the secret filter. Ordinary prose
+does not trigger a broad search. Recarto remembers a hash of the locations
+shown to each conversation and discards the prompt. Turn these hints off with
+`recarto config disable task-context`. Explicit MCP queries remain available.
 
 ## Search hints
 
@@ -438,19 +852,32 @@ integrity check can take minutes on a large store; `recarto doctor --quick` runs
 faster quick check instead. On Windows it warns when the Claude Code on PATH is too old
 for Recarto's hooks.
 
-**Is it doing useful work?** Run `recarto status` after a few agent sessions and watch
-the lifetime ledger counters:
+Run `recarto status` after a few sessions to see how agents use Recarto.
+The counters are cumulative for the local store.
 
-- `memories_recalled` climbing while `recall_misses` stays low → recall is hitting.
-- `recall_tokens_injected` → how much context is injected at session start.
-- `reads` / `repeated_reads_blocked` → the just-in-time bug/read surfacing is firing.
-- `graph_index_runs` → how often a worktree was indexed; a session start in an unchanged worktree adds none.
-- `live tokens N / 250000` → how full the live-set budget is (compaction prunes as it
-  approaches the cap).
+- `memories_recalled` counts delivered memories. `recall_misses` counts requests
+  with no delivered memory. Neither measures whether the advice was correct.
+- `recall_tokens_injected` estimates the text delivered by memory recall.
+  The local ledger also groups displays by channel and field, for example
+  `recall_task_cause` for a bug cause in task context. Display counts don't
+  affect trust or eviction. A requested recall can refresh last use.
+  A suggestion in task context or session startup leaves last use alone.
+- `reads` and `repeated_reads_blocked` track reads and duplicate notices.
+- `graph_index_runs` counts indexing runs. `graph_queries` tracks graph lookups.
+- `graph_tokens_saved` estimates how much source text was omitted when an agent
+  received a snippet instead of reading its whole file. A batch counts each
+  file once. Paging counts the whole definition once on the first page.
+  This estimate excludes tool metadata, prompts and model responses.
+- `live tokens N / 250000` shows how full the active memory budget is.
 
 **Is it fast?** Recarto has no built-in timing, so measure the two heavy operations —
 the graph index and recall — directly. Hooks are exit-0 CLI calls, so their latency is
 essentially these two (post-edit reconcile + session-start injection; session start waits at most 2 s for a first index and otherwise indexes in the background):
+
+A large Git checkout can spend much of each lookup checking for edits.
+Recarto can reuse [Git’s untracked cache](https://git-scm.com/docs/git-status#_untracked_files_and_performance)
+at the worktree root if Git already has it enabled. Recarto leaves the Git
+setting alone and checks individual files inside new directories.
 
 **Linux / macOS**
 
@@ -470,7 +897,11 @@ Measure-Command { recarto recall "auth flow" }
 
 - **One store per repo** in a global cache (`~/.cache/recarto/<repo-id>/`), shared
   across all worktrees; the repo id comes from `git rev-parse --git-common-dir`.
-  Records are branch/worktree-tagged.
+  Records are branch/worktree-tagged. A running MCP server follows branch
+  switches in each served worktree for memory reads and writes. History
+  from another branch can still help explain a decision. Task replies
+  flag it for verification against current code unless a higher-priority
+  warning already applies. Global and workspace notes stay branchless.
 - **SQLite is the single source of truth** (pure-Go `modernc.org/sqlite`, WAL);
   markdown is on-demand export only.
 - **No daemon.** Hooks are pure exit-0 CLI invocations; the code graph reconciles
@@ -497,7 +928,13 @@ Measure-Command { recarto recall "auth flow" }
   `recarto compact --dry-run` lists what it would drop, and `--vacuum` compacts the
   search indexes and returns the freed space to the OS. `recarto status` shows the
   store's size and how many worktrees it indexes.
-- **Languages:** Go, C#, TypeScript (+TSX), JavaScript (+JSX), Rust, Python via tree-sitter.
+- **Languages.** Recarto ships Tree-sitter grammars for 34 language IDs, including
+  Rust, Go, C#, F#, Java, C++, Python, TypeScript, TSX, Vue and Svelte.
+  Run `recarto graph languages` anywhere to list them. See
+  [language coverage](docs/languages.md) for examples and limitations.
+- **Upgrading.** Schema 39 rebuilds each worktree's derived code graph once on
+  next use. Saved memories, bugs and todos are preserved. Run `recarto index`
+  in a checkout to do the rebuild ahead of its first query.
 
 ## If the store gets corrupted
 
@@ -517,8 +954,21 @@ Recarto repairs itself:
   underneath is then repaired *before* the session's first write. That server's tool
   calls wait for the check or repair, and after 10 s fail with a message to try
   again. One process checks a store at a time. A check cut short (the session closed
-  or was killed) is not retried for an hour. Hooks and one-shot CLI commands skip
-  the check.
+  or was killed) is not retried for an hour. Hooks and incremental index commands
+  skip the check.
+- **Before the first `recarto index`.** The same check runs on the primary store
+  before loading its first code graph. A server started immediately afterward
+  shares that result. Foreground indexing also lets Git cache file timestamps
+  unless you set `GIT_OPTIONAL_LOCKS=0`. Background indexing and individual
+  queries leave Git's index alone.
+- **After replacing files with preserved timestamps.** On Linux and macOS
+  Recarto also checks the inode and status change time of files that Git
+  reports as dirty and of files seen during indexing. Changes can still
+  escape detection on a coarse filesystem or when Git omits a path.
+  If a definition is missing or a snippet still says the file changed,
+  run `recarto index --force` in the affected checkout. This reads all
+  eligible files, reuses unchanged declarations and resolves links again.
+  It can take longer than a normal refresh.
 - **On demand.** `recarto repair` rebuilds this repo's store; `recarto repair --path
   <store.db>` targets any other one (the workspace or feedback store, another repo's
   cache). It has no corruption precondition, so it doubles as "rebuild my store,
@@ -638,12 +1088,16 @@ is indexed and `search_content` searches the folder.
   waited for and gives no graph results, but can still contribute text matches.
   - `search_graph`, `query_graph` without `path`, `find_implementations`,
     `find_annotated`, `get_architecture` and `get_graph_delta` cover every repo,
-    label entries, and split result limits evenly. A hint names `repo` to narrow a
+    label entries, and share result limits. A hint names `repo` to narrow a
     capped result; architecture and delta replies have one section per repo.
-  - `search_graph` lists exact matches first: entries whose name or qualified name
-    equals the query or one of the `candidate_symbols`, in the same case. The other
-    entries follow. In each group the repos take turns, one entry at a time, in
-    `RECARTO_REPOS` order.
+  - `search_graph` lists exact names and qualified matches first, including
+    test definitions and receiver-qualified names such as `Pool.Drain`.
+    Within each group, repos take turns in `RECARTO_REPOS` order. The shared
+    limit applies after this merge.
+  - `get_task_context` ranks explicit matches first across the served repos and
+    labels each result. Pass `repo` for just one repository and the optional
+    shared workspace. `analyze_impact` asks for a repository when the symbol
+    has multiple owners.
   - `find_references`, `trace_call_path` and `get_code_snippet` answer from the one
     repo with the symbol, or list the repos to pick if several have it. If none
     do, `find_references` returns text hits from every repo, `trace_call_path`
@@ -692,6 +1146,21 @@ A pending end is recorded before its time is taken, so journal pruning in the re
 **When the pending records cannot be created**, for example on a filesystem without hard links or in a cache folder that cannot be written: the Stop still writes the end in every store that is free within the 0.5 s. The hook's error output names the failure and each store that stayed busy; the conversation's next Stop writes those ends with its own time.
 
 A file in the cache's `pending-ends` folder that cannot be read is ignored, and removed once it is older than the background run's 30-minute limit. On Windows, a file there whose permissions forbid Recarto to read it stays until you delete it.
+
+## Sharing active project memories in Git
+
+`recarto snapshot export` writes all **active** project memories to
+`.recarto/memory.jsonl`. Review the file before committing it. It can include
+author, branch, code references and bug details. It omits local recall
+activity and derived search indexes. The CLI writes a temporary file and
+replaces the previous snapshot only after a successful write.
+
+`recarto snapshot import` merges the file into the current store in one
+transaction. With `team-snapshot` enabled, session start also tries to merge a
+changed snapshot and skips unchanged content. Snapshot and sync imports
+assume a trusted source and bypass the write-time secret filter. Disable
+`team-snapshot` before working with untrusted snapshots. A snapshot directory
+or file reached through a symlink is rejected.
 
 ## Sharing memory across machines (HTTP sync)
 
@@ -886,13 +1355,16 @@ Keep `RECARTO_SERVER_TRIAGE_KEY` only in the Recarto project configuration. Neve
 
 ### Seed the server from an existing local history
 
-Ordinary sync (above) only ever ships a store's **outbox** — writes made after sync was
-configured. If you've been using Recarto on one machine for a long time before setting up
-a server, that pre-existing history never automatically travels: the outbox never saw it.
-`recarto export` is the one-shot bulk migration path for that case — it reads every
-per-repo store under the cache dir directly (every status, including archived/done/
-superseded rows, not just what recall currently surfaces; plus the global feedback store,
-under a fixed key), never the code graph, and writes it all to one portable archive.
+Ordinary sync sends queued local changes and deletions. Use `recarto export`
+to seed a new server with a complete collection, including history that has
+already left the outbox. The archive covers every per-repo store in the
+cache, including archived, done and superseded records, plus the global
+feedback store under its own key. It omits code graphs.
+
+The exporter finishes the archive before replacing an existing file.
+Import validates the complete archive before applying it in batches. A
+storage failure can leave earlier batches committed. Retry the same archive
+after resolving the error.
 
 Export and upload in one step:
 
@@ -954,5 +1426,5 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 ## Licence
 
 Recarto is released under the [MIT licence](LICENSE). The binary also contains
-third-party code and the potion-base-8M model, each under its own licence;
-`recarto licenses` prints all of them.
+third-party code and the potion-base-8M and all-MiniLM-L6-v2 models, each under
+its own licence. Run `recarto licenses` to read the notices.

@@ -35,32 +35,16 @@ var instructionParts = []struct {
 	anyOf []*features.Feature
 	text  string
 }{
-	{nil, nil, "# Recarto\n\nThis repo uses **Recarto**: memory that persists across sessions (preferences, learnings, decisions, do-not-repeats, bugs)"},
+	{nil, nil, "# Recarto\n\nThis repo uses **Recarto** for memory that persists across sessions"},
 	{needsGraph, nil, " and a code graph"},
 	{nil, nil, "."},
-	{nil, needsAnyTool, "\n\nThe tools named here are tools of the `recarto` MCP server. Your host may list them under that server's name, or load them only on demand: then load them by the name `recarto` before you call them."},
-	{needsMemory, nil, "\n\n- **Record** learnings with `record_memory` and bug fixes with `record_bug`. Near-duplicates merge, so record freely." +
-		"\n- **Anchor** each memory to the `files` or `symbols` it concerns: an anchored bug, do-not-repeat, decision or learning comes back when that code is read or edited. Without anchors, a memory only returns at session start or through recall." +
-		"\n- **Record a `preference`** the moment the user corrects your approach, rejects a suggestion or states a style, workflow or naming choice. The bar is low."},
-	{needsTodos, nil, "\n- **Track open work** as a `todo` memory anchored to its files, and close it with `complete_todo` when it is done."},
-	{needsMemory, nil, "\n- **Before changing code**, call `recall_memory` with the task in plain words, and `search_bugs`." +
-		"\n- `list_memory`: list stored memories by kind or branch." +
-		"\n- `get_memory`: read one memory by id." +
-		"\n- `forget_memory`: delete a memory recorded in error." +
-		"\n- `rate_memory`: verify, dispute, or replace stale/wrong/noisy memories."},
-	{needsGraph, nil, "\n\nUse the code graph instead of reading whole files or grepping:" +
-		"\n- `search_graph`: find symbols by name or concept; pass `candidate_symbols`, the names you expect." +
-		"\n- `get_code_snippet`: read the source of one symbol, or several at once, instead of the whole file." +
-		"\n- `get_file_outline`: a file's symbols and line ranges, before you open a large file." +
-		"\n- `search_content`: text or regex over the whole worktree, config and docs included, instead of grep." +
-		"\n- `find_references`: every use of a symbol, instead of grepping its name." +
-		"\n- `trace_call_path`: who calls a function, or what it calls." +
-		"\n- `find_implementations`: the types that implement or extend a type, which grep can't find." +
-		"\n- `find_annotated`: the symbols carrying an attribute, annotation or decorator." +
-		"\n- `query_graph`: exact lookups by kind, name, path, language or edge." +
-		"\n- `get_architecture`: the modules and their dependencies, to orient in unfamiliar code." +
-		"\n- `get_graph_delta`: what changed in the code since your last session here, before you trust what you recall about it."},
-	{needsIssues, nil, "\n\nWhen a Recarto tool fails, misleads you or lacks something you need, report it with `report_recarto_issue`."},
+	{nil, needsAnyTool, "\n\nUse the `recarto` MCP server on demand. Skip redundant lookups.\n"},
+	{needsGraph, nil, "\n- Start with `get_task_context` for code and settings"},
+	{[]*features.Feature{features.GraphTools, features.MemoryTools}, nil, ", plus memories and bugs"},
+	{needsGraph, nil, ". Pass the original question as `task` with `evidence=\"auto_v1\"`. Use `include_snippet=true` for one body or `evidence=\"passages_v1\"` for related steps. Optional API hints go in `candidate_symbols`.\n- Map features with `overview=true`. Fill gaps with `get_code_snippet`. Use `search_graph` for symbols, `get_file_outline` for structure and `search_content` for text.\n- Check callers and tests via `analyze_impact`. Verify links via `find_references` or `trace_call_path`.\n- Use `find_implementations` for subtypes, `find_annotated` for attributes, `query_graph` for filters, `get_architecture` for modules and `get_graph_delta` for changes."},
+	{needsMemory, nil, "\n- Find history via `recall_memory`, `search_bugs` or `list_memory`. Check that notes support each claim. Use `get_memory` for details, `rate_memory` for feedback and `forget_memory` for errors.\n- Save lessons with `record_memory` and fixes with `record_bug`. Anchor each bug, decision or do-not-repeat to files or symbols so it returns when code is read or edited.\n- Record a `preference` only when a clear correction or explicit style or workflow choice applies to future tasks."},
+	{needsTodos, nil, "\n- Track work as a `todo`. Close it with `complete_todo`."},
+	{needsIssues, nil, "\n- Use `report_recarto_issue` for Recarto problems. Omit private code."},
 }
 
 // Instructions returns the guidance for the features in s, naming only the
@@ -88,7 +72,52 @@ func Instructions(s features.Set) string {
 // its parents if absent), preserving other content. Re-running rewrites only
 // the block.
 func WriteInstructionsBlock(path string, s features.Set) error {
-	block := recartoBlockBegin + "\n" + Instructions(s) + "\n" + recartoBlockEnd + "\n"
+	return writeInstructions(path, Instructions(s))
+}
+
+// CoreInstructions returns compact guidance for `recarto serve --core`, naming
+// only the 8 core MCP tools enabled by s.
+func CoreInstructions(s features.Set) string {
+	var b strings.Builder
+	b.WriteString("# Recarto\n\nThis repo uses **Recarto** for memory that persists across sessions")
+	if s.On(features.GraphTools) {
+		b.WriteString(" and a code graph")
+	}
+	b.WriteString(".")
+	if !s.On(features.MemoryTools) && !s.On(features.GraphTools) {
+		return b.String()
+	}
+	b.WriteString("\n\nUse the `recarto` MCP server on demand. Skip redundant lookups.\n")
+	if s.On(features.GraphTools) {
+		b.WriteString("\n- Start with `get_task_context` for code and settings")
+		if s.On(features.MemoryTools) {
+			b.WriteString(", plus memories and bugs")
+		}
+		b.WriteString(". Pass the original question as `task` with `evidence=\"auto_v1\"`. Use `include_snippet=true` for one body or `evidence=\"passages_v1\"` for related steps. Optional API hints go in `candidate_symbols`.")
+		b.WriteString("\n- Map features with `overview=true`. Fill gaps with `get_code_snippet`, `search_graph` for symbols, and `search_content` for text.")
+	}
+	if s.On(features.MemoryTools) {
+		b.WriteString("\n- Find history via `recall_memory` and check details with `get_memory`. Save lessons with `record_memory` and fixes with `record_bug`. Anchor each bug, decision or do-not-repeat to files or symbols so it returns when code is read or edited.")
+		b.WriteString("\n- Record a `preference` only when a clear correction or explicit style or workflow choice applies to future tasks.")
+	}
+	return b.String()
+}
+
+// WriteInstructions installs only guidance supported by the selected server.
+func (p Paths) WriteInstructions(path string, s features.Set) error {
+	if p.TaskOnly {
+		return writeInstructions(path, "# Recarto\n\nFor missing repository facts, use the `recarto` MCP server's "+
+			"`get_task_context`. Pass the original question as `task` with `evidence=\"auto_v1\"`. "+
+			"Read or search files only for gaps. Verify claims against the returned evidence.")
+	}
+	if p.Core {
+		return writeInstructions(path, CoreInstructions(s))
+	}
+	return WriteInstructionsBlock(path, s)
+}
+
+func writeInstructions(path, text string) error {
+	block := recartoBlockBegin + "\n" + text + "\n" + recartoBlockEnd + "\n"
 
 	existing, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {

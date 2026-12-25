@@ -4,6 +4,8 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestWriteTxRollsBackOnCancelledContext: when the caller's context is
@@ -18,7 +20,7 @@ func TestWriteTxRollsBackOnCancelledContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

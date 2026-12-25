@@ -16,10 +16,20 @@ import (
 	"github.com/gerwim/recarto/internal/version"
 )
 
+// Catalogue controls which tools a single stdio session offers. A smaller
+// catalogue cannot turn on a feature that the user disabled.
+type Catalogue uint8
+
+const (
+	AllTools Catalogue = iota
+	CoreTools
+	TaskOnly
+)
+
 // NewServer builds the Recarto MCP server with every tool a's features leave on
 // registered against a.
 func NewServer(a *app.App) *sdk.Server {
-	return newServer(a.Served(), func(context.Context) (*app.App, error) { return a, nil })
+	return AllTools.newServer(a.Served(), func(context.Context) (*app.App, error) { return a, nil })
 }
 
 // newServer builds the server sv describes; each tool call runs against the App
@@ -27,97 +37,119 @@ func NewServer(a *app.App) *sdk.Server {
 // logic lives in SDK-free handlers (handlers.go), so an SDK upgrade or breaking
 // change touches this file alone (the same isolation principle as the swappable
 // Lexical backend).
-func newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.Server {
-	s := sdk.NewServer(&sdk.Implementation{Name: "recarto", Version: version.Version}, &sdk.ServerOptions{Instructions: serverInstructions(sv.Features)})
+func (tools Catalogue) newServer(sv app.Served, get func(context.Context) (*app.App, error)) *sdk.Server {
+	s := sdk.NewServer(&sdk.Implementation{Name: "recarto", Version: version.Version}, &sdk.ServerOptions{Instructions: tools.serverInstructions(sv.Features)})
+	if tools == TaskOnly {
+		if sv.Features.On(features.GraphTools) {
+			tools.addTask(s, sv, get)
+		}
+		return s
+	}
 	sessionID := "mcp:" + ids.New()
 	f := sv.Features
 	if f.On(features.MemoryTools) {
 		// Without a workspace, record_memory has no scope and recall finds no
 		// workspace memories, so neither description mentions the store.
-		recordDesc := "Record a memory, or reinforce a near-duplicate of one. The result's conflict_candidates are existing memories the new one may contradict: review them, then forget_memory the one that no longer holds or re-record with supersedes_id."
-		recallDesc := "Recall the memories most relevant to a task, ranked and token-budgeted. An empty result means nothing stored is relevant. Each memory reports matched_on, the signals that matched it; the result reports truncated and budget_used."
+		recordDesc := "Save durable knowledge or reinforce a near-duplicate. Review conflict_candidates before replacing via supersedes_id."
+		recallDesc := "Rank related memories across stores. Check details with get_memory."
 		if sv.Workspace {
 			recordDesc += recordWorkspace
 			recallDesc += recallWorkspace
 		}
-		addToolSchema(s, get, "record_memory", recordDesc, recordMemorySchema(sv), recordMemory)
+		addToolSchema(s, get, "record_memory", recordDesc, recordMemorySchema(sv), tools.recordMemory)
 		addTool(s, sv, get, "record_bug",
-			"Record a bug with its error message, root cause and fix (a wrapper over record_memory).",
+			"Save an error, cause and fix. Include the affected file or symbols.",
 			recordBug)
-		addTool(s, sv, get, "recall_memory", recallDesc, recallMemory)
-		addTool(s, sv, get, "search_bugs",
-			"Search recorded bugs before you attempt a fix.",
-			searchBugs)
+		addTool(s, sv, get, "recall_memory", recallDesc, tools.recallMemory)
 		addTool(s, sv, get, "get_memory",
-			"Fetch a single memory by id.",
+			"Fetch details missing from a memory excerpt.",
 			getMemory)
-		addTool(s, sv, get, "list_memory",
-			"List stored memories, optionally filtered by kind and branch.",
-			listMemory)
-		if f.On(features.Todos) {
-			addTool(s, sv, get, "complete_todo",
-				"Mark a todo done so it stops surfacing. No-op if the id is not an active todo.",
-				completeTodo)
+		if tools == AllTools {
+			addTool(s, sv, get, "search_bugs",
+				"Find past fixes by symptom.",
+				searchBugs)
+			addTool(s, sv, get, "list_memory",
+				"Browse previews, newest first. Page by offset + count. Use get_memory for full text.",
+				listMemory)
+			if f.On(features.Todos) {
+				addTool(s, sv, get, "complete_todo",
+					"Close an active todo so it stops resurfacing.",
+					completeTodo)
+			}
+			addTool(s, sv, get, "forget_memory",
+				"Permanently remove an erroneous memory. To replace it, record with supersedes_id.",
+				forgetMemory)
+			addToolSchema(s, get, "rate_memory",
+				"Verify or dispute memories. Optionally replace disputed entries.",
+				rateMemorySchema(sv),
+				func(ctx context.Context, a *app.App, in RateMemoryInput) (RateMemoryOutput, error) {
+					return rateMemory(ctx, a, sessionID, in)
+				})
 		}
-		addTool(s, sv, get, "forget_memory",
-			"Delete a memory recorded in error, permanently. No-op for an unknown id. To replace a memory instead, record the new one with supersedes_id.",
-			forgetMemory)
-		addToolSchema(s, get, "rate_memory",
-			"Rate recalled memories (verified, noisy, outdated, incorrect) and optionally supply a replacement when disputing.",
-			rateMemorySchema(sv),
-			func(ctx context.Context, a *app.App, in RateMemoryInput) (RateMemoryOutput, error) {
-				return rateMemory(ctx, a, sessionID, in)
-			})
 	}
 	if f.On(features.GraphTools) {
+		tools.addTask(s, sv, get)
 		addTool(s, sv, get, "search_graph",
-			"Find symbols (functions, methods, types) by name or concept, ranked, each with a one-line signature; product code ranks above tests and generated code. When searching by concept, pass candidate_symbols: the names you expect are what make the search land. For text inside code, comments or config, use search_content."+omittedName,
+			"Rank definitions by name or question. When searching by concept, candidate_symbols can boost likely names. For text use search_content."+omittedName,
 			searchGraph)
-		addToolSchema(s, get, "trace_call_path",
-			"Trace the call chains from a symbol: what it calls (callees) or what calls it (callers). Every chain reads in the calls direction in both modes: entry n calls entry n+1, so a callers chain ends with the symbol. Each hop after the root has a resolution and a confidence; low-confidence hops are candidates to verify with get_code_snippet. Empty chains means the symbol is unknown (see suggestions); a single root-only chain means it has no callers or callees in the graph, so try find_references. Tracing a type dead-ends, since calls target its methods: use find_implementations or find_references.",
-			traceCallPathSchema(sv), traceCallPath)
-		addTool(s, sv, get, "get_architecture",
-			"Summarize the codebase to orient in unfamiliar code: modules with file and symbol counts, and the heaviest dependencies between them. Only the top entries are listed: module_count and dep_count give the totals, and truncated flags a cap. Pass scope to drill into a subtree.",
-			getArchitecture)
-		addToolSchema(s, get, "query_graph",
-			"Exact structured lookup in the code graph, e.g. every class in one file: node filters (kind, name_contains, path, language) combined with AND, plus an optional edge filter. At least one filter is required. To discover symbols by concept or name, use search_graph."+omittedName,
-			queryGraphSchema(sv), queryGraph)
 		addTool(s, sv, get, "search_content",
-			"Text search over the whole worktree, honouring .gitignore: code, and also the config, docs and data files the graph doesn't index. Use it instead of grep. Each match has its path, line and text, and in indexed code its enclosing symbol. total counts every match. The page is partial when truncated (page with offset) or per_file_capped (raise max_per_file for the rest of a file's matches).",
+			"Search the whole worktree respecting .gitignore, including files the graph doesn't index. total ignores caps. If truncated, page by offset + count. If per_file_capped, raise max_per_file.",
 			searchContent)
 		addTool(s, sv, get, "get_code_snippet",
-			"Return a symbol's source with its path and line range, instead of reading the whole file. found=false means the symbol is unknown or, with candidates, ambiguous: re-query with a qualified name or the file. Overloads come back together in one snippet. Pass symbols to fetch several in one call.",
+			"Read a body or batch (2000 tokens). Continue with cursor=next_cursor. Retry skipped symbols singly. For ambiguous candidates use ref as symbol. Refresh stale refs with search_graph.",
 			getCodeSnippet)
-		addTool(s, sv, get, "get_file_outline",
-			"List the symbols of one file with kind, signature and line range, in source order, nested ones with their parent: its structure without reading the whole file. Then fetch the symbol you need with get_code_snippet."+omittedName,
-			getFileOutline)
-		addTool(s, sv, get, "find_implementations",
-			"Find the implementers and subtypes of a type, or its supertypes, from inheritance edges. Grep and search_graph can't answer this: implementers don't share the type's name."+omittedName,
-			findImplementations)
-		addTool(s, sv, get, "find_annotated",
-			"Find the symbols that carry an attribute, annotation or decorator, such as every @Component class. Each result is the decorated symbol with its kind and location. search_graph can't find these, since a symbol doesn't share its attribute's name, and grep also matches the attribute's definition, comments and strings."+omittedName,
-			findAnnotated)
-		addTool(s, sv, get, "find_references",
-			"Find every use of a symbol: call sites, type usages, imports and annotations from graph edges, plus a word-boundary text sweep for what the graph can't see, deduplicated by path:line. Use it instead of a search_content regex for the name. Each hit has its kind (text for sweep-only hits), the referencing symbol and is_test. resolved=false means the symbol matched no graph node, so every hit is text-only. A common bare method name, such as Close, can match unrelated call sites: pass Type.Method.",
-			findReferences)
-		addTool(s, sv, get, "get_graph_delta",
-			"List the symbols added, removed or changed in the code graph since the last session here that changed it. Check it before you trust recalled knowledge about code that may have moved. A renamed file reads as removals at its old path: verify a surprising removal with search_graph. total and truncated report completeness.",
-			getGraphDelta)
+		if tools == AllTools {
+			addTool(s, sv, get, "analyze_impact",
+				"Find likely affected callers, uses and tests. Static evidence with path confidence. Default 800 tokens.",
+				AnalyzeImpact)
+			addToolSchema(s, get, "trace_call_path",
+				"Chains read in calls direction in both modes. Low-confidence hops are candidates to verify. Empty chains mean unknown symbol, root-only means no edges. For types use find_implementations or find_references.",
+				traceCallPathSchema(sv), traceCallPath)
+			addTool(s, sv, get, "get_architecture",
+				"Top modules and dependencies. Check totals and truncated. Narrow with scope.",
+				getArchitecture)
+			addToolSchema(s, get, "query_graph",
+				"Combine node and edge filters with AND. At least one filter is required. For ranked results use search_graph."+omittedName,
+				queryGraphSchema(sv), queryGraph)
+			addTool(s, sv, get, "get_file_outline",
+				"File symbols, parents, signatures and line ranges in source order. Page by offset + count."+omittedName,
+				getFileOutline)
+			addTool(s, sv, get, "find_implementations",
+				"Direct subtypes and supertypes. match=name means the base is unresolved. Go methods match T, pointer_methods require *T. Use ref to select a definition."+omittedName,
+				findImplementations)
+			addTool(s, sv, get, "find_annotated",
+				"Find declarations by attribute or decorator. search_graph can't match those names and grep includes comments."+omittedName,
+				findAnnotated)
+			addTool(s, sv, get, "find_references",
+				"Find graph uses plus a word-boundary text sweep. Check truncated and match (resolved, name or text-only). resolved=false means no known definition. Prefer Type.Method.",
+				findReferences)
+			addTool(s, sv, get, "get_graph_delta",
+				"Symbols changed since the last session here that changed it. A renamed file can show removals at the old path.",
+				getGraphDelta)
+		}
 	}
-	if f.On(features.IssueReports) {
+	if tools == AllTools && f.On(features.IssueReports) {
 		addToolSchema(s, get, "report_recarto_issue",
-			"Report a problem with Recarto itself, not with the user's code, to the maintainer's cross-repo queue. Describe the Recarto interaction and a minimal repro, without proprietary source from this repo.",
+			"Report issues with Recarto itself to the maintainer's cross-repo queue. Include a minimal repro without proprietary source.",
 			reportRecartoIssueSchema(sv), reportRecartoIssue)
 	}
 	return s
 }
 
+func (tools Catalogue) addTask(s *sdk.Server, sv app.Served, get func(context.Context) (*app.App, error)) {
+	desc := "Start here for repo questions: find code, settings, literals, tests, changes and links"
+	if sv.Features.On(features.MemoryTools) {
+		desc += ", plus related memories and fixes"
+	}
+	addTool(s, sv, get, "get_task_context", desc+". Pass evidence=auto_v1 (550 tokens).", tools.getTaskContext)
+}
+
 // Keep the canonical-identifier explanation identical across list tools.
-const omittedName = " Results omit name when it equals qualified_name or its last segment."
+const omittedName = " Missing name means the last segment of qualified_name."
 
 const (
-	recordWorkspace = " scope=workspace stores it in the cross-repo workspace store, for knowledge that applies beyond this repo."
-	recallWorkspace = " Memories in the cross-repo workspace store are searched too and carry scope=workspace."
+	recordWorkspace = " Use scope=workspace for the shared workspace store."
+	recallWorkspace = " Includes the workspace store (scope=workspace)."
 )
 
 // addTool adapts an SDK-free handler func(ctx, *app.App, In) (Out, error) into the
@@ -148,12 +180,12 @@ func addToolSchema[In, Out any](s *sdk.Server, get func(context.Context) (*app.A
 
 // Serve runs the MCP server over stdio until the client disconnects. It is the
 // body of `recarto serve`: the handshake is answered before any store opens.
-func Serve(ctx context.Context, cfg app.Config) error {
+func (tools Catalogue) Serve(ctx context.Context, cfg app.Config) error {
 	sv, cfg, err := prepareServe(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	return serve(ctx, sv, func(ctx context.Context) (*app.App, error) { return app.OpenContext(ctx, cfg) },
+	return tools.serve(ctx, sv, func(ctx context.Context) (*app.App, error) { return app.OpenContext(ctx, cfg) },
 		&sdk.StdioTransport{})
 }
 
@@ -178,15 +210,33 @@ func prepareServe(ctx context.Context, cfg app.Config) (app.Served, app.Config, 
 // serve is Serve with the opener and transport injected, so tests can drive the
 // full serve path — including the background open and sync goroutine — over an
 // in-memory transport. It owns, and closes, the App open returns.
-func serve(ctx context.Context, sv app.Served, open func(context.Context) (*app.App, error), t sdk.Transport) error {
+func (tools Catalogue) serve(ctx context.Context, sv app.Served, open func(context.Context) (*app.App, error), t sdk.Transport) error {
+	mark := app.MarkServing
+	switch tools {
+	case TaskOnly:
+		if !sv.Features.On(features.GraphTools) {
+			return errors.New("serve --task-only requires graph-tools")
+		}
+		// A single-tool session cannot satisfy general hook suggestions.
+		// Leave any full server's independent markers alone.
+		mark = app.MarkTaskServing
+	case CoreTools:
+		if !sv.Features.On(features.GraphTools) && !sv.Features.On(features.MemoryTools) {
+			return errors.New("serve --core requires graph-tools or memory-tools")
+		}
+		mark = app.MarkCoreServing
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Hooks point at the MCP tools only while a server marks their repo
 	// (app.ServerRunning); marking before Run means every mark is held before
 	// the handshake can be answered.
 	for _, id := range sv.RepoIDs {
-		release, err := app.MarkServing(id)
+		release, err := mark(id)
 		if err != nil {
+			if tools == TaskOnly {
+				continue // Only a performance hint.
+			}
 			// Unmarked, that repo's hooks only leave out their pointers at the tools; serving matters more.
 			fmt.Fprintf(os.Stderr, "recarto: hooks will not point at the MCP tools: %v\n", err)
 			continue
@@ -194,7 +244,7 @@ func serve(ctx context.Context, sv app.Served, open func(context.Context) (*app.
 		defer release()
 	}
 	o := startOpen(ctx, open)
-	err := newServer(sv, o.get).Run(ctx, t)
+	err := tools.newServer(sv, o.get).Run(ctx, t)
 	// The cancel interrupts a running check, but an open in progress may be
 	// repairing: leaving mid-repair risks the quarantine/install window, so wait.
 	cancel()

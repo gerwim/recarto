@@ -43,15 +43,15 @@ func TestInstallRepoScope(t *testing.T) {
 
 func TestEnsureMCPServerRefreshesOnBinaryDrift(t *testing.T) {
 	doc := map[string]any{}
-	ensureMCPServer(doc, "/old/recarto")
-	if !ensureMCPServer(doc, "/new/recarto") {
+	ensureMCPServer(doc, "/old/recarto", []any{"serve"})
+	if !ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Fatal("ensureMCPServer should report a change when the binary path drifts")
 	}
 	rc := doc["mcpServers"].(map[string]any)["recarto"].(map[string]any)
 	if rc["command"] != "/new/recarto" {
 		t.Errorf("command = %v, want /new/recarto", rc["command"])
 	}
-	if ensureMCPServer(doc, "/new/recarto") {
+	if ensureMCPServer(doc, "/new/recarto", []any{"serve"}) {
 		t.Error("ensureMCPServer should be a no-op when nothing drifts")
 	}
 }
@@ -79,7 +79,7 @@ func TestHookFileRoutesEachToolOnBothShells(t *testing.T) {
 	var doc struct {
 		Hooks map[string][]map[string]string `json:"hooks"`
 	}
-	if err := json.Unmarshal(hookFile(`C:\Program Files\it's\recarto.exe`), &doc); err != nil {
+	if err := json.Unmarshal(hookFile(`C:\Program Files\it's\recarto.exe`, agents.Paths{}), &doc); err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]string{} // event/matcher -> recarto hook event
@@ -133,7 +133,7 @@ func TestInstallUpgradesOldFanOutInPlace(t *testing.T) {
 			}
 		}
 		got, _ := os.ReadFile(filepath.Join(hooksDir, "recarto.json"))
-		if string(got) != string(hookFile("/bin/recarto")) {
+		if string(got) != string(hookFile("/bin/recarto", agents.Paths{})) {
 			t.Errorf("%v: recarto.json not upgraded in place:\n%s", scope, got)
 		}
 		if strings.Contains(string(got), "/old/recarto") || strings.Count(string(got), "hook post-read") != 2 { // one entry, two shell keys

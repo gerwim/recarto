@@ -63,7 +63,7 @@ func (e *Engine) RecordFeedbackOccurrence(ctx context.Context, occurrenceID stri
 			return err
 		}
 
-		candID, matched, _, err := e.findNearDup(ctx, c, KindFeedback, bands, set, nil, true)
+		candID, matched, _, err := findNearDup(ctx, c, nm, bands, set, nil, true)
 		if err != nil {
 			return err
 		}
@@ -81,7 +81,7 @@ func (e *Engine) RecordFeedbackOccurrence(ctx context.Context, occurrenceID stri
 		}
 
 		newID := ids.New()
-		searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+		searchText := nm.searchText()
 		if err := e.insert(ctx, c, newID, nm, searchText, sim, bands, now, nil); err != nil {
 			return err
 		}
@@ -97,45 +97,19 @@ func (e *Engine) RecordFeedbackOccurrence(ctx context.Context, occurrenceID stri
 }
 
 func (e *Engine) reinforceFeedbackOccurrenceTx(ctx context.Context, c store.Conn, id string, nm NewMemory, now int64) error {
-	var title, body, extraRaw string
-	var curUpdatedAt int64
-	if err := c.QueryRowContext(ctx,
-		`SELECT title, body, extra, updated_at FROM memories WHERE id = ?`, id).Scan(
-		&title, &body, &extraRaw, &curUpdatedAt); err != nil {
+	if _, err := e.reinforceLocal(ctx, c, id, nm, now, 0); err != nil {
 		return err
 	}
-	beforeRefs, err := e.loadRefsTx(ctx, c, id)
-	if err != nil {
+	var extraRaw string
+	if err := c.QueryRowContext(ctx, `SELECT extra FROM memories WHERE id=?`, id).Scan(&extraRaw); err != nil {
 		return err
 	}
-	updatedAt := max(curUpdatedAt, now)
-	if err := e.reinforce(ctx, c, id, nm, updatedAt); err != nil {
+	mergedJSON, changed, err := backfillFeedbackExtra(extraRaw, nm.Extra)
+	if err != nil || !changed {
 		return err
 	}
-	if mergedJSON, changed, err := backfillFeedbackExtra(extraRaw, nm.Extra); err != nil {
-		return err
-	} else if changed {
-		if _, err := c.ExecContext(ctx, `UPDATE memories SET extra = ? WHERE id = ?`, mergedJSON, id); err != nil {
-			return err
-		}
-	}
-	afterRefs, err := e.loadRefsTx(ctx, c, id)
-	if err != nil {
-		return err
-	}
-	if len(afterRefs) != len(beforeRefs) {
-		searchText := BuildSearchText(title, body, afterRefs)
-		if _, err := c.ExecContext(ctx, `UPDATE memories SET search_text = ? WHERE id = ?`, searchText, id); err != nil {
-			return err
-		}
-		if err := e.lex.Delete(ctx, c, id); err != nil {
-			return err
-		}
-		if err := e.lex.Index(ctx, c, id, searchText); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = c.ExecContext(ctx, `UPDATE memories SET extra=? WHERE id=?`, mergedJSON, id)
+	return err
 }
 
 func backfillFeedbackExtra(existingJSON string, incoming map[string]any) (string, bool, error) {

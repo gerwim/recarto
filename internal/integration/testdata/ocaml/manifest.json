@@ -1,0 +1,6 @@
+{
+  "language": "ocaml",
+  "comment": "(*",
+  "comment_end": "*)",
+  "source_exts": [".ml"]
+}

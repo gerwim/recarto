@@ -23,7 +23,8 @@ func TestTraceUncertaintyIsTerminal(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, err := e.TraceCallPath(ctx, "/wt", "N.Svc.M", "callees", 3)
+	result, err := e.TraceCallPath(ctx, "/wt", "N.Svc.M", "callees", 3, 0)
+	chains := result.Chains
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +49,7 @@ func TestTraceGlobalBudget(t *testing.T) {
 	ctx := context.Background()
 	// Root calls a0..a39 (sibling self-calls, high); each a_i calls a distinct
 	// c_i (also a high self-call). Expansion exceeds the node budget, so the trace
-	// must truncate with a marker and keep total real nodes bounded.
+	// must report truncation and keep total real nodes bounded.
 	var b strings.Builder
 	b.WriteString("namespace N;\nclass C {\n  void Root() {")
 	for i := 0; i < 40; i++ {
@@ -66,26 +67,67 @@ func TestTraceGlobalBudget(t *testing.T) {
 	if err := e.Resolve(ctx, "/wt", noopProgress{}); err != nil {
 		t.Fatal(err)
 	}
-	chains, err := e.TraceCallPath(ctx, "/wt", "N.C.Root", "callees", 3)
+	result, err := e.TraceCallPath(ctx, "/wt", "N.C.Root", "callees", 3, 0)
+	chains := result.Chains
 	if err != nil {
 		t.Fatal(err)
 	}
 	distinct := map[string]bool{}
-	truncated := false
 	for _, ch := range chains {
 		for _, n := range ch {
 			if n.NodeID != "" {
 				distinct[n.NodeID] = true
 			}
-			if strings.Contains(n.Name, "budget reached") {
-				truncated = true
+			if n.NodeID == "" {
+				t.Fatalf("unexpected synthetic node in call path: %v", n)
 			}
 		}
 	}
-	if !truncated {
-		t.Errorf("expected a budget-truncation marker; got %d chains", len(chains))
+	if !result.Truncated {
+		t.Errorf("expected truncation; got %d chains", len(chains))
 	}
 	if len(distinct) > 41 { // budget 40 + the start node
 		t.Errorf("emitted %d distinct nodes, want <= 41 (budget)", len(distinct))
+	}
+}
+
+func TestTraceDirectCallsPrecedeExtraPaths(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{"worker.cs": []byte(`
+namespace N;
+class Worker {
+    void Root(){ Start(); End(); }
+    void Start(){ Read(); Write(); }
+    void End(){}
+    void Read(){}
+    void Write(){}
+}`)})
+	trace, err := e.TraceCallPath(t.Context(), wt, "Worker.Root", "callees", 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trace.Truncated || len(trace.Chains) != 3 {
+		t.Fatalf("unexpected trace %+v", trace)
+	}
+	for i, want := range []string{"Start", "End", "Start"} {
+		if path := trace.Chains[i]; len(path) < 2 || path[1].Name != want {
+			t.Errorf("chain %d: %+v, want direct call to %s", i, path, want)
+		}
+	}
+}
+
+func TestTraceMarksAmbiguousRootCutoff(t *testing.T) {
+	var src strings.Builder
+	for i := range maxAmbiguousStarts + 1 {
+		fmt.Fprintf(&src, "class C%d { public void Serve() {} }\n", i)
+	}
+	e, wt := indexedWorktree(t, map[string][]byte{"services.cs": []byte(src.String())})
+	for _, name := range []string{"Serve", "C0.Serve"} {
+		trace, err := e.TraceCallPath(t.Context(), wt, name, "callers", 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trace.Truncated != (name == "Serve") || len(trace.Chains) != 1 {
+			t.Errorf("%s: unexpected trace %+v", name, trace)
+		}
 	}
 }

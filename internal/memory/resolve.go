@@ -148,19 +148,8 @@ func (e *Engine) ListDrifted(ctx context.Context, worktree, branch string) ([]Dr
 		args = append(args, branch)
 	}
 	q += ` ORDER BY updated_at DESC, id ASC`
-	rows, err := e.st.DB.QueryContext(ctx, q, args...)
+	recs, err := e.readRecords(ctx, true, q, args...)
 	if err != nil {
-		return nil, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return nil, err
-	}
-	if err := e.loadVotes(ctx, recs); err != nil {
 		return nil, err
 	}
 	var out []DriftedMemory
@@ -207,8 +196,7 @@ func DisputeCaveat(r *Record) string {
 	return fmt.Sprintf("⚠ disputed (%d/%d): %s", r.ActiveDisputeCount, threshold, reason)
 }
 
-// DriftCaveat renders the anchor-drift warning for drifted refs, or "" when empty.
-func DriftCaveat(drifted []Ref) string {
+func driftCaveat(drifted []Ref, canRate bool) string {
 	if len(drifted) == 0 {
 		return ""
 	}
@@ -216,13 +204,22 @@ func DriftCaveat(drifted []Ref) string {
 	for _, d := range drifted {
 		vals = append(vals, d.Value)
 	}
-	return fmt.Sprintf("⚠ anchored code changed since last verified: %s — verify and call rate_memory",
-		strings.Join(vals, ", "))
+	warning := fmt.Sprintf("⚠ anchored code changed since last verified: %s — verify", strings.Join(vals, ", "))
+	if canRate {
+		warning += " and call rate_memory"
+	}
+	return warning
 }
 
 // Caveat renders the highest-priority warning for a recalled memory, or "" when
 // none applies: dangling code refs > active disputes > anchor drift.
 func (r RecallResult) Caveat() string {
+	return r.CaveatWithRating(true)
+}
+
+// CaveatWithRating only suggests rate_memory to clients offering the tool.
+// Keep the full warning and any user-supplied dispute reason in either case.
+func (r RecallResult) CaveatWithRating(canRate bool) string {
 	if len(r.DanglingRefs) > 0 {
 		vals := make([]string, 0, len(r.DanglingRefs))
 		for _, d := range r.DanglingRefs {
@@ -238,5 +235,5 @@ func (r RecallResult) Caveat() string {
 	if dc := DisputeCaveat(r.Record); dc != "" {
 		return dc
 	}
-	return DriftCaveat(r.DriftedRefs)
+	return driftCaveat(r.DriftedRefs, canRate)
 }

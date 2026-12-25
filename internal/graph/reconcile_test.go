@@ -91,6 +91,97 @@ func (m *mutMemSource) List() ([]FileEntry, error) {
 }
 func (m *mutMemSource) Read(p string) ([]byte, error) { return []byte(m.files[p]), nil }
 
+type failedReadSource struct{ Source }
+
+func (failedReadSource) Read(string) ([]byte, error) { return nil, os.ErrPermission }
+
+type oneStatSource struct {
+	FileEntry
+	text string
+}
+
+func (s *oneStatSource) List() ([]FileEntry, error)  { return []FileEntry{s.FileEntry}, nil }
+func (s *oneStatSource) Read(string) ([]byte, error) { return []byte(s.text), nil }
+
+func TestReconcileChecksStatChangesIndependently(t *testing.T) {
+	e, ctx := newTestEngine(t), t.Context()
+	const wt = "/wt"
+	src := &oneStatSource{FileEntry: FileEntry{Path: "a.go", Mtime: 1, Size: 24}}
+	check := func(name string, st sourceStat) {
+		t.Helper()
+		src.stat = st
+		src.text = "package p\nfunc " + name + "(){}"
+		if int64(len(src.text)) != src.Size {
+			t.Fatal("expected same-size input")
+		}
+		if err := e.Reconcile(ctx, wt, src); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := e.HasSymbol(ctx, wt, src.Path, name); err != nil || !ok {
+			t.Fatalf("missing %s after stat changed to %+v: %v", name, st, err)
+		}
+		if err := e.Reconcile(ctx, wt, failedReadSource{src}); err != nil {
+			t.Fatalf("failed to record %+v after checking %s: %v", st, name, err)
+		}
+	}
+	check("First", sourceStat{})                     // Older store or portable source.
+	check("Other", sourceStat{inode: 11, ctime: 20}) // First listing with both fields.
+	check("Third", sourceStat{inode: 11, ctime: 21}) // In-place edit with restored mtime.
+	check("Final", sourceStat{inode: 12, ctime: 21}) // Replacement within one clock tick.
+	check("Final", sourceStat{inode: 12, ctime: 22}) // Metadata changed without a source edit.
+	check("First", sourceStat{})                     // Returning to a portable source.
+}
+
+func TestReconcileIfStaleForceChecksContent(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	const wt = "/wt"
+	src := &mutMemSource{files: map[string]string{
+		"changed.go": "package p\nfunc Start(){}",
+		"stable.go":  "package p\nfunc Stable(){}",
+	}}
+	node := func(name string) string {
+		t.Helper()
+		var id string
+		if err := e.st.DB.QueryRowContext(ctx, `SELECT id FROM nodes WHERE name=?`, name).Scan(&id); err != nil {
+			t.Fatalf("find %s: %v", name, err)
+		}
+		return id
+	}
+	if err := e.ReconcileIfStale(ctx, wt, src, "token"); err != nil {
+		t.Fatal(err)
+	}
+	node("Start")
+	stable := node("Stable")
+	// This source reports size and mtime from the length. Replacing
+	// five bytes leaves both fields and the checkout token unchanged.
+	src.files["changed.go"] = "package p\nfunc Ready(){}"
+	if err := e.ReconcileIfStale(ctx, wt, src, "token", WithForce()); err != nil {
+		t.Fatal(err)
+	}
+	node("Ready")
+	if countRows(t, e, "nodes", wt) != 2 || node("Stable") != stable {
+		t.Fatal("expected only the changed file to be replaced")
+	}
+
+	// A failed forced verification must not let the next normal refresh
+	// publish an unchecked file under the old token.
+	src.files["changed.go"] = "package p\nfunc Retry(){}"
+	if err := e.ReconcileIfStale(ctx, wt, failedReadSource{src}, "token", WithForce()); err == nil {
+		t.Fatal("forced read should fail")
+	}
+	if e.graphFresh(ctx, wt, "token") {
+		t.Fatal("interrupted verification marked current")
+	}
+	if err := e.ReconcileIfStale(ctx, wt, src, "token"); err != nil {
+		t.Fatal(err)
+	}
+	node("Retry")
+	if !e.graphFresh(ctx, wt, "token") || node("Stable") != stable {
+		t.Fatal("recovery did not complete with the same unchanged declaration")
+	}
+}
+
 // TestReconcileSkipsUnchangedContentOnMtimeChange proves the content-hash
 // fast-path: when only mtime changes but content is identical, the file is NOT
 // re-indexed (its node ids stay stable, since IndexFile deletes+reinserts).

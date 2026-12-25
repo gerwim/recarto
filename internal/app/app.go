@@ -44,6 +44,9 @@ type Config struct {
 	// their first write. One-shot commands and hooks leave it off and stay as
 	// cheap as before.
 	QuickCheck bool
+	// BeforeFirstIndex runs the same check on just the primary store
+	// when an explicit index starts without an existing graph.
+	BeforeFirstIndex bool
 	// DecideCodeless asks Open to decide once whether a non-git session folder
 	// holds no indexable code. Only the MCP server sets it.
 	DecideCodeless bool
@@ -246,7 +249,11 @@ func OpenContext(ctx context.Context, cfg Config) (*App, error) {
 		return nil, err
 	}
 	storeOpts := storeOptions(ctx, cfg)
-	st, err := store.Open(path, storeOpts...)
+	primaryOpts := storeOpts
+	if cfg.BeforeFirstIndex && !cfg.QuickCheck {
+		primaryOpts = []store.Option{store.BeforeFirstIndex(ctx)}
+	}
+	st, err := store.Open(path, primaryOpts...)
 	if err != nil {
 		return nil, err
 	}

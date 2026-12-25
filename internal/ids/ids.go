@@ -2,6 +2,7 @@
 package ids
 
 import (
+	"encoding/base64"
 	"strings"
 
 	"github.com/google/uuid"
@@ -19,6 +20,17 @@ const (
 // SQLite primary-key index good locality and lets us order records by id.
 func New() string {
 	return uuid.Must(uuid.NewV7()).String()
+}
+
+// The URL-safe alphabet in byte order preserves UUIDv7 ordering under
+// SQLite's BINARY collation. Omit padding to keep all 128 bits in 22 bytes.
+var ordered64 = base64.NewEncoding("-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz").WithPadding(base64.NoPadding)
+
+// NewNode returns a compact UUIDv7 for graph nodes. It is opaque to callers
+// and can coexist with earlier 36-character IDs. Memory IDs use New.
+func NewNode() string {
+	id := uuid.Must(uuid.NewV7())
+	return ordered64.EncodeToString(id[:])
 }
 
 // Short returns the compact display suffix of id: the last ShortLen lowercase

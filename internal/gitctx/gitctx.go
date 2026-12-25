@@ -3,11 +3,13 @@
 package gitctx
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Context describes the resolved repo/worktree/branch identity.
@@ -18,6 +20,48 @@ type Context struct {
 	Worktree   string // absolute worktree root (distinct per worktree)
 	RootCommit string // first root commit sha (empty if non-git)
 	NonGit     bool   // true when not inside a git repo
+}
+
+// CurrentBranch refreshes the branch for a long-lived client without
+// modifying the shared identity, switching stores or walking history.
+// Most requests only need to compare HEAD with the opening branch.
+// Ask Git for the exact short name after a switch, including detached
+// checkouts. If Git is unavailable, preserve the original best effort.
+func (gc Context) CurrentBranch(ctx context.Context) string {
+	if gc.NonGit || gc.Worktree == "" || ctx.Err() != nil {
+		return gc.Branch
+	}
+	if !gitOverrides() {
+		s, ok := stampOf(gc.Worktree)
+		if ok && s.Top != gc.Worktree {
+			return gc.Branch
+		}
+		head := strings.TrimSpace(s.HeadContent)
+		if ok && (head == "ref: refs/heads/"+gc.Branch || sameDetachedHEAD(gc.Branch, head)) {
+			return gc.Branch
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	run := func(args ...string) (string, bool) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = gc.Worktree
+		cmd.WaitDelay = 100 * time.Millisecond
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err == nil
+	}
+	if branch, ok := run("symbolic-ref", "--short", "-q", "HEAD"); ok && branch != "" {
+		return branch
+	}
+	if sha, ok := run("rev-parse", "--short", "HEAD"); ok && sha != "" {
+		return "detached@" + sha
+	}
+	return gc.Branch
+}
+
+func sameDetachedHEAD(branch, head string) bool {
+	sha, detached := strings.CutPrefix(branch, "detached@")
+	return detached && len(sha) > 0 && strings.HasPrefix(head, sha)
 }
 
 // Runner runs `git <args...>` and returns trimmed stdout.

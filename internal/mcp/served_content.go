@@ -49,7 +49,8 @@ func searchContentServed(ctx context.Context, a *app.App, in SearchContentInput)
 		s := &rs[i]
 		parts = append(parts, contentPart{graph: s.rc.Graph, root: s.rc.Git.Worktree, label: s.label, state: s, noSearch: s.empty && len(rs) > 1 && in.Language != ""})
 	}
-	var all []ContentMatch
+	page := []ContentMatch{}
+	skip := offset
 	var total int
 	var perFileCapped bool
 	unsearched := map[*app.RepoContext]string{}
@@ -58,13 +59,19 @@ func searchContentServed(ctx context.Context, a *app.App, in SearchContentInput)
 	var failedLabels []string
 	searchedParts := 0
 	for _, part := range parts {
+		if err := ctx.Err(); err != nil {
+			return SearchContentOutput{}, err
+		}
 		if err := readableDir(part.root); err != nil {
 			reason := fmt.Sprintf("its directory cannot be read (%v)", err)
 			recordUnsearched(part, unsearched, &folderNotes, &failedParts, &failedLabels, reason)
 			continue
 		}
-		if in.Language != "" {
-			if err := graph.CanList(part.root); err != nil {
+		if in.Language != "" && part.noSearch {
+			if err := graph.CanList(ctx, part.root); err != nil {
+				if ctx.Err() != nil {
+					return SearchContentOutput{}, ctx.Err()
+				}
 				reason := fmt.Sprintf("its files cannot be listed (%v)", err)
 				recordUnsearched(part, unsearched, &folderNotes, &failedParts, &failedLabels, reason)
 				continue
@@ -76,7 +83,8 @@ func searchContentServed(ctx context.Context, a *app.App, in SearchContentInput)
 		}
 		matches, meta, err := part.graph.SearchContentWithMeta(ctx, part.root, in.Pattern, graph.ContentSearchOpts{
 			Regex: in.Regex, IgnoreCase: in.IgnoreCase, PathGlob: in.PathGlob,
-			Language: in.Language, Limit: offset + limit, MaxPerFile: in.MaxPerFile, NoSymbols: part.folder || part.state != nil && part.state.empty,
+			Language: in.Language, Limit: limit - len(page), Offset: skip, CountOnly: len(page) == limit,
+			MaxPerFile: in.MaxPerFile, NoSymbols: part.folder || part.state != nil && part.state.empty,
 		})
 		if err != nil {
 			var listErr *graph.ListError
@@ -88,24 +96,23 @@ func searchContentServed(ctx context.Context, a *app.App, in SearchContentInput)
 			}
 			return SearchContentOutput{}, fmt.Errorf("%s: %w", part.label, err)
 		}
+		if warning := meta.ReadWarning(); warning != "" {
+			folderNotes = append(folderNotes, part.label+": "+warning)
+		}
 		total += meta.Total
+		skip = max(0, skip-meta.Available)
 		perFileCapped = perFileCapped || meta.PerFileCapped
 		for _, m := range matches {
-			all = append(all, ContentMatch{Repo: part.label, Path: m.Path, Line: m.Line, Text: m.Text, Symbol: m.Symbol, Kind: m.Kind})
+			page = append(page, ContentMatch{Repo: part.label, Path: m.Path, Line: m.Line, Text: m.Text, Symbol: m.Symbol, Kind: m.Kind})
 		}
 	}
 	if searchedParts == 0 {
 		//nolint:staticcheck // Keep the approved user-facing error text verbatim.
 		return SearchContentOutput{}, fmt.Errorf("Nothing could be searched: %s", strings.Join(failedParts, "; "))
 	}
-	end := min(offset+limit, len(all))
-	page := []ContentMatch{}
-	if offset < len(all) {
-		page = all[offset:end]
-	}
 	out := SearchContentOutput{
 		Count: len(page), Total: total, Matches: page,
-		Truncated: total > offset+len(page), PerFileCapped: perFileCapped,
+		PageInfo: PageInfo{Truncated: total-offset > len(page)}, PerFileCapped: perFileCapped,
 		Notes: append([]string(nil), folderNotes...),
 	}
 	if len(rs) == 1 {

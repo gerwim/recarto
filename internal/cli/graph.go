@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
@@ -9,30 +10,45 @@ import (
 
 	"github.com/gerwim/recarto/internal/app"
 	"github.com/gerwim/recarto/internal/graph"
+	"github.com/gerwim/recarto/internal/mcp"
+	"github.com/gerwim/recarto/internal/parse/grammar"
 )
 
-// Graph dispatches `graph <sub>`: search | callers | callees | arch | query | snippet.
-func Graph(ctx context.Context, a *app.App, w io.Writer, args []string) error {
+// graphInfo handles commands that need neither a checkout nor a store.
+func graphInfo(w io.Writer, args []string) (bool, error) {
 	if len(args) == 0 {
-		return fmt.Errorf("graph: subcommand required (search|grep|refs|callers|callees|impls|annotated|outline|arch|query|snippet)")
+		return true, fmt.Errorf("graph: subcommand required (languages|context|impact|search|grep|refs|callers|callees|impls|annotated|outline|arch|query|snippet)")
 	}
-	sub, rest := args[0], args[1:]
-	// Accept space-separated flags (--kind class) as equivalent to the documented
-	// --kind=class form. LLMs routinely emit the space form; without this it was
-	// silently swallowed as a positional, so the filter AND limit were ignored and
-	// the agent got a flood of unfiltered results that pushed it back to shell grep.
-	rest = coalesceValueFlags(rest)
-	// Discoverability: an agent cannot read the source, so the flags (regex,
-	// ignore-case, glob, …) must be reachable from the CLI itself. `graph help`
-	// or `graph <sub> --help` prints the usage block and exits before any work.
-	if isHelpToken(sub) || containsHelpToken(rest) {
+	sub := args[0]
+	if isHelpToken(sub) || containsHelpToken(coalesceValueFlags(args[1:])) {
 		_, err := fmt.Fprint(w, graphUsage)
+		return true, err
+	}
+	if sub == "languages" {
+		for _, id := range grammar.IDs() {
+			if _, err := fmt.Fprintf(w, "%-12s %s\n", id, strings.Join(grammar.FilePatterns(id), " ")); err != nil {
+				return true, err
+			}
+		}
+		_, err := fmt.Fprintln(w, "\n.h headers use C, C++ or Objective-C according to their syntax.")
+		return true, err
+	}
+	return false, nil
+}
+
+// Graph dispatches a code graph subcommand.
+func Graph(ctx context.Context, a *app.App, w io.Writer, args []string) error {
+	if handled, err := graphInfo(w, args); handled {
 		return err
+	}
+	sub, rest := args[0], coalesceValueFlags(args[1:])
+	if sub == "context" || sub == "impact" {
+		return graphContext(ctx, a, w, sub, rest)
 	}
 	wt := a.Git.Worktree
 	// Lazy reconcile so query results reflect the current checkout (spec §11).
 	// Best-effort: a reconcile failure must not fail the query.
-	_ = a.Graph.ReconcileIfStale(ctx, wt, graph.NewSource(wt), graph.WorktreeToken(wt, ""))
+	_ = a.Graph.ReconcileIfStale(ctx, wt, graph.NewSource(wt), graph.WorktreeToken(ctx, wt, ""))
 	switch sub {
 	case "search":
 		return graphSearch(ctx, a, w, wt, rest)
@@ -57,6 +73,70 @@ func Graph(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	default:
 		return fmt.Errorf("graph: unknown subcommand %q", sub)
 	}
+}
+
+// graphContext uses the same scoped queries and compact JSON as MCP. Their
+// own freshness checks run against the selected repositories.
+func graphContext(ctx context.Context, a *app.App, w io.Writer, sub string, args []string) error {
+	var words []string
+	var repo, evidence string
+	var budget, depth int
+	var includeSnippet, overview bool
+	for _, arg := range args {
+		flag, value, _ := strings.Cut(arg, "=")
+		if !strings.HasPrefix(flag, "--") {
+			words = append(words, arg)
+			continue
+		}
+		switch flag {
+		case "--include-snippet", "--overview":
+			if sub != "context" || arg != flag {
+				return fmt.Errorf("graph %s: invalid %s", sub, arg)
+			}
+			if flag == "--overview" {
+				overview = true
+			} else {
+				includeSnippet = true
+			}
+		case "--evidence":
+			if sub != "context" || value == "" {
+				return fmt.Errorf("graph %s: invalid %s", sub, arg)
+			}
+			evidence = value
+		case "--repo":
+			if value == "" {
+				return fmt.Errorf("graph %s: --repo needs a selector", sub)
+			}
+			repo = value
+		case "--token-budget", "--depth":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 1 || (flag == "--depth" && sub != "impact") {
+				return fmt.Errorf("graph %s: invalid %s", sub, arg)
+			}
+			if flag == "--depth" {
+				depth = n
+			} else {
+				budget = n
+			}
+		default:
+			return fmt.Errorf("graph %s: unknown flag %s", sub, flag)
+		}
+	}
+	text := strings.Join(words, " ")
+	var result any
+	var err error
+	if sub == "context" {
+		result, err = mcp.GetTaskContext(ctx, a, mcp.TaskContextInput{
+			Task: text, Repo: repo, TokenBudget: budget,
+			Evidence: evidence, IncludeSnippet: includeSnippet, Overview: overview,
+		})
+	} else {
+		result, err = mcp.AnalyzeImpact(ctx, a, mcp.AnalyzeImpactInput{Symbol: text, Repo: repo, TokenBudget: budget, Depth: depth})
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(result)
 }
 
 func graphSearch(ctx context.Context, a *app.App, w io.Writer, wt string, rest []string) error {
@@ -110,9 +190,15 @@ func graphCallersCallees(ctx context.Context, a *app.App, w io.Writer, wt, sub s
 		dir = "callers"
 	}
 	sym := rest[0]
-	chains, suggestions, err := a.Graph.TraceCallPathFiltered(ctx, wt, sym, dir, 4, 0)
+	trace, err := a.Graph.TraceCallPath(ctx, wt, sym, dir, 4, 0)
+	chains, suggestions := trace.Chains, trace.Suggestions
 	if err != nil {
 		return err
+	}
+	if trace.Truncated {
+		if _, err := fmt.Fprintln(w, "… trace truncated. Use a qualified symbol to narrow the results."); err != nil {
+			return err
+		}
 	}
 	if len(chains) == 0 {
 		fmt.Fprintf(w, "(no symbol named %q)\n", sym)
@@ -145,7 +231,7 @@ func graphCallersCallees(ctx context.Context, a *app.App, w io.Writer, wt, sub s
 		if dir == "callers" && len(ch) >= 2 {
 			anyCaller = true
 			for _, n := range ch[1:] {
-				if !graph.IsTestPath(n.Path) {
+				if !n.IsTest {
 					allTest = false
 				}
 			}
@@ -181,7 +267,7 @@ func formatChainParts(ch []graph.CallNode, reverse bool) []string {
 		if n.Receiver != "" {
 			label += " recv:" + n.Receiver
 		}
-		if graph.IsTestPath(n.Path) {
+		if n.IsTest {
 			label += " [test]"
 		}
 		parts[i] = label
@@ -248,15 +334,32 @@ func graphImpls(ctx context.Context, a *app.App, w io.Writer, wt, sub string, re
 		return err
 	}
 	for _, r := range rels {
-		loc := r.Path
-		if r.Line > 0 {
-			loc = fmt.Sprintf("%s:%d", r.Path, r.Line)
-		}
 		name := r.QualifiedName
 		if name == "" {
 			name = r.Name
 		}
-		fmt.Fprintf(w, "• [%s] %s  %s\n", r.Kind, name, loc)
+		if r.NodeID == "" {
+			// A base type can live in an SDK or an unindexed dependency.
+			if _, err := fmt.Fprintf(w, "• [unresolved] %s  (no indexed definition)\n", name); err != nil {
+				return err
+			}
+			continue
+		}
+		loc := r.Path
+		if r.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", r.Path, r.Line)
+		}
+		switch r.Match {
+		case "pointer_methods":
+			loc += "  (pointer method set)"
+		case "methods":
+			loc += "  (value method set)"
+		case "name":
+			loc += "  (base matched by name only)"
+		}
+		if _, err := fmt.Fprintf(w, "• [%s] %s  %s\n", r.Kind, name, loc); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -285,7 +388,7 @@ func graphRefs(ctx context.Context, a *app.App, w io.Writer, wt, sub string, res
 		return err
 	}
 	if !meta.Resolved {
-		fmt.Fprintf(w, "(%q did not resolve to a graph node — hits below are text-only)\n", strings.Join(sym, " "))
+		fmt.Fprintf(w, "(%q did not resolve to a graph node. Matches may be unresolved names or text)\n", strings.Join(sym, " "))
 	}
 	if len(refs) == 0 {
 		_, err := fmt.Fprintln(w, "(no references)")
@@ -293,6 +396,9 @@ func graphRefs(ctx context.Context, a *app.App, w io.Writer, wt, sub string, res
 	}
 	for _, r := range refs {
 		line := fmt.Sprintf("%s:%d  [%s]", r.Path, r.Line, r.Kind)
+		if r.Match == "name" {
+			line += "  [name only]"
+		}
 		if r.From != "" {
 			line += "  from " + r.From
 		}
@@ -419,12 +525,23 @@ func graphGrep(ctx context.Context, a *app.App, w io.Writer, wt, sub string, res
 	if err != nil {
 		return err
 	}
-	if len(matches) == 0 {
+	if warning := meta.ReadWarning(); warning != "" {
+		if _, err := fmt.Fprintln(w, warning); err != nil {
+			return err
+		}
+	}
+	if meta.Total == 0 {
 		_, err := fmt.Fprintln(w, "(no matches)")
 		return err
 	}
+	if len(matches) == 0 && !meta.Truncated {
+		_, err := fmt.Fprintf(w, "(no matches at offset %d, %d total)\n", opts.Offset, meta.Total)
+		return err
+	}
 	for _, m := range matches {
-		fmt.Fprintf(w, "%s:%d  [%s]  %s\n", m.Path, m.Line, grepAnnot(m.Kind, m.Symbol), m.Text)
+		if _, err := fmt.Fprintf(w, "%s:%d  [%s]  %s\n", m.Path, m.Line, grepAnnot(m.Kind, m.Symbol), m.Text); err != nil {
+			return err
+		}
 	}
 	if meta.Truncated {
 		note := fmt.Sprintf("… showing %d of %d matches", meta.Shown, meta.Total)
@@ -475,40 +592,37 @@ func graphOutline(ctx context.Context, a *app.App, w io.Writer, wt string, rest 
 }
 
 func graphSnippet(ctx context.Context, a *app.App, w io.Writer, wt string, rest []string) error {
-	switch len(rest) {
-	case 0:
+	if len(rest) == 0 {
 		return fmt.Errorf("graph snippet: <symbol> (or <file> <symbol>) required")
-	case 1:
-		res, cands, err := a.Graph.SnippetByName(ctx, wt, rest[0])
-		if err != nil {
-			return err
-		}
-		if res.Found {
-			fmt.Fprintf(w, "// %s:%d-%d\n", res.Path, res.StartLine, res.EndLine)
-			_, err := fmt.Fprintln(w, res.Snippet)
-			return err
-		}
-		if len(cands) == 0 {
-			fmt.Fprintf(w, "(no symbol named %q)\n", rest[0])
-			return nil
-		}
-		fmt.Fprintf(w, "%q is ambiguous (%d definitions); re-run with a qualified name or the file:\n", rest[0], len(cands))
-		for _, c := range cands {
-			fmt.Fprintf(w, "• [%s] %s  %s:%d\n", c.Kind, c.QualifiedName, c.Path, c.StartLine)
-		}
-		return nil
-	default:
-		res, err := a.Graph.Snippet(ctx, wt, rest[0], rest[1])
-		if err != nil {
-			return err
-		}
-		if !res.Found {
-			return fmt.Errorf("graph snippet: symbol %q not found in %s", rest[1], rest[0])
-		}
-		fmt.Fprintf(w, "// %s:%d-%d\n", res.Path, res.StartLine, res.EndLine)
-		_, err = fmt.Fprintln(w, res.Snippet)
+	}
+	file, symbol := "", rest[0]
+	if len(rest) > 1 {
+		file, symbol = rest[0], rest[1]
+	}
+	res, cands, err := a.Graph.LookupSnippet(ctx, wt, file, symbol)
+	if err != nil {
 		return err
 	}
+	if res.Found {
+		fmt.Fprintf(w, "// %s:%d-%d\n", res.Path, res.StartLine, res.EndLine)
+		_, err := fmt.Fprintln(w, res.Snippet)
+		return err
+	}
+	if len(cands) == 0 {
+		if file != "" {
+			return fmt.Errorf("graph snippet: symbol %q not found in %s", symbol, file)
+		}
+		fmt.Fprintf(w, "(no symbol named %q)\n", symbol)
+		return nil
+	}
+	fmt.Fprintf(w, "%q is ambiguous. Re-run with a qualified name or ref.\n", symbol)
+	for _, c := range cands {
+		fmt.Fprintf(w, "• [%s] %s  %s:%d  %s\n", c.Kind, c.QualifiedName, c.Path, c.StartLine, c.Ref)
+	}
+	if res.Truncated {
+		fmt.Fprintf(w, "(showing first %d matches)\n", len(cands))
+	}
+	return nil
 }
 
 // valueFlags are the graph flags that take a value. A bare occurrence of one of
@@ -518,7 +632,8 @@ func graphSnippet(ctx context.Context, a *app.App, w io.Writer, wt string, rest 
 var valueFlags = map[string]bool{
 	"--symbol": true, "--kind": true, "--lang": true, "--limit": true,
 	"--glob": true, "--max-per-file": true, "--name": true, "--path": true,
-	"--edge": true, "--edge-dir": true,
+	"--edge": true, "--edge-dir": true, "--offset": true,
+	"--token-budget": true, "--depth": true, "--repo": true, "--evidence": true,
 }
 
 // coalesceValueFlags rewrites "--flag value" → "--flag=value" for known value
@@ -579,6 +694,14 @@ func containsHelpToken(toks []string) bool {
 // are invisible and the agent falls back to shell grep.
 const graphUsage = `recarto graph <sub> — query the code graph
 
+  languages                         list --lang IDs and recognized file names
+  context <task…>                   matching code, changes, tests and memories as JSON
+      --overview                    treat the task as a feature name
+      --include-snippet             include the first definition if it fits
+      --evidence=auto_v1            choose locations or source for the question
+      --evidence=passages_v1        select source passages (omit --include-snippet)
+  impact <symbol> [--depth=1..4]    likely callers and tests as JSON
+      --token-budget=<n> --repo=<r>  optional for context and impact
   search <terms…> [flags]           concept/identifier search (ranked)
       --symbol=<Name>               candidate identifier you expect (repeatable; sharpens ranking)
       --kind=<k> --lang=<l>         filter by node kind / language
@@ -589,7 +712,7 @@ const graphUsage = `recarto graph <sub> — query the code graph
       -r, --regex                   treat pattern as a regular expression (RE2)
       -i, --ignore-case             case-insensitive match
       --glob=<glob>                 restrict to paths matching glob (e.g. *.cs, src/**)
-      --lang=<lang>                 restrict to a language (go, csharp, typescript, …)
+      --lang=<lang>                 restrict to a language ID from graph languages
       --limit=<n>                   max matches (default 50)
       --max-per-file=<n>            max matches per file (default 5)
       --offset=<n>                  skip the first n matches (stable order; page with --offset/--limit)

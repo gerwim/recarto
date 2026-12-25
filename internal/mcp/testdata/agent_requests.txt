@@ -1,0 +1,6 @@
+I need a bit of help with this repository. Before making any changes please take a careful look at the current implementation and explain it to me. {task} Please include the most relevant source locations and briefly explain the logic.
+We've been seeing a problem on the latest release. I want to understand the existing behavior first. {task} I'd like to fix this safely with minimal changes and enough coverage.
+{task} Please use the existing conventions, let me know what you find and include exact file names and line numbers. Don't edit anything yet.
+I am new to this codebase and trying to debug an issue. Could you please help me figure something out? {task} I just need the relevant path and function.
+Can you point me to the implementation for this task? {task}
+Please investigate this across the codebase and tell me what happens today. In particular, {task} Answer concisely.

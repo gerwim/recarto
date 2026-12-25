@@ -13,7 +13,7 @@ import (
 // step is wipeCodeGraph: the shape a graph-wiping migration takes.
 func MigrateWithGraphWipe(db *sql.DB) error {
 	return migrateOnce(context.Background(), db,
-		append(slices.Clone(migrations), migration{run: wipeCodeGraph}))
+		append(slices.Clone(migrations[:]), migration{run: wipeCodeGraph}))
 }
 
 // SchemaSnapshot returns the schema objects without their unstable root pages.

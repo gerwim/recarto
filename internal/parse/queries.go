@@ -1,35 +1,38 @@
 package parse
 
-import _ "embed"
+import (
+	"embed"
+	"fmt"
+	"strings"
+)
 
-//go:embed queries/go.scm
-var goQuery string
+//go:embed queries/*.scm
+var queryFiles embed.FS
 
-//go:embed queries/csharp.scm
-var csharpQuery string
-
-//go:embed queries/typescript.scm
-var typescriptQuery string
-
-//go:embed queries/javascript.scm
-var javascriptQuery string
-
-//go:embed queries/rust.scm
-var rustQuery string
-
-//go:embed queries/python.scm
-var pythonQuery string
-
-// querySources maps a language id to its compiled-query source. tsx reuses the
-// TypeScript query (the tsx grammar shares the same definition/reference nodes).
-func querySources() map[string]string {
-	return map[string]string{
-		"go":         goQuery,
-		"csharp":     csharpQuery,
-		"typescript": typescriptQuery,
-		"tsx":        typescriptQuery,
-		"javascript": javascriptQuery,
-		"rust":       rustQuery,
-		"python":     pythonQuery,
+func querySource(lang string) (string, error) {
+	parts := []string{lang}
+	switch lang {
+	case "objc":
+		parts = []string{"c", "objc"}
+	case "cpp":
+		parts = []string{"c", "cpp"}
+	case "vue", "svelte":
+		parts = []string{"component"}
+	case "javascript":
+		parts = []string{"web", "javascript", "jsx"}
+	case "typescript":
+		parts = []string{"web", "typescript"}
+	case "tsx":
+		parts = []string{"web", "typescript", "jsx"}
 	}
+	var out strings.Builder
+	for _, part := range parts {
+		b, err := queryFiles.ReadFile("queries/" + part + ".scm")
+		if err != nil {
+			return "", fmt.Errorf("query for %s: %w", lang, err)
+		}
+		out.Write(b)
+		out.WriteByte('\n')
+	}
+	return out.String(), nil
 }

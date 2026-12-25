@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/gerwim/recarto/internal/agents"
@@ -11,6 +12,7 @@ import (
 	"github.com/gerwim/recarto/internal/agents/claudecode"
 	"github.com/gerwim/recarto/internal/agents/copilot"
 	"github.com/gerwim/recarto/internal/agents/opencode"
+	"github.com/gerwim/recarto/internal/features"
 )
 
 // Init configures Recarto integration for one or more agents. With no --agent it
@@ -18,10 +20,16 @@ import (
 // (default) or user. It registers the recarto binary as `binary` and is idempotent.
 func Init(out io.Writer, dir, binary string, args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(out)
 	agentList := fs.String("agent", "", "comma list: claude,opencode,copilot,agy (default: auto-detect)")
 	scopeStr := fs.String("scope", "", "user|repo (default: repo)")
+	core := fs.Bool("core", false, "offer the compact 8-tool core catalogue to save schema tokens")
+	taskOnly := fs.Bool("task-only", false, "offer just get_task_context for clients with native file tools")
 	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
+	}
+	if *core && *taskOnly {
+		return fmt.Errorf("init: --core and --task-only are mutually exclusive")
 	}
 
 	selected := normalizeAgents(splitCSV(*agentList))
@@ -46,7 +54,14 @@ func Init(out io.Writer, dir, binary string, args []string) error {
 	if err != nil {
 		return err
 	}
-	p := agents.Paths{Scope: scope, Dir: dir, Home: home}
+	loaded := features.Load()
+	if *taskOnly && !loaded.On(features.GraphTools) {
+		return fmt.Errorf("init --task-only requires graph-tools")
+	}
+	if *core && !loaded.On(features.GraphTools) && !loaded.On(features.MemoryTools) {
+		return fmt.Errorf("init --core requires graph-tools or memory-tools")
+	}
+	p := agents.Paths{Scope: scope, Dir: dir, Home: home, Core: *core, TaskOnly: *taskOnly}
 
 	fmt.Fprintf(out, "recarto init (scope=%s, agents=%s)\n", scope, strings.Join(selected, ","))
 	for _, name := range selected {
@@ -61,6 +76,12 @@ func Init(out io.Writer, dir, binary string, args []string) error {
 					return err
 				}
 			}
+		}
+	}
+	if !p.Core && !p.TaskOnly && (loaded.On(features.GraphTools) || loaded.On(features.MemoryTools)) &&
+		(slices.Contains(selected, "opencode") || slices.Contains(selected, "copilot")) {
+		if _, err := fmt.Fprintln(out, "  tip: pass --core to cut MCP schema tokens by ~57% on clients that load all tools up front"); err != nil {
+			return err
 		}
 	}
 	return nil

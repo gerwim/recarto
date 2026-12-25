@@ -59,7 +59,7 @@ func TestInstallRepoScopeAndIdempotency(t *testing.T) {
 		t.Fatalf("command = %v", rec["command"])
 	}
 	tools := rec["tools"].(map[string]any)
-	wantEager := []string{"recall_memory", "record_memory", "record_bug", "search_graph", "search_content", "get_code_snippet"}
+	wantEager := []string{"recall_memory", "record_memory", "record_bug", "get_task_context", "search_graph", "search_content", "get_code_snippet"}
 	if len(tools) != len(wantEager) {
 		t.Fatalf("tools len = %d, want %d: %v", len(tools), len(wantEager), tools)
 	}
@@ -233,9 +233,31 @@ func TestInstallPreservesUserConfigAndTogglesEagerTools(t *testing.T) {
 	if _, err := Install(agents.Paths{Scope: agents.ScopeRepo, Dir: dir2, Home: t.TempDir()}, "/new/recarto"); err != nil {
 		t.Fatal(err)
 	}
-	rec2 := readJSON(t, filepath.Join(dir2, ".agents", "mcp_config.json"))["mcpServers"].(map[string]any)["recarto"].(map[string]any)
-	if _, hasTools := rec2["tools"]; hasTools {
+	if rec2 := readJSON(t, filepath.Join(dir2, ".agents", "mcp_config.json"))["mcpServers"].(map[string]any)["recarto"].(map[string]any); rec2["tools"] != nil {
 		t.Errorf("empty tools map should be omitted when both features are off: %v", rec2)
+	}
+}
+
+func TestInstallCoreTogglesGetMemoryEagerAndRestoresDefault(t *testing.T) {
+	t.Setenv("RECARTO_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	dir, home := t.TempDir(), t.TempDir()
+	mcpPath := filepath.Join(dir, ".agents", "mcp_config.json")
+
+	if _, err := Install(agents.Paths{Scope: agents.ScopeRepo, Dir: dir, Home: home, Core: true}, "/bin/recarto"); err != nil {
+		t.Fatal(err)
+	}
+	tools := readJSON(t, mcpPath)["mcpServers"].(map[string]any)["recarto"].(map[string]any)["tools"].(map[string]any)
+	if len(tools) != 8 || tools["get_memory"] == nil || tools["get_memory"].(map[string]any)["eager"] != true {
+		t.Fatalf("core install should mark all 8 core tools eager, got %d: %v", len(tools), tools)
+	}
+
+	// Switching back to full default removes get_memory from eager tools.
+	if _, err := Install(agents.Paths{Scope: agents.ScopeRepo, Dir: dir, Home: home}, "/bin/recarto"); err != nil {
+		t.Fatal(err)
+	}
+	tools = readJSON(t, mcpPath)["mcpServers"].(map[string]any)["recarto"].(map[string]any)["tools"].(map[string]any)
+	if len(tools) != 7 || tools["get_memory"] != nil {
+		t.Fatalf("restoring default should leave 7 eager tools without get_memory, got %d: %v", len(tools), tools)
 	}
 }
 
@@ -244,7 +266,7 @@ func TestHookCommandQuotingWithSpaces(t *testing.T) {
 	t.Cleanup(func() { goos = prev })
 
 	goos = "linux"
-	unixCmd := hookCommand("/opt/my tools/recarto's/recarto", "session-start")
+	unixCmd := hookCommand("/opt/my tools/recarto's/recarto", "session-start", agents.Paths{})
 	if !strings.HasPrefix(unixCmd, "'/opt/my tools/recarto'\\''s/recarto' hook session-start --agent agy") {
 		t.Fatalf("unexpected unix cmd: %s", unixCmd)
 	}
@@ -258,7 +280,7 @@ func TestHookCommandQuotingWithSpaces(t *testing.T) {
 		if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$*\"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cmdStr := hookCommand(bin, "post-read")
+		cmdStr := hookCommand(bin, "post-read", agents.Paths{})
 		out, err := exec.Command("sh", "-c", cmdStr).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "hook post-read --agent agy" {
 			t.Fatalf("sh -c failed: err=%v out=%q", err, string(out))
@@ -266,7 +288,7 @@ func TestHookCommandQuotingWithSpaces(t *testing.T) {
 	}
 
 	goos = "windows"
-	winCmd := hookCommand(`C:\Program Files (x86)\Recarto\recarto.exe`, "pre-invocation")
+	winCmd := hookCommand(`C:\Program Files (x86)\Recarto\recarto.exe`, "pre-invocation", agents.Paths{})
 	want := `call "C:\Program Files (x86)\Recarto\recarto.exe" hook pre-invocation --agent agy`
 	if winCmd != want {
 		t.Fatalf("windows cmd = %q, want %q", winCmd, want)

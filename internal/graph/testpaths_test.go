@@ -9,11 +9,15 @@ func TestIsTestPath(t *testing.T) {
 	tests := []string{
 		"src/HotChocolate/Core/test/Types.Tests/Types/ObjectTypeTests.cs",
 		"src/GreenDonut/test/GreenDonut.Tests/DataLoader.cs",
-		"pkg/svc/handler_test.go",
+		"pkg/svc/handler_test.go", "tests.rs", "src/process/Tests.rs",
 		"frontend/src/app/login.test.ts",
 		"frontend/src/app/login.spec.tsx",
-		"api/Foo/BarTests.cs",
+		"api/Foo/BarTests.cs", "src/Bar.Tests/Helpers.cs",
 		"pkg/test_models.py", "pkg/models_test.py", "app/conftest.py", "polls/tests.py",
+		"src/demo_SUITE.erl", "demo_tests.erl", "check_test.ml", "deploy.tftest.hcl",
+		"src/CaseTests.swift", "src/CaseTest.java", "CaseTest.php", "CaseTests.fs", "CaseTest.kt",
+		"spec/case_spec.rb", "lib/set_test.dart", "set_test.exs", "set_test.cpp",
+		"app/__tests__/widget.ts", "app/widget.spec.mjs", "app/widget.test.cts", "Get-Case.Tests.ps1",
 	}
 	for _, p := range tests {
 		if !isTestPath(p) {
@@ -28,7 +32,8 @@ func TestIsTestPath(t *testing.T) {
 		"api/internal/testing/harness.go", // "testing" segment, not "test"
 		"src/contest/winner.cs",           // "contest" is not the "test" segment
 		"numpy/testing.py",                // a test-helper module, not a test
-		"pkg/attest_policy.py",
+		"pkg/attest_policy.py", "src/contests.rs", "src/bin/test.rs",
+		"src/Contest.java", "src/Latest.cs", "src/Contest.swift", "Contest.php", "lib/tester.dart",
 	}
 	for _, p := range human {
 		if isTestPath(p) {
@@ -44,15 +49,15 @@ func TestDemoteTestsStablePartition(t *testing.T) {
 		{Name: "C", Path: "src/c.cs"},
 		{Name: "D", Path: "src/d_test.go"},
 	}
-	got := demoteTests(in, nil)
+	got := implementationSearch.order(in, nil)
 	want := []string{"A", "C", "B", "D"} // product first, each group stable
 	for i, w := range want {
 		if got[i].Name != w {
-			t.Fatalf("demoteTests order = %v, want %v", names(got), want)
+			t.Fatalf("test order = %v, want %v", names(got), want)
 		}
 	}
 	if len(got) != len(in) {
-		t.Fatalf("demoteTests dropped results: %d != %d", len(got), len(in))
+		t.Fatalf("test ordering dropped results: %d != %d", len(got), len(in))
 	}
 }
 
@@ -61,10 +66,28 @@ func TestDemoteTestsProtectsExactCandidate(t *testing.T) {
 		{Name: "Other", Path: "src/a.cs"},
 		{Name: "SnapshotTests", Path: "src/test/SnapshotTests.cs"}, // a test, but explicitly requested
 	}
-	got := demoteTests(in, map[string]bool{"snapshottests": true})
+	got := implementationSearch.order(in, map[string]bool{"snapshottests": true})
 	if got[1].Name != "SnapshotTests" {
 		t.Fatalf("protected candidate was reordered: %v", names(got))
 	}
+}
+
+// Demotion must preserve recall. The lower-priority source still belongs
+// in the results, just after the best match in application code.
+func assertSearchDemotion(t *testing.T, hits []SearchResult, demoted func(string) bool) {
+	t.Helper()
+	if len(hits) == 0 {
+		t.Fatal("search returned nothing")
+	}
+	if demoted(hits[0].Path) {
+		t.Fatalf("lower-priority result ranked first: %v", resultPaths(hits))
+	}
+	for _, hit := range hits[1:] {
+		if demoted(hit.Path) {
+			return
+		}
+	}
+	t.Fatalf("lower-priority results were dropped entirely: %v", resultPaths(hits))
 }
 
 // TestSearchDemotesTestsBelowSource is the end-to-end guarantee: when product
@@ -86,21 +109,7 @@ func TestSearchDemotesTestsBelowSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) == 0 {
-		t.Fatal("search returned nothing")
-	}
-	if isTestPath(got[0].Path) {
-		t.Fatalf("a test ranked first over product code: %v", resultPaths(got))
-	}
-	var sawTest bool
-	for _, r := range got {
-		if isTestPath(r.Path) {
-			sawTest = true
-		}
-	}
-	if !sawTest {
-		t.Fatalf("test results were dropped entirely: %v", resultPaths(got))
-	}
+	assertSearchDemotion(t, got, isTestPath)
 }
 
 // TestSearchAllTestsKeepsOrder guards the adaptive contract: when every match is

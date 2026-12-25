@@ -1,0 +1,45 @@
+# New check with the local Python 3.9.6 standard library
+prose	How can I recursively delete a directory together with everything inside?	shutil.py:rmtree
+prose	What makes a deep copy of a nested list?	copy.py:deepcopy
+prose	How do I expand a tilde to the user's home directory?	posixpath.py:expanduser pathlib.py:Path.expanduser ntpath.py:expanduser
+prose	Where is a temporary directory automatically deleted after leaving a context manager?	tempfile.py:TemporaryDirectory tempfile.py:TemporaryDirectory.cleanup tempfile.py:TemporaryDirectory.__exit__
+prose	Which method lists all paths immediately inside a directory?	pathlib.py:Path.iterdir
+prose	Where does the http client parse the status line returned by a server?	http/client.py:HTTPResponse._read_status
+prose	What function joins a base address with a relative link?	urllib/parse.py:urljoin
+prose	How do I turn a dictionary into URL query parameters?	urllib/parse.py:urlencode
+prose	Which routine splits a URL into its components?	urllib/parse.py:urlparse urllib/parse.py:urlsplit
+prose	How do we guess the content type from a filename?	mimetypes.py:guess_type mimetypes.py:MimeTypes.guess_type
+prose	How can I calculate the median of a data set?	statistics.py:median
+prose	What randomly shuffles the elements of a list in place?	random.py:Random.shuffle
+prose	How do I sample several random items without replacement?	random.py:Random.sample
+prose	Which function checks if a year is a leap year?	calendar.py:isleap
+prose	Where can I turn a traceback for the current exception into a string?	traceback.py:format_exc traceback.py:format_exception
+prose	What converts a JSON document into a Python object?	json/__init__.py:loads json/decoder.py:JSONDecoder.decode
+prose	What writes a Python object as JSON to a stream?	json/__init__.py:dump json/encoder.py:JSONEncoder.iterencode
+prose	How can I get the output of a command and fail if its exit code is nonzero?	subprocess.py:check_output subprocess.py:run
+prose	How can I wait until a child process has exited?	subprocess.py:Popen.wait subprocess.py:Popen._wait
+prose	What function waits for several asynchronous operations at the same time?	asyncio/tasks.py:gather asyncio/tasks.py:wait
+prose	Which class lets me run several tasks using a pool of threads?	concurrent/futures/thread.py:ThreadPoolExecutor
+prose	How can I open a gzip compressed file as text?	gzip.py:open
+prose	How can I extract all the members of a tar archive?	tarfile.py:TarFile.extractall
+prose	Where does the CSV reader detect the delimiter automatically?	csv.py:Sniffer.sniff csv.py:Sniffer._guess_delimiter
+prose	How do I parse command line arguments from a list of strings?	argparse.py:ArgumentParser.parse_args argparse.py:ArgumentParser.parse_known_args
+prose	Which routine reads configuration settings from an ini file?	configparser.py:RawConfigParser.read configparser.py:RawConfigParser._read
+prose	Which method verifies that two values are almost equal in a unit test?	unittest/case.py:TestCase.assertAlmostEqual
+prose	How do I find the name of the operating system?	platform.py:system platform.py:uname
+prose	Which log handler rotates old logs once the file reaches a size limit?	logging/handlers.py:RotatingFileHandler logging/handlers.py:RotatingFileHandler.shouldRollover logging/handlers.py:RotatingFileHandler.doRollover
+prose	How can I test whether a string represents a valid IP address?	ipaddress.py:ip_address ipaddress.py:IPv4Address
+identifier	HTTPResponse._read_status	http/client.py:HTTPResponse._read_status
+identifier	Random.sample	random.py:Random.sample
+identifier	Path.iterdir	pathlib.py:Path.iterdir
+identifier	ThreadPoolExecutor	concurrent/futures/thread.py:ThreadPoolExecutor
+identifier	ArgumentParser.parse_args	argparse.py:ArgumentParser.parse_args
+identifier	TestCase.assertAlmostEqual	unittest/case.py:TestCase.assertAlmostEqual
+absent	Where does the player lose a life after hitting an obstacle?
+absent	How is the availability of a hotel room determined?
+absent	How do I calculate how much fuel a taxi needs for a journey?
+absent	Where does the agent recommend new songs based on my listening history?
+absent	What logic schedules the next watering cycle for a plant?
+absent	How do I rotate the view around a 3d object?
+absent	How can a shopper apply a discount to an order before checkout?
+absent	Where is the amount of rainfall predicted for tomorrow?

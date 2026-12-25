@@ -17,7 +17,7 @@ import (
 // entry present — preserving any unrelated keys the user added (e.g. enabled) —
 // and, when there is none, creates one in the doc's own format. It reports
 // whether it changed doc.
-func ensureMCPServer(doc map[string]any, binary string) bool {
+func ensureMCPServer(doc map[string]any, binary string, args []any) bool {
 	mcp, ok := doc["mcp"].(map[string]any)
 	if !ok {
 		mcp = map[string]any{}
@@ -28,7 +28,7 @@ func ensureMCPServer(doc map[string]any, binary string) bool {
 	if t := native["type"]; t == "local" || t == "remote" {
 		native = nil
 	}
-	want := []any{binary, "serve"}
+	want := append([]any{binary}, args...)
 	changed, found := false, false
 	for _, m := range []map[string]any{mcp, native} {
 		existing, ok := m["recarto"].(map[string]any)
@@ -74,7 +74,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	if ensureMCPServer(doc, binary) {
+	if ensureMCPServer(doc, binary, p.ServeArgs()) {
 		res.MCP = "configured"
 	} else {
 		res.MCP = "already present"
@@ -86,12 +86,12 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err := os.MkdirAll(filepath.Dir(plugPath), 0o755); err != nil {
 		return res, err
 	}
-	if err := os.WriteFile(plugPath, []byte(pluginJS(binary)), 0o644); err != nil {
+	if err := os.WriteFile(plugPath, []byte(pluginJS(binary, p)), 0o644); err != nil {
 		return res, err
 	}
 	res.Hooks = "plugin written"
 
-	if err := agents.WriteInstructionsBlock(docPath, features.Load()); err != nil {
+	if err := p.WriteInstructions(docPath, features.Load()); err != nil {
 		return res, err
 	}
 	res.Docs = "written"

@@ -35,6 +35,10 @@ func Memory(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("memory: subcommand required (show|rate|disputed)")
 	}
+	if isHelpToken(args[0]) {
+		_, err := fmt.Fprintln(w, "usage: recarto memory <show|rate|disputed> [flags]")
+		return err
+	}
 	switch args[0] {
 	case "show":
 		return memoryShow(ctx, a, w, args[1:])
@@ -47,15 +51,58 @@ func Memory(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	}
 }
 
-func memoryShow(ctx context.Context, a *app.App, w io.Writer, args []string) error {
+func parseMemoryShowFlags(w io.Writer, args []string) (branch string, helped bool, err error) {
 	fs := flag.NewFlagSet("memory show", flag.ContinueOnError)
 	fs.SetOutput(w)
-	branch := fs.String("branch", "", "limit to a branch (default: all branches)")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	b := fs.String("branch", "", "limit to a branch (default: all branches)")
+	helped, err = parseFlags(fs, args)
+	if err != nil || helped {
+		return "", helped, err
+	}
+	return *b, false, nil
+}
+
+func parseMemoryDisputedFlags(w io.Writer, args []string) (includeDrifted, helped bool, err error) {
+	fs := flag.NewFlagSet("memory disputed", flag.ContinueOnError)
+	fs.SetOutput(w)
+	inc := fs.Bool("include-drifted", false, "include active memories whose anchored code has drifted")
+	helped, err = parseFlags(fs, args)
+	if err != nil || helped {
+		return false, helped, err
+	}
+	return *inc, false, nil
+}
+
+func checkMemoryArgs(w io.Writer, args []string) (helped bool, err error) {
+	if len(args) == 0 {
+		return false, fmt.Errorf("memory: subcommand required (show|rate|disputed)")
+	}
+	if isHelpToken(args[0]) {
+		_, err := fmt.Fprintln(w, "usage: recarto memory <show|rate|disputed> [flags]")
+		return true, err
+	}
+	switch args[0] {
+	case "show":
+		_, helped, err = parseMemoryShowFlags(w, args[1:])
+		return helped, err
+	case "disputed":
+		_, helped, err = parseMemoryDisputedFlags(w, args[1:])
+		return helped, err
+	case "rate":
+		_, _, _, _, helped, err = parseValidatedRateArgs(w, args[1:])
+		return helped, err
+	default:
+		return false, fmt.Errorf("memory: unknown subcommand %q (show|rate|disputed)", args[0])
+	}
+}
+
+func memoryShow(ctx context.Context, a *app.App, w io.Writer, args []string) error {
+	branch, helped, err := parseMemoryShowFlags(w, args)
+	if err != nil || helped {
 		return err
 	}
 
-	recs, err := a.Engine.List(ctx, memory.ListFilter{Branch: *branch})
+	recs, err := a.Engine.List(ctx, memory.ListFilter{Branch: branch})
 	if err != nil {
 		return err
 	}
@@ -99,17 +146,36 @@ func parseRateArgs(args []string) (id, verdict, reason string, allowSecret bool,
 	return pos[0], pos[1], reason, allowSecret, nil
 }
 
-func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) error {
+func parseValidatedRateArgs(w io.Writer, args []string) (id string, v memory.Verdict, reason string, allowSecret, helped bool, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--reason" || arg == "-reason" {
+			i++
+			continue
+		}
+		if arg == "-h" || arg == "--help" || (i == 0 && arg == "help") {
+			_, err := fmt.Fprintln(w, "usage: recarto memory rate <id> <verified|noisy|outdated|incorrect> [--reason \"...\"] [--allow-secret]")
+			return "", "", "", false, true, err
+		}
+	}
 	id, verdictStr, reason, allowSecret, err := parseRateArgs(args)
 	if err != nil {
-		return err
+		return "", "", "", false, false, err
 	}
-	v := memory.Verdict(verdictStr)
+	v = memory.Verdict(verdictStr)
 	if !v.Valid() {
-		return fmt.Errorf("invalid verdict %q (must be verified, noisy, outdated or incorrect)", verdictStr)
+		return "", "", "", false, false, fmt.Errorf("invalid verdict %q (must be verified, noisy, outdated or incorrect)", verdictStr)
 	}
 	if v.IsDispute() && strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("--reason is required for %s verdict", verdictStr)
+		return "", "", "", false, false, fmt.Errorf("--reason is required for %s verdict", verdictStr)
+	}
+	return id, v, reason, allowSecret, false, nil
+}
+
+func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) error {
+	id, v, reason, allowSecret, helped, err := parseValidatedRateArgs(w, args)
+	if helped || err != nil {
+		return err
 	}
 
 	sessionID, err := cliSessionID(a.Clock)
@@ -156,10 +222,8 @@ func memoryRate(ctx context.Context, a *app.App, w io.Writer, args []string) err
 }
 
 func memoryDisputed(ctx context.Context, a *app.App, w io.Writer, args []string) error {
-	fs := flag.NewFlagSet("memory disputed", flag.ContinueOnError)
-	fs.SetOutput(w)
-	includeDrifted := fs.Bool("include-drifted", false, "include active memories whose anchored code has drifted")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	includeDrifted, helped, err := parseMemoryDisputedFlags(w, args)
+	if err != nil || helped {
 		return err
 	}
 
@@ -195,7 +259,7 @@ func memoryDisputed(ctx context.Context, a *app.App, w io.Writer, args []string)
 		addDisputed(list)
 	}
 
-	if *includeDrifted {
+	if includeDrifted {
 		for _, rc := range a.AllRepos() {
 			dlist, err := rc.Engine.ListDrifted(ctx, rc.Git.Worktree, "")
 			if err != nil {
@@ -213,7 +277,7 @@ func memoryDisputed(ctx context.Context, a *app.App, w io.Writer, args []string)
 	}
 
 	if len(entries) == 0 {
-		if *includeDrifted {
+		if includeDrifted {
 			_, err := fmt.Fprintln(w, "No active disputed or drifted memories.")
 			return err
 		}
@@ -226,7 +290,7 @@ func memoryDisputed(ctx context.Context, a *app.App, w io.Writer, args []string)
 		if r.Pinned {
 			pin = " [pinned]"
 		}
-		if !*includeDrifted {
+		if !includeDrifted {
 			count := fmt.Sprintf("%d/%d", r.ActiveDisputeCount, threshold)
 			if r.Pinned {
 				count = fmt.Sprintf("%d sessions", r.ActiveDisputeCount)

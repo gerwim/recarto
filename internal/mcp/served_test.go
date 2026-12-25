@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -90,19 +91,27 @@ func TestShareCap(t *testing.T) {
 	}
 }
 
-func TestTakeInTurn(t *testing.T) {
+func TestAppendInTurn(t *testing.T) {
 	parts := [][]GraphSymbol{
 		{{QualifiedName: "a1"}, {QualifiedName: "a2"}, {QualifiedName: "a3"}},
 		nil,
 		{{QualifiedName: "c1"}, {QualifiedName: "c2"}},
 	}
-	got := searchGraphQualifiedNames(takeInTurn(parts))
+	got := searchGraphQualifiedNames(appendInTurn(nil, parts, 10))
 	want := []string{"a1", "c1", "a2", "c2", "a3"}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("takeInTurn names = %v, want %v", got, want)
+		t.Fatalf("appendInTurn names = %v, want %v", got, want)
 	}
-	if got := takeInTurn(nil); len(got) != 0 {
-		t.Fatalf("takeInTurn(nil) = %v, want no entries", got)
+	first := []GraphSymbol{{QualifiedName: "exact"}}
+	for _, limit := range []int{1, 2, 4, 6, 9} {
+		got := searchGraphQualifiedNames(appendInTurn(first, parts, limit))
+		expected := append([]string{"exact"}, want...)[:min(limit, len(want)+1)]
+		if !reflect.DeepEqual(got, expected) {
+			t.Errorf("limit %d got %v want %v", limit, got, expected)
+		}
+	}
+	if got := appendInTurn[GraphSymbol](nil, nil, 5); len(got) != 0 {
+		t.Fatalf("appendInTurn(nil,nil,5) = %v, want no entries", got)
 	}
 }
 
@@ -215,7 +224,7 @@ func TestServedSearchGraphListsExactMatchesFirst(t *testing.T) {
 		{
 			name:       "query exact names",
 			input:      SearchGraphInput{Query: "TestHelper", Limit: 20},
-			alphaNames: []string{"Helper", "HelperPool", "TestHelper"},
+			alphaNames: []string{"TestHelper", "Helper", "HelperPool"},
 			betaNames:  []string{"TestHelper", "helperQueue"},
 			joinedNames: []string{
 				"alpha:TestHelper", "beta:TestHelper", "alpha:Helper", "beta:helperQueue", "alpha:HelperPool",
@@ -262,6 +271,13 @@ func TestServedSearchGraphListsExactMatchesFirst(t *testing.T) {
 			}
 			assertJoinedSearchMatchesRepos(t, joined, repoOutputs)
 		})
+	}
+
+	for _, query := range []string{"Locate helperQueue", "Assess the risks of changing Pool::Drain() before we review the helper pool"} {
+		out, err := searchGraph(t.Context(), a, SearchGraphInput{Query: query, Limit: 1})
+		if err != nil || len(out.Results) != 1 || out.Results[0].Repo != "beta" {
+			t.Errorf("named symbol in %q: %v, %v", query, searchGraphLabeledNames(out.Results), err)
+		}
 	}
 
 	cInput := SearchGraphInput{
@@ -316,6 +332,30 @@ func TestServedSearchGraphListsExactMatchesFirst(t *testing.T) {
 	assertJoinedSearchMatchesRepos(t, joined, repoOutputs)
 }
 
+func TestServedSearchAppliesLimitAfterFindingLiteralNames(t *testing.T) {
+	folder, alpha, beta := searchOrderRepos(t)
+	a := codelessApp(t, folder, nil, alpha, beta)
+	for _, rc := range a.Repos {
+		indexRepo(t, rc)
+	}
+	for _, tc := range []struct {
+		query, want string
+	}{
+		{"Pool", "beta:Pool"},
+		{"Pool::Drain()", "beta:Pool.Drain"},
+		{"TestHelper", "alpha:TestHelper"},
+	} {
+		got, err := searchGraph(t.Context(), a, SearchGraphInput{Query: tc.query, Limit: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := searchGraphLabeledNames(got.Results)
+		if got.Count != 1 || len(names) != 1 || names[0] != tc.want {
+			t.Errorf("search(%q) = %v, want %s", tc.query, names, tc.want)
+		}
+	}
+}
+
 func TestOneServedRepoSearchKeepsRepoOrder(t *testing.T) {
 	folder, alpha, _ := searchOrderRepos(t)
 	a := codelessApp(t, folder, nil, alpha)
@@ -336,7 +376,9 @@ func TestOneServedRepoSearchKeepsRepoOrder(t *testing.T) {
 	if !reflect.DeepEqual(implicit, explicit) {
 		t.Fatalf("implicit result = %+v, explicit = %+v", implicit, explicit)
 	}
-	want := []string{"Helper", "HelperPool", "TestHelper"}
+	// A literal test name takes priority over partial production matches
+	// in both a single repo and a merged answer.
+	want := []string{"TestHelper", "Helper", "HelperPool"}
 	if got := searchGraphQualifiedNames(implicit.Results); !reflect.DeepEqual(got, want) {
 		t.Fatalf("one-repo search names = %v, want %v", got, want)
 	}
@@ -369,7 +411,10 @@ func TestServedGraphRouting(t *testing.T) {
 			t.Fatalf("result %d repo = %q, want %q", i, result.Repo, want)
 		}
 	}
+}
 
+func TestServedGraphPathRouting(t *testing.T) {
+	_, _, _, a := servedGraphFixture(t, true)
 	pathQuery, err := queryGraph(context.Background(), a, QueryGraphInput{Path: "internal/store/filelock.go", Kind: "function"})
 	if err != nil || pathQuery.Count != 2 {
 		t.Fatalf("two-file query = %+v, %v", pathQuery, err)
@@ -394,6 +439,13 @@ func TestServedGraphRouting(t *testing.T) {
 	if err != nil || len(batch.Snippets) != 2 || batch.Snippets[0].Repo != "recarto" || batch.Snippets[1].Repo != "second" {
 		t.Fatalf("file-settled batch = %+v, %v", batch, err)
 	}
+	if limitedPathQuery.Truncated {
+		t.Errorf("a full page with no hidden results was marked truncated: %+v", limitedPathQuery)
+	}
+	capped, err := queryGraph(t.Context(), a, QueryGraphInput{Path: "internal/store/filelock.go", Kind: "function", Limit: 1})
+	if err != nil || !capped.Truncated || capped.Count != 1 {
+		t.Fatalf("shared path query did not report omitted symbol: %+v, %v", capped, err)
+	}
 }
 
 func TestServedJoinedContent(t *testing.T) {
@@ -413,6 +465,15 @@ func TestServedJoinedContent(t *testing.T) {
 	if err != nil || len(page.Matches) != 1 || page.Matches[0].Repo != "second" || page.Truncated {
 		t.Fatalf("second content page = %+v, %v", page, err)
 	}
+	page, err = searchContent(t.Context(), a, SearchContentInput{Pattern: "hello-marker", MaxPerFile: 1, Offset: 1, Limit: math.MaxInt})
+	if err != nil || page.Total != 3 || len(page.Matches) != 1 || page.Matches[0].Repo != "second" || !page.PerFileCapped {
+		t.Fatalf("offset across a capped folder: %+v, %v", page, err)
+	}
+	page, err = searchContent(t.Context(), a, SearchContentInput{Pattern: "hello-marker", Offset: math.MaxInt, Limit: math.MaxInt})
+	if err != nil || page.Total != 3 || page.Count != 0 || page.Truncated {
+		t.Fatalf("offset beyond all repositories: %+v, %v", page, err)
+	}
+
 }
 
 func TestOneServedRepoGraphMatchesExplicit(t *testing.T) {
@@ -492,5 +553,91 @@ func TestServedTextReferencesReportOmittedHits(t *testing.T) {
 	out, err = findReferences(context.Background(), a, FindReferencesInput{Symbol: "RECARTO_QUICKCHECK_INTERVAL", Limit: 3})
 	if err != nil || out.Count != 3 || out.Truncated || out.Resolved || out.Hint != "" {
 		t.Fatalf("complete text references = %+v, err %v", out, err)
+	}
+}
+
+func TestDefinitionQuestionsAcrossReposKeepTheBestScope(t *testing.T) {
+	folder, alpha, beta := searchOrderRepos(t)
+	gamma := filepath.Join(filepath.Dir(alpha), "gamma")
+	gitRepoWith(t, gamma, map[string]string{
+		"names.go": "package gamma\ntype Helper struct{}\ntype HelperRunner struct{}\n",
+	})
+	a := codelessApp(t, folder, nil, alpha, beta, gamma)
+	for _, rc := range a.Repos {
+		indexRepo(t, rc)
+	}
+	for _, tc := range []struct{ query, repo string }{
+		{"Show me the function Helper.", "alpha"},
+		{"Where is the type Helper defined?", "gamma"},
+		{"Where is Helper declared in names.go?", "gamma"},
+		{"Show me the definition of Helper in run/helper.go.", "alpha"},
+	} {
+		got, err := searchGraph(t.Context(), a, SearchGraphInput{Query: tc.query, Limit: 5})
+		if err != nil || len(got.Results) != 1 || got.Results[0].Repo != tc.repo || got.Truncated {
+			t.Errorf("%s: search %+v, %v", tc.query, got, err)
+		}
+		task, err := GetTaskContext(t.Context(), a, TaskContextInput{Task: tc.query, IncludeSnippet: true})
+		if err != nil || len(task.Symbols) != 1 || task.Symbols[0].Repo != tc.repo || task.Symbols[0].Snippet == "" {
+			t.Errorf("%s: task %+v, %v", tc.query, task, err)
+		}
+	}
+}
+
+func TestServedGraphToolsInterleaveReposAndPrioritizeResolvedImplementations(t *testing.T) {
+	base := t.TempDir()
+	folder := filepath.Join(base, "_scratch")
+	alpha := filepath.Join(base, "alpha")
+	beta := filepath.Join(base, "beta")
+	gitRepoWith(t, alpha, map[string]string{
+		"jobs.ts": `// unresolved external base name in alpha
+@Worker
+export class AlphaExternalA implements ExternalRunner { run(): void {} }
+@Worker
+export class AlphaExternalB implements ExternalRunner { run(): void {} }
+@Worker
+export class AlphaExternalC implements ExternalRunner { run(): void {} }
+`,
+	})
+	gitRepoWith(t, beta, map[string]string{
+		"runner.ts": `export interface ExternalRunner { run(): void; }
+@Worker
+export class BetaRealA implements ExternalRunner { run(): void {} }
+@Worker
+export class BetaRealB implements ExternalRunner { run(): void {} }
+`,
+	})
+	a := codelessApp(t, folder, nil, alpha, beta)
+	for _, rc := range a.Repos {
+		indexRepo(t, rc)
+	}
+
+	// query_graph interleaves round-robin across served repos rather than listing all of alpha first.
+	qg, err := queryGraph(t.Context(), a, QueryGraphInput{Kind: "class", Limit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qg.Nodes) != 4 || !qg.Truncated || qg.Nodes[0].Repo != "alpha" || qg.Nodes[1].Repo != "beta" || qg.Nodes[2].Repo != "alpha" || qg.Nodes[3].Repo != "beta" {
+		t.Fatalf("query_graph did not interleave repos round-robin: %+v", qg)
+	}
+
+	// find_annotated interleaves round-robin across served repos.
+	fa, err := findAnnotated(t.Context(), a, FindAnnotatedInput{Attribute: "Worker", Limit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fa.Results) != 4 || !fa.Truncated || fa.Results[0].Repo != "alpha" || fa.Results[1].Repo != "beta" || fa.Results[2].Repo != "alpha" || fa.Results[3].Repo != "beta" {
+		t.Fatalf("find_annotated did not interleave repos round-robin: %+v", fa)
+	}
+
+	// find_implementations ranks beta's resolved implementations ahead of alpha's unresolved NameOnly matches.
+	fi, err := findImplementations(t.Context(), a, FindImplementationsInput{Symbol: "ExternalRunner", Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fi.Results) != 3 || !fi.Truncated {
+		t.Fatalf("find_implementations count/truncated = %+v", fi)
+	}
+	if fi.Results[0].Repo != "beta" || fi.Results[0].Match == "name" || fi.Results[1].Repo != "beta" || fi.Results[1].Match == "name" || fi.Results[2].Repo != "alpha" || fi.Results[2].Match != "name" {
+		t.Fatalf("find_implementations did not prioritize resolved beta edges before alpha name-only matches: %+v", fi.Results)
 	}
 }

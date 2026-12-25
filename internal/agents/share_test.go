@@ -400,7 +400,7 @@ func TestShareRecentBugs(t *testing.T) {
 	}
 	a.steps[2] = shareStep{items: bugs(5, 5, 5, 5, 5, 5, 5), cap: 5}
 	res = share(500, nil, []*shareSource{a}, nil, false, false)
-	if n := len(res.bugIDs); n != 5 {
+	if n := len(res.bugPage); n != 5 {
 		t.Errorf("ample room: %d bugs, want 5", n)
 	}
 
@@ -411,8 +411,8 @@ func TestShareRecentBugs(t *testing.T) {
 	b.steps[2] = shareStep{items: append(bugs(20), shareItem{text: sized("OTHER", 25), id: "other"}), cap: 5}
 	res = share(100, nil, []*shareSource{a, b}, nil, false, false)
 	allBugs := strings.Join(res.bugs, "")
-	if !strings.Contains(allBugs, "BUG0") || !strings.Contains(allBugs, "OTHER") || len(res.bugIDs) != 2 {
-		t.Errorf("a bug two repos hold: bugs %q ids %v", allBugs, res.bugIDs)
+	if !strings.Contains(allBugs, "BUG0") || !strings.Contains(allBugs, "OTHER") || len(res.bugPage) != 2 {
+		t.Errorf("a bug two repos hold: bugs %q ids %v", allBugs, res.bugPage)
 	}
 	if len(res.lines) != 0 {
 		t.Errorf("a bug shown as a recent bug was shown again as a memory: %+v", res.lines)

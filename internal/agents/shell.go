@@ -414,7 +414,7 @@ func (w *shellWalker) views(ops []shellWord, cwd string) {
 func stdoutToFile(redirs []*syntax.Redirect) bool {
 	for _, r := range redirs {
 		switch r.Op {
-		case syntax.RdrOut, syntax.AppOut, syntax.ClbOut, syntax.RdrAll, syntax.AppAll:
+		case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrAll, syntax.AppAll:
 			if r.N == nil || r.N.Value == "1" {
 				return true
 			}

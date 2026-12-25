@@ -72,7 +72,7 @@ func freshenServed(ctx context.Context, a *app.App) ([]repoState, error) {
 		wg.Go(func() {
 			states[i], errs[i] = stateOf(ctx, a, rc, true, func() graph.Freshness {
 				wt := rc.Git.Worktree
-				return rc.Graph.EnsureFreshBy(ctx, wt, graph.NewSource(wt), graph.WorktreeToken(wt, ""), deadline)
+				return rc.Graph.EnsureFreshBy(ctx, wt, graph.NewSource(wt), graph.WorktreeToken(ctx, wt, ""), deadline)
 			})
 		})
 	}
@@ -88,7 +88,7 @@ func freshenServed(ctx context.Context, a *app.App) ([]repoState, error) {
 func oneRepoState(ctx context.Context, a *app.App, rc *app.RepoContext) (repoState, error) {
 	return stateOf(ctx, a, rc, false, func() graph.Freshness {
 		wt := rc.Git.Worktree
-		return rc.Graph.EnsureFresh(ctx, wt, graph.NewSource(wt), graph.WorktreeToken(wt, ""), freshWait)
+		return rc.Graph.EnsureFresh(ctx, wt, graph.NewSource(wt), graph.WorktreeToken(ctx, wt, ""), freshWait)
 	})
 }
 
@@ -159,36 +159,25 @@ func shareCap(avail []int, limit int) []int {
 	return out
 }
 
-func gather[T any](rs []repoState, limit int, fetch func(repoState, int) ([]T, error)) ([][]T, []int, bool, error) {
+// Probe past the requested limit. A full page can be exhaustive, even
+// when all of its rows came from a single store.
+func gather[T any](rs []repoState, limit int, fetch func(int, repoState, int) ([]T, error)) ([][]T, bool, error) {
 	parts := make([][]T, len(rs))
 	avail := make([]int, len(rs))
 	for i, s := range rs {
 		if s.empty {
 			continue
 		}
-		part, err := fetch(s, limit)
+		part, err := fetch(i, s, limit+1)
 		if err != nil {
-			return nil, nil, false, fmt.Errorf("%s: %w", s.label, err)
+			return nil, false, fmt.Errorf("%s: %w", s.label, err)
 		}
 		parts[i], avail[i] = part, len(part)
 	}
-	shares := shareCap(avail, limit)
-	kept := 0
-	more := false
-	for i := range parts {
-		if shares[i] < len(parts[i]) {
-			parts[i] = parts[i][:shares[i]]
-		}
-		kept += len(parts[i])
-		if avail[i] == limit && limit > 0 {
-			more = true
-		}
+	for i, share := range shareCap(avail, limit) {
+		parts[i] = parts[i][:share]
 	}
-	total := 0
-	for _, n := range avail {
-		total += n
-	}
-	return parts, shares, more || total > kept, nil
+	return parts, sumInts(avail) > limit, nil
 }
 
 func servedArgs(a *app.App) string { return strings.Join(repoArgs(a, a.Repos), ", ") }
@@ -224,3 +213,33 @@ func noFileHint(file, searched string) string {
 const noBaselineNote = "no prior working session has changed the code graph here — nothing to compare against."
 
 const emptyRepoNote = "it holds no files Recarto indexes."
+
+// contextRepos follows graphTarget's routing, including the code-less folder
+// case. It keeps a label whenever a caller may need a repo selector.
+func contextRepos(ctx context.Context, a *app.App, repo string) ([]repoState, error) {
+	rc, served, err := graphTarget(a, repo)
+	if err != nil {
+		return nil, err
+	}
+	if served {
+		return freshenServed(ctx, a)
+	}
+	s, err := oneRepoState(ctx, a, rc)
+	if err != nil {
+		return nil, err
+	}
+	if len(a.Repos) == 0 {
+		s.label = ""
+	}
+	return []repoState{s}, nil
+}
+
+func contextNotes(rs []repoState) []string {
+	if len(rs) == 1 && rs[0].label == "" {
+		if hint := rs[0].hint(); hint != "" {
+			return []string{hint}
+		}
+		return nil
+	}
+	return replyNotes(rs, nil, nil)
+}

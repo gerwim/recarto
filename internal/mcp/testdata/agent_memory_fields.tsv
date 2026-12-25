@@ -1,0 +1,49 @@
+title	body	task
+Audio rendering	Render podcast previews as 48 kHz stereo WAV files. The player decodes them locally.	Which format does the podcast preview use?
+?	?	What is the loudness target for podcast previews?
+Library notifications	The circulation job emails a reminder two days before a loan is due. It never sends reminders for returned books.	When does the library warn a borrower that a book is almost due?
+?	?	Can borrowers turn off library reminders on a per-book basis?
+Courier delivery	Check the destination postal code using the carrier's lookup before the courier is dispatched. If the lookup fails, leave the parcel at the depot.	Where does a parcel stay if the courier cannot validate its destination?
+?	?	Who can update a destination postal code once the courier is on the way?
+Student attendance	Count a student as present when they have joined the video class for at least half the scheduled time.	How much of a class does a student need to attend to be counted as present?
+?	?	How often is attendance sent to the school district?
+Workspace export	The archive contains dashboards and their saved filters. Shared credentials are excluded from workspace exports.	Does a workspace export include the passwords used by shared dashboards?
+?	?	Which compression algorithm does the workspace export use?
+Print layout	Place the page number in the lower right corner of each sheet except the cover. The cover has no number.	Where should page numbers appear on a printed page?
+?	?	How do I change the typeface of the page numbers?
+Store schedules	The store timetable shows opening hours in the shop's local time. Each shop can have a different schedule.	Which time zone should the app use to display store hours?
+?	?	Who can edit a shop's holiday schedule?
+Photo imports	Rotate pictures to match their EXIF orientation before generating thumbnails. Discard orientation metadata after the rotation.	What happens to the orientation tag after a photo import?
+?	?	Which camera models require a special colour profile during import?
+Request batching	The batcher holds notifications for up to 200 ms. A full buffer flushes immediately.	How long can a notification wait in an incomplete batch?
+?	?	How many entries fit in the notification buffer?
+Invoice status	The dashboard shows an amber dot while an invoice is awaiting approval. A paid invoice has a green dot.	What colour marks an invoice that has been paid?
+?	?	Can a clerk restore an invoice to awaiting approval after payment?
+Mail queue	Use SMTP on port 2525 for the preview mail queue. Messages are never delivered outside the test network.	Which port does the preview mail queue use?
+?	?	How many attempts does the queue make if the SMTP server is offline?
+Invitation links	An invitation expires when it is accepted or when the organizer closes registration, whichever happens first.	How long can a guest use an invitation link?
+?	?	Which domain should we use for invitation links sent by text message?
+Sensor upload	When an upload is interrupted, the device sends just the outstanding samples during the next connection. The server acknowledges each sample individually.	Does the sensor have to retransmit samples that the server already received?
+?	?	Which provider hosts the server that receives the sensor samples?
+Bundle naming	Use the project slug followed by a hyphen and the revision number as the bundle filename.	What separates the project slug from the revision in the bundle name?
+?	?	Which directory receives the bundle after the release job finishes?
+Recording consent	The recorder waits until every participant has agreed. A new participant pauses the recording until they agree.	When does the recording resume if another person joins the meeting?
+?	?	Do we keep an audit history of who agreed to each recording?
+Build agents	The coordinator assigns one build per machine. An architecture mismatch leaves the build waiting for a compatible agent.	How many builds can run on a single build machine?
+?	?	What operating system image do the build agents use?
+Postage labels	The carrier endpoint accepts labels as PNG or PDF. The printer requests PNG unless the user selects PDF.	What file types does the carrier accept for postage labels?
+?	?	How do we set the paper size for a PDF label?
+Chat delivery	Messages composed offline are stored in the local database. Replay them in creation order when the client reconnects.	Where does the client keep chat messages while disconnected?
+?	?	What is the size limit for the local chat database?
+Panel shortcuts	The command palette opens with Ctrl+K on Linux. Press Escape to close it without running a command.	Which keyboard shortcut opens the command palette on Linux?
+?	?	How do I change the shortcut for the command palette?
+Playback position	Save the cursor every ten seconds and whenever playback is paused. Resume at the latest saved cursor.	How often does the player record progress during playback?
+?	?	Does the player share the saved cursor across different accounts?
+Report translation	For each report use the language set on the recipient's profile. If the profile has no preference, use English.	Which language should we choose for a report if the recipient has no preference?
+?	?	How do I add a translation for a new report field?
+Payout authorization	Two different reviewers must approve an outgoing bank transfer. The initiator cannot be one of them.	Can a reviewer approve a bank transfer that they started?
+?	?	Which bank charges the transfer fee on an outgoing payout?
+Ticket assignment	Route a reopened ticket to its previous owner. If that agent has left the team, send it to the shared inbox.	Where do reopened tickets go when the original agent has left?
+?	?	How do we change the priority of a ticket when it is reopened?
+Revision preview	Compare the draft to its most recent published revision. Ignore whitespace-only changes when building the preview.	Will adding a blank line change the revision preview?
+?	?	Can the preview compare two different published revisions side by side?

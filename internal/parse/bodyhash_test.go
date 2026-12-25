@@ -320,3 +320,103 @@ func TestBodyHashMultilineLiteralCRLFParity(t *testing.T) {
 		})
 	}
 }
+
+// Exercise each additional grammar with a comment inside the declaration,
+// and with a literal where the only edit is one significant space.
+func TestBodyHashesForAdditionalLanguages(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, tc := range []struct {
+		lang, name, source, comment string
+	}{
+		{"bash", "show", "show() {\n# comment\nprintf '%s' \"a b\"\n}", "# comment"},
+		{"c", "show", "const char *show() { /* comment */ return \"a b\"; }", "/* comment */"},
+		{"cpp", "show", "const char *show() { /* comment */ return R\"(a b)\"; }", "/* comment */"},
+		{"dart", "show", "String show() { /// comment\n return \"a b\"; }", "/// comment"},
+		{"elixir", "show", "defmodule Demo do\n def show() do\n  # comment\n  \"a b\"\n end\nend", "# comment"},
+		{"erlang", "show", "show() ->\n % comment\n \"a b\".\n", "% comment"},
+		{"fsharp", "show", "module Demo\nlet show () =\n    (* comment *)\n    \"a b\"\n", "(* comment *)"},
+		{"graphql", "Show", "query Show {\n # comment\n item(text: \"a b\")\n}", "# comment"},
+		{"haskell", "show", "module Demo where\nshow x = {- comment -} \"a b\"\n", "{- comment -}"},
+		{"hcl", "show", "output \"show\" {\n # comment\n value = \"a b\"\n}", "# comment"},
+		{"java", "show", "class App { String show() { /* comment */ return \"a b\"; } }", "/* comment */"},
+		{"julia", "show", "function show()\n #= comment =#\n return \"a b\"\nend", "#= comment =#"},
+		{"kotlin", "show", "fun show(): String { /* comment */ return \"a b\" }", "/* comment */"},
+		{"lua", "show", "function show()\n -- comment\n return \"a b\"\nend", "-- comment"},
+		{"objc", "show", "const char *show() { /* comment */ return \"a b\"; }", "/* comment */"},
+		{"ocaml", "show", "let show () = (* comment *) \"a b\"\n", "(* comment *)"},
+		{"php", "show", "<?php function show() { /* comment */ return \"a b\"; }", "/* comment */"},
+		{"powershell", "show", "function show {\n # comment\n return \"a b\"\n}", "# comment"},
+		{"proto", "Show", "message Show {\n // comment\n optional string value = 1 [default = \"a b\"];\n}", "// comment"},
+		{"r", "show", "show <- function() {\n # comment\n \"a b\"\n}", "# comment"},
+		{"ruby", "show", "def show\n # comment\n \"a b\"\nend", "# comment"},
+		{"scala", "show", "object App { def show(): String = { /* comment */ \"a b\" } }", "/* comment */"},
+		{"sql", "report", "CREATE VIEW report AS SELECT /* comment */ 'a b' AS label;", "/* comment */"},
+		{"svelte", "show", "<script>function show() { /* comment */ return 'a b'; }</script>", "/* comment */"},
+		{"swift", "show", "func show() -> String { /* comment */ return \"a b\" }", "/* comment */"},
+		{"vue", "show", "<script lang=\"ts\">function show(): string { /* comment */ return 'a b' }</script>", "/* comment */"},
+		{"zig", "show", "fn show() []const u8 {\n // comment\n return \"a b\";\n}", "// comment"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			plain := strings.Replace(tc.source, tc.comment, "", 1)
+			literal := strings.Replace(tc.source, "a b", "a  b", 1)
+			checkBodyHashPair(t, r, tc.lang, "", tc.name, tc.source, plain, true)
+			checkBodyHashPair(t, r, tc.lang, "", tc.name, tc.source, literal, false)
+		})
+	}
+}
+
+// The byte streams were recorded by hashing each symbol separately. Pin
+// both ancestors and descendants, including multipart declarations and
+// a literal that is longer than the hash writer's buffer.
+func TestNestedBodyHashCompatibility(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, tc := range []struct{ lang, path, source, hashes string }{
+		{
+			"csharp", "c.cs",
+			"class Outer { class Inner { int F(){ return 1; } int G(){ return 2; } } void Done() {} }",
+			"Outer/7fa7b793da807d1c Inner/acad9d2fd5b7c14d F/d44014d04345391c G/bfe403f2d1f1d82c Done/b646f34a4001903c",
+		},
+		{
+			"python", "run.py",
+			"class Runner:\n    @classmethod\n    def outer(cls, x):\n        def inner():\n            return f'{x=}'\n        return inner()\n    def next(self):\n        return 2\n",
+			"Runner/dfac49c2488a2752 outer/54416cd21e50c7aa inner/e39f3991b173e707 next/2cb513d49bf16699",
+		},
+		{
+			"typescript", "mod.ts",
+			"class Dispatcher { @trace() read() { return 'value' } write(){function nested() { return 1; } return nested() } }",
+			"Dispatcher/3146a9bb8bc589bd read/19147a48ae6d79de write/9bcf357a48da1fdb nested/ec661b0f7a8f9027",
+		},
+		{
+			"rust", "mod.rs",
+			"pub struct Value {}\nimpl Value { #[inline]\nfn first()->u32 { 3 }\nfn second(&self)->u32 { Self::first() } }",
+			"Value/8e38a04b0711acc5 Value/e05eb0726e0f5569 first/2bebe7150440c5ce second/1d7901aacbaca0b9",
+		},
+		{
+			"java", "App.java",
+			"class App { String run() { return \"" + strings.Repeat("x", 9000) + "\"; } void stop() {} }",
+			"App/ec0ea9d890a82577 run/7a09dee0f95dd5f3 stop/924f0c1d29e1a7ef",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			res, err := r.ParseFile(tc.lang, tc.path, []byte(tc.source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, s := range res.Symbols {
+				got = append(got, s.Name+"/"+s.BodyHash)
+			}
+			if strings.Join(got, " ") != tc.hashes {
+				t.Errorf("body hashes = %v, want %s", got, tc.hashes)
+			}
+		})
+	}
+}

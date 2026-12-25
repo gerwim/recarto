@@ -1,5 +1,4 @@
-// Command embedgen converts the pinned potion-base-8M release to Recarto's
-// compact, deterministic int8 asset format.
+// Command embedgen converts pinned local model files to Recarto's int8 assets.
 package main
 
 import (
@@ -9,7 +8,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,61 +21,50 @@ const (
 	assetMagic = "RCEMB1\x00\x00"
 )
 
-type tensorInfo struct {
-	DType       string `json:"dtype"`
-	Shape       []int  `json:"shape"`
-	DataOffsets []int  `json:"data_offsets"`
-}
-
 func main() {
+	name := flag.String("model", "potion-base-8M", "potion-base-8M or all-MiniLM-L6-v2")
 	safetensors := flag.String("safetensors", "", "pinned model.safetensors path")
-	tokenizer := flag.String("tokenizer", "", "pinned tokenizer.json path")
-	out := flag.String("out", "internal/embedding/assets", "output directory")
+	tokenizer := flag.String("tokenizer", "", "pinned tokenizer.json or MiniLM vocab.txt path")
+	out := flag.String("out", "", "output directory (defaults to the model assets directory)")
 	flag.Parse()
 	if *safetensors == "" || *tokenizer == "" {
 		fatalf("-safetensors and -tokenizer are required")
 	}
-	if err := generate(*safetensors, *tokenizer, *out); err != nil {
+	build := generate
+	dir := "internal/embedding/assets"
+	switch *name {
+	case "potion-base-8M":
+	case "all-MiniLM-L6-v2":
+		build = generateMiniLM
+		dir = "internal/embedding/minilm/assets"
+	default:
+		fatalf("unsupported embedding model %q", *name)
+	}
+	if *out != "" {
+		dir = *out
+	}
+	if err := build(*safetensors, *tokenizer, dir); err != nil {
 		fatalf("%v", err)
 	}
 }
 
 func generate(modelPath, tokenizerPath, outDir string) error {
-	model, err := os.ReadFile(modelPath)
+	model, err := readPinned(modelPath, modelSHA)
 	if err != nil {
 		return err
 	}
-	if got := digest(model); got != modelSHA {
-		return fmt.Errorf("model sha256 = %s, want %s", got, modelSHA)
-	}
-	tokenizer, err := os.ReadFile(tokenizerPath)
+	tokenizer, err := readPinned(tokenizerPath, tokenSHA)
 	if err != nil {
 		return err
 	}
-	if got := digest(tokenizer); got != tokenSHA {
-		return fmt.Errorf("tokenizer sha256 = %s, want %s", got, tokenSHA)
+	t, err := loadTensors(model)
+	if err != nil {
+		return err
 	}
-	if len(model) < 8 {
-		return fmt.Errorf("safetensors file is shorter than its header length")
+	data, err := t.read("embeddings", rows, dim)
+	if err != nil {
+		return err
 	}
-	headerLen := binary.LittleEndian.Uint64(model[:8])
-	if headerLen > uint64(len(model)-8) {
-		return fmt.Errorf("safetensors header length %d exceeds file", headerLen)
-	}
-	var header map[string]tensorInfo
-	if err := json.Unmarshal(model[8:8+headerLen], &header); err != nil {
-		return fmt.Errorf("decode safetensors header: %w", err)
-	}
-	tensor, ok := header["embeddings"]
-	if !ok || tensor.DType != "F32" || len(tensor.Shape) != 2 || tensor.Shape[0] != rows || tensor.Shape[1] != dim || len(tensor.DataOffsets) != 2 {
-		return fmt.Errorf("unexpected embeddings tensor metadata: %+v", tensor)
-	}
-	data := model[8+headerLen:]
-	start, end := tensor.DataOffsets[0], tensor.DataOffsets[1]
-	if start < 0 || end < start || end > len(data) || end-start != rows*dim*4 {
-		return fmt.Errorf("invalid embeddings data offsets %v", tensor.DataOffsets)
-	}
-	data = data[start:end]
 
 	var tok struct {
 		Model struct {
@@ -103,34 +90,11 @@ func generate(modelPath, tokenizerPath, outDir string) error {
 		}
 	}
 
-	asset := make([]byte, 16+rows*4+rows*dim)
+	asset := make([]byte, 16, 16+rows*4+rows*dim)
 	copy(asset[:8], assetMagic)
 	binary.LittleEndian.PutUint32(asset[8:12], rows)
 	binary.LittleEndian.PutUint32(asset[12:16], dim)
-	quantized := asset[16+rows*4:]
-	for row := 0; row < rows; row++ {
-		maxAbs := float32(0)
-		for col := 0; col < dim; col++ {
-			x := math.Float32frombits(binary.LittleEndian.Uint32(data[(row*dim+col)*4:]))
-			if abs := float32(math.Abs(float64(x))); abs > maxAbs {
-				maxAbs = abs
-			}
-		}
-		scale := float32(0)
-		if maxAbs != 0 {
-			scale = maxAbs / 127
-		}
-		binary.LittleEndian.PutUint32(asset[16+row*4:], math.Float32bits(scale))
-		if scale == 0 {
-			continue
-		}
-		for col := 0; col < dim; col++ {
-			x := math.Float32frombits(binary.LittleEndian.Uint32(data[(row*dim+col)*4:]))
-			q := math.Round(float64(x) / float64(scale))
-			q = math.Max(-127, math.Min(127, q))
-			quantized[row*dim+col] = byte(int8(q))
-		}
-	}
+	asset = append(asset, quantize(data, dim)...)
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}

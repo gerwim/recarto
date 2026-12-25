@@ -10,6 +10,7 @@ import (
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // BenchmarkCompact measures a full DRY-RUN pass over a 50k-record store. Dry-run
@@ -21,7 +22,7 @@ import (
 func BenchmarkCompact(b *testing.B) {
 	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
 	st := mustBenchStore(b)
-	defer st.Close()
+	defer storetest.Close(b, st)
 	e := New(st, ledger.New(st), clk)
 	ctx := context.Background()
 
@@ -34,7 +35,7 @@ func BenchmarkCompact(b *testing.B) {
 			body := fmt.Sprintf("synthetic memory number %d about subsystem %d and its behavior", i, i%97)
 			nm := NewMemory{Kind: kinds[i%len(kinds)], Body: body}
 			set := shingleSet(body)
-			if err := e.insert(ctx, c, id, nm, BuildSearchText(nm.Title, nm.Body, nm.Refs),
+			if err := e.insert(ctx, c, id, nm, nm.searchText(),
 				simHash64(set), bandHashes(minHashSignature(set)), 1, nil); err != nil {
 				return err
 			}

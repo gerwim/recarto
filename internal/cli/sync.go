@@ -12,6 +12,19 @@ import (
 	"github.com/gerwim/recarto/internal/remotesync"
 )
 
+func parseSyncFlags(w io.Writer, args []string) (pull, push, full, helped bool, err error) {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	fs.SetOutput(w)
+	pPull := fs.Bool("pull", false, "pull only")
+	pPush := fs.Bool("push", false, "push only")
+	pFull := fs.Bool("full", false, "reset the local pull cursor first, forcing a full re-pull")
+	helped, err = parseFlags(fs, args)
+	if helped || err != nil {
+		return false, false, false, helped, err
+	}
+	return *pPull, *pPush, *pFull, false, nil
+}
+
 // Sync runs a manual pull and/or push against the configured HTTP memory-sync
 // server. With neither --pull nor --push given, it does both (the same
 // pull-then-push order the session-start/Stop hooks use). It covers every
@@ -20,11 +33,8 @@ import (
 // manual/debug tool converges exactly what the hooks do. A non-git directory
 // has no repo key but can still sync its extra-repo and workspace stores.
 func Sync(ctx context.Context, a *app.App, w io.Writer, args []string) error {
-	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
-	pull := fs.Bool("pull", false, "pull only")
-	push := fs.Bool("push", false, "push only")
-	full := fs.Bool("full", false, "reset the local pull cursor first, forcing a full re-pull")
-	if helped, err := parseFlags(fs, args); helped || err != nil {
+	pull, push, full, helped, err := parseSyncFlags(w, args)
+	if helped || err != nil {
 		return err
 	}
 
@@ -49,7 +59,7 @@ func Sync(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 		return nil
 	}
 
-	doPull, doPush := *pull, *push
+	doPull, doPush := pull, push
 	if !doPull && !doPush {
 		doPull, doPush = true, true
 	}
@@ -62,7 +72,7 @@ func Sync(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 
 	for _, t := range targets {
 		fmt.Fprintf(w, "sync: %s key %s\n", t.label, t.s.RepoKeyValue())
-		if *full {
+		if full {
 			if err := t.s.ResetCursor(ctx); err != nil {
 				return err
 			}

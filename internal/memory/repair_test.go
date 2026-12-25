@@ -9,6 +9,7 @@ import (
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestEngineWorksOnARepairedStore is the engine-level contract of store.Repair:
@@ -67,7 +68,7 @@ func TestEngineWorksOnARepairedStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	eng = New(st, ledger.New(st), clk)
 
 	// Recall depends on the rebuilt FTS index.

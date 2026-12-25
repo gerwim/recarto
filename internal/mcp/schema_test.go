@@ -6,7 +6,25 @@ import (
 	"testing"
 
 	"github.com/gerwim/recarto/internal/memory"
+	"github.com/gerwim/recarto/internal/parse/grammar"
 )
+
+func TestGraphLanguageFilters(t *testing.T) {
+	sv := newTestApp(t, "main").Served()
+	for tool, values := range map[string][]any{
+		"search_graph":   inputSchema[SearchGraphInput](sv).Properties["language"].Enum,
+		"search_content": inputSchema[SearchContentInput](sv).Properties["language"].Enum,
+		"query_graph":    queryGraphSchema(sv).Properties["language"].Enum,
+	} {
+		var got []string
+		for _, v := range values {
+			got = append(got, v.(string))
+		}
+		if !slices.Equal(got, grammar.IDs()) {
+			t.Errorf("%s language enum = %v, want %v", tool, got, grammar.IDs())
+		}
+	}
+}
 
 func TestRecordMemorySchemaHasSupersedesIDsAndNoClusterTool(t *testing.T) {
 	a := newTestApp(t, "main")

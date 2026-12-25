@@ -39,10 +39,9 @@ func WithProgress(p Progress) ReconcileOption {
 	return func(o *reconcileOptions) { o.progress = p }
 }
 
-// WithForce makes ReconcileIfStale ignore the freshness token and Reconcile
-// rebuild the secondary indexes and re-run a full resolve even when no file
-// changed — the explicit heal lever for a store damaged outside Recarto's view
-// (e.g. an aborted bulk load under an older binary).
+// WithForce ignores the freshness token and verifies file contents even
+// when sizes and modification times match. It also restores missing
+// secondary indexes and runs a full resolve even if every hash matches.
 func WithForce() ReconcileOption {
 	return func(o *reconcileOptions) { o.force = true }
 }

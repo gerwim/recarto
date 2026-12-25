@@ -573,11 +573,12 @@ func goneBlock(ctx, skip context.Context, a *app.App, scope string, resumed bool
 	var wsResults []memory.RecallResult
 	wsName := ""
 	wsBudget := budget / 3
-	memoryTools := toolFeatures(a).On(features.MemoryTools)
+	tf := toolFeatures(ctx, a)
+	fullMemoryTools := tf.On(features.MemoryTools) && tf.On(fullCatalogue)
 	if a.Workspace != nil {
 		wsName = a.Workspace.Name
 		if a.Features.On(features.SessionMemories) {
-			if set, err := a.Workspace.Engine.Recall(skip, memory.RecallQuery{Baseline: true, TokenBudget: wsBudget}); err == nil {
+			if set, err := a.Workspace.Engine.Preview(skip, memory.RecallQuery{Baseline: true, TokenBudget: wsBudget}); err == nil {
 				wsResults = set.Results
 			}
 		}
@@ -586,18 +587,18 @@ func goneBlock(ctx, skip context.Context, a *app.App, scope string, resumed bool
 		wsResults = slices.DeleteFunc(wsResults, func(r memory.RecallResult) bool { return r.Record.Kind == memory.KindTodo })
 	}
 	if resumed {
-		return resumeContext(ctx, a, scope, nil, memoryHeader, wsName, wsResults, budget-wsBudget, wsBudget, memoryTools)
+		return resumeContext(ctx, skip, a, nil, scope, nil, memoryHeader, wsName, wsResults, budget-wsBudget, wsBudget, fullMemoryTools)
 	}
 	var b strings.Builder
-	ws, emitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
+	ws, emitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, fullMemoryTools)
 	b.WriteString(ws)
 	for _, wt := range gone {
 		fmt.Fprintf(&b, "\n%s: unavailable; its checkout cannot be opened.\n", wt)
 	}
-	if f := toolFeatures(a); f.On(features.SessionMemories) && f.On(features.MemoryTools) {
+	if f := toolFeatures(ctx, a); f.On(features.SessionMemories) && f.On(features.MemoryTools) {
 		b.WriteString("\nRecord new learnings with the recarto MCP tool `record_memory` and bug fixes with `record_bug`.")
 	}
-	markSurfaced(ctx, a, scope, emitted)
+	emitted.record(ctx, skip, a, scope)
 	if scope != "" {
 		_ = a.Ledger.Incr(ctx, scope, blockMetric, 1)
 	}

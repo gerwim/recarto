@@ -11,6 +11,7 @@ import (
 
 	"github.com/gerwim/recarto"
 	"github.com/gerwim/recarto/internal/embedding"
+	"github.com/gerwim/recarto/internal/embedding/minilm"
 	"github.com/gerwim/recarto/internal/version"
 )
 
@@ -80,6 +81,7 @@ func Write(w io.Writer) error {
 		{Name: "MinGW-w64 runtime", Version: "12.0.0", License: "ZPL-2.1 (parts: public domain, BSD, LGPL; see COPYING)", Texts: []Text{{Path: "COPYING", Body: mingwLicense}}},
 		{Name: "Zig compiler-rt", Version: zigVersion, License: "MIT", Texts: []Text{{Path: "LICENSE", Body: zigLicense}}},
 		{Name: "potion-base-8M model (MinishLab)", Version: embedding.Revision, License: "MIT", Texts: []Text{{Path: "LICENSE", Body: embedding.License}}},
+		{Name: "all-MiniLM-L6-v2 model (Sentence Transformers)", Version: minilm.Revision, License: "Apache-2.0", Texts: []Text{{Path: "LICENSE", Body: minilm.License}}},
 	} {
 		b.WriteString(n.Render())
 	}

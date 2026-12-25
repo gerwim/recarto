@@ -140,11 +140,23 @@ func (c *Client) Pull(ctx context.Context, repoKey string, since int64, limit in
 	}
 	// The decode reports any read failure; closing cannot change the answer.
 	defer func() { _ = resp.Body.Close() }()
-	var out syncwire.ChangesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	// The response must name the cursor and the complete page. Accepting a
+	// missing records field could permanently skip changes after a proxy error.
+	var out struct {
+		Records []syncwire.Record `json:"records"`
+		Cursor  *int64            `json:"cursor"`
+		More    *bool             `json:"more"`
+	}
+	if err := syncwire.Decode(resp.Body, &out); err != nil {
 		return syncwire.ChangesResponse{}, err
 	}
-	return out, nil
+	if out.Cursor == nil || out.More == nil || out.Records == nil {
+		return syncwire.ChangesResponse{}, fmt.Errorf("recarto sync: incomplete change page")
+	}
+	if *out.Cursor < since || (*out.Cursor == since && (*out.More || len(out.Records) > 0)) {
+		return syncwire.ChangesResponse{}, fmt.Errorf("recarto sync: invalid cursor %d after %d", *out.Cursor, since)
+	}
+	return syncwire.ChangesResponse{Records: out.Records, Cursor: *out.Cursor, More: *out.More}, nil
 }
 
 // Push sends locally-authored records (including tombstones) to the server,
@@ -172,11 +184,19 @@ func (c *Client) Push(ctx context.Context, repoKey string, records []syncwire.Re
 	}
 	// The decode reports any read failure; closing cannot change the answer.
 	defer func() { _ = resp.Body.Close() }()
-	var out syncwire.PushResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	// Zero accepted records is a valid, idempotent retry. Require an
+	// explicit count before the caller can acknowledge the local queue.
+	var out struct {
+		Cursor   *int64 `json:"cursor"`
+		Accepted *int   `json:"accepted"`
+	}
+	if err := syncwire.Decode(resp.Body, &out); err != nil {
 		return syncwire.PushResponse{}, err
 	}
-	return out, nil
+	if out.Cursor == nil || *out.Cursor < 0 || out.Accepted == nil || *out.Accepted < 0 || *out.Accepted > len(records) {
+		return syncwire.PushResponse{}, fmt.Errorf("recarto sync: invalid push acknowledgement")
+	}
+	return syncwire.PushResponse{Cursor: *out.Cursor, Accepted: *out.Accepted}, nil
 }
 
 // Import uploads a bulk, multi-project export archive (see
@@ -202,7 +222,7 @@ func (c *Client) Import(ctx context.Context, gz io.Reader) (syncwire.ImportRespo
 	}
 	defer func() { _ = resp.Body.Close() }() // closing a read body loses nothing
 	var out syncwire.ImportResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := syncwire.Decode(resp.Body, &out); err != nil {
 		return syncwire.ImportResponse{}, err
 	}
 	return out, nil
@@ -232,7 +252,7 @@ func (c *Client) SubmitIssue(ctx context.Context, occ syncwire.IssueOccurrence) 
 	}
 	defer func() { _ = resp.Body.Close() }() // closing a read body loses nothing
 	var out syncwire.SubmitIssueResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := syncwire.Decode(resp.Body, &out); err != nil {
 		return err
 	}
 	if !out.Accepted {

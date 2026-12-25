@@ -21,6 +21,7 @@ type Adapter struct{}
 // Decode parses the neutral payload the plugin writes to recarto's stdin.
 func (Adapter) Decode(kind agents.EventKind, in io.Reader) (agents.Event, error) {
 	var p struct {
+		Prompt     string `json:"prompt"`
 		SessionID  string `json:"session_id"`
 		Source     string `json:"source"`
 		FilePath   string `json:"file_path"`
@@ -37,6 +38,7 @@ func (Adapter) Decode(kind agents.EventKind, in io.Reader) (agents.Event, error)
 	}
 	ev := agents.Event{
 		Kind:       kind,
+		Prompt:     p.Prompt,
 		Agent:      "opencode",
 		SessionID:  p.SessionID,
 		Source:     p.Source,

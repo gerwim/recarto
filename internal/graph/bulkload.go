@@ -10,7 +10,7 @@ import (
 // bulkLoadMinFiles is the worklist size above which a fresh index drops and
 // rebuilds the secondary indexes rather than maintaining them inline. Below it the
 // one-pass rebuild would not pay for itself.
-const bulkLoadMinFiles = 2000
+const bulkLoadMinFiles = 2 * indexBatchSize
 
 // graphSecondaryIndexes is the canonical set of non-PK, non-FTS indexes on the
 // bulk-written graph tables. During a large first index the writer otherwise
@@ -27,30 +27,58 @@ const bulkLoadMinFiles = 2000
 // removing it here so the rebuild does not resurrect it.
 var graphSecondaryIndexes = []struct{ name, create string }{
 	{"idx_nodes_file", `CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_id)`},
+	{"idx_nodes_local", `CREATE INDEX IF NOT EXISTS idx_nodes_local ON nodes(file_id, name) WHERE local_end_byte > 0`},
 	{"idx_nodes_name", `CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name, kind)`},
+	{"idx_nodes_dotted", `CREATE INDEX IF NOT EXISTS idx_nodes_dotted ON nodes(qualified_name) WHERE instr(name,'.') > 0`},
 	{"idx_nodes_qname", `CREATE INDEX IF NOT EXISTS idx_nodes_qname ON nodes(qualified_name)`},
 	{"idx_nodes_name_parent", `CREATE INDEX IF NOT EXISTS idx_nodes_name_parent ON nodes(name, parent_name)`},
 	{"idx_edges_src", `CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_node_id, kind)`},
-	{"idx_edges_dst", `CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_node_id)`},
+	{"idx_edges_dst", `CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_node_id) WHERE dst_node_id IS NOT NULL`},
 	{"idx_edges_dstname", `CREATE INDEX IF NOT EXISTS idx_edges_dstname ON edges(dst_name)`},
 	{"idx_edges_file", `CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file_id)`},
-	{"idx_type_bindings_file", `CREATE INDEX IF NOT EXISTS idx_type_bindings_file ON type_bindings(file_id)`},
-	{"idx_type_bindings_name", `CREATE INDEX IF NOT EXISTS idx_type_bindings_name ON type_bindings(name)`},
 	{"idx_type_bindings_file_name", `CREATE INDEX IF NOT EXISTS idx_type_bindings_file_name ON type_bindings(file_id, name)`},
+	{"idx_member_types", `CREATE INDEX IF NOT EXISTS idx_member_types ON type_bindings(name,member_owner) WHERE member_owner<>''`},
+	{"idx_call_arguments_parent", `CREATE INDEX IF NOT EXISTS idx_call_arguments_parent ON call_arguments(parent_id)`},
+	{"idx_module_member_name", `CREATE INDEX IF NOT EXISTS idx_module_member_name ON module_members(name)`},
+	{"idx_module_call_package", `CREATE INDEX IF NOT EXISTS idx_module_call_package ON module_calls(package_key) WHERE package_key<>''`},
+	{"idx_module_specifier", `CREATE INDEX IF NOT EXISTS idx_module_specifier ON module_paths(specifier)`},
+	{"idx_module_export_node", `CREATE INDEX IF NOT EXISTS idx_module_export_node ON module_exports(node_id)`},
+	{"idx_module_reexport_source", `CREATE INDEX IF NOT EXISTS idx_module_reexport_source ON module_reexports(specifier)`},
+	{"idx_module_call_specifier", `CREATE INDEX IF NOT EXISTS idx_module_call_specifier ON module_calls(specifier)`},
+	{"idx_receiver_member", `CREATE INDEX IF NOT EXISTS idx_receiver_member ON member_receivers(member)`},
+	{"idx_results_producer", `CREATE INDEX IF NOT EXISTS idx_results_producer ON call_results(producer_id)`},
+	{"idx_results_type", `CREATE INDEX IF NOT EXISTS idx_results_type ON call_results(type_name) WHERE type_name<>''`},
 }
 
-// dropGraphSecondaryIndexes removes the secondary indexes so the bulk write does
-// not pay per-row index maintenance. Safe only when no concurrent reader needs
-// them; used for a fresh first index.
+// All worktrees share the secondary indexes. Only drop them when the
+// whole store is empty, so a first index of an additional checkout leaves
+// readers of the other worktrees alone.
+func (e *Engine) prepareBulkLoad(ctx context.Context, indexed, incoming int) error {
+	if indexed != 0 || incoming <= bulkLoadMinFiles {
+		return nil
+	}
+	return e.dropGraphSecondaryIndexes(ctx)
+}
+
+// Check under the same writer lock as the drop. Another worktree can
+// finish its first batch while this indexer waits for that lock.
 func (e *Engine) dropGraphSecondaryIndexes(ctx context.Context) error {
 	return e.st.WriteTx(ctx, func(c store.Conn) error {
-		for _, ix := range graphSecondaryIndexes {
-			if _, err := c.ExecContext(ctx, `DROP INDEX IF EXISTS `+ix.name); err != nil {
-				return err
-			}
+		var empty bool
+		if err := c.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM files)`).Scan(&empty); err != nil || !empty {
+			return err
 		}
-		return nil
+		return dropIndexes(ctx, c)
 	})
+}
+
+func dropIndexes(ctx context.Context, c store.Conn) error {
+	for _, ix := range graphSecondaryIndexes {
+		if _, err := c.ExecContext(ctx, `DROP INDEX IF EXISTS `+ix.name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // createIndexHook, when non-nil, observes each secondary index build as it
@@ -68,7 +96,7 @@ var createIndexHook func(name string)
 // from wherever the last attempt stopped.
 func (e *Engine) createGraphSecondaryIndexes(ctx context.Context) error {
 	for _, ix := range graphSecondaryIndexes {
-		err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		err := e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 			_, err := c.ExecContext(ctx, ix.create)
 			return err
 		})

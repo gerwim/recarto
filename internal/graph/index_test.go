@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func TestSignaturePopulatedOnIndex(t *testing.T) {
@@ -145,7 +147,7 @@ func TestReindexKeepsNodeIDsAndBindings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer rows.Close()
+		defer storetest.Close(t, rows)
 		for rows.Next() {
 			var qn, id string
 			if err := rows.Scan(&qn, &id); err != nil {
@@ -218,32 +220,19 @@ func TestFTSCleanupUsesRowIDLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var fileID string
+	if err := e.st.DB.QueryRow(`SELECT id FROM files WHERE worktree=? AND path=?`, "/wt", "p/a.go").Scan(&fileID); err != nil {
+		t.Fatal(err)
+	}
 	for _, table := range []string{"nodes_fts", "nodes_fts_stem", "nodes_fts_tri"} {
-		var fileID string
-		if err := e.st.DB.QueryRow(`SELECT id FROM files WHERE worktree=? AND path=?`, "/wt", "p/a.go").Scan(&fileID); err != nil {
-			t.Fatal(err)
-		}
-		rows, err := e.st.DB.Query(`EXPLAIN QUERY PLAN DELETE FROM `+table+` WHERE rowid IN (
+		plan := storetest.Plan(t, e.st.DB, `DELETE FROM `+table+` WHERE rowid IN (
 			SELECT fts_rowid FROM node_fts_rows
-			WHERE node_id IN (SELECT id FROM nodes WHERE file_id=?))`,
-			fileID)
-		if err != nil {
-			t.Fatal(err)
-		}
+			WHERE node_id IN (SELECT id FROM nodes WHERE file_id=?))`, fileID)
 		foundRowIDSeek := false
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-				rows.Close()
-				t.Fatal(err)
-			}
+		for _, detail := range plan {
 			if strings.Contains(detail, table) && strings.Contains(detail, "VIRTUAL TABLE INDEX 0:=") {
 				foundRowIDSeek = true
 			}
-		}
-		if err := rows.Close(); err != nil {
-			t.Fatal(err)
 		}
 		if !foundRowIDSeek {
 			t.Errorf("%s cleanup does not seek by rowid", table)

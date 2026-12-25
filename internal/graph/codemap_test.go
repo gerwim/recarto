@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func moduleNamesOf(a Architecture) []string {
@@ -228,7 +229,7 @@ func TestArchitectureQueriesReadOnlyTheWorktree(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	for _, q := range []string{archNodesQuery, archEdgesQuery} {
-		for _, step := range explainPlan(t, st.DB, q, "/wt") {
+		for _, step := range storetest.Plan(t, st.DB, q, "/wt") {
 			if strings.HasPrefix(step, "SCAN") {
 				t.Errorf("plan of %q has a full scan: %q", q, step)
 			}
@@ -334,8 +335,11 @@ func TestCodeMapAfterAFailedDeferredDrain(t *testing.T) {
 	if err := e.Reconcile(ctx, wt, FSSource{Root: wt}); err != nil {
 		t.Fatal(err)
 	}
-	// A dangling link: the drain lists it, marks the graph pending, then fails to read it.
-	if err := os.Symlink(filepath.Join(wt, "nowhere"), filepath.Join(wt, "api", "gone.go")); err != nil {
+	// Fail a real write after the drain marks the graph pending. File
+	// discovery deliberately skips symlinks, including dangling ones.
+	writeFile(t, wt, "api/b.go", "package api\nfunc B(){}")
+	if _, err := e.st.DB.Exec(`CREATE TRIGGER stop_drain BEFORE INSERT ON files
+		BEGIN SELECT RAISE(ABORT, 'interrupted drain'); END`); err != nil {
 		t.Fatal(err)
 	}
 	// Only a locked run creates the lock directory; Reconcile alone took no lock.
@@ -345,8 +349,8 @@ func TestCodeMapAfterAFailedDeferredDrain(t *testing.T) {
 	if err := e.markDeferred(wt); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.takeDeferred(ctx, wt); err == nil {
-		t.Fatal("the drain of a dangling link succeeded")
+	if err := e.takeDeferred(ctx, wt); err == nil || !strings.Contains(err.Error(), "interrupted drain") {
+		t.Fatalf("expected the drain to hit the failing insert, got %v", err)
 	}
 	arch, st, err := e.CodeMap(ctx, wt, true)
 	if err != nil {

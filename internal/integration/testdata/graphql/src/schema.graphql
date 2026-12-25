@@ -1,0 +1,22 @@
+interface Node { ## def interface Node
+  id: ID! ## def field Node.id
+}
+
+type Reading implements Node { ## def type Reading; ref Node; impl Reading of Node
+  id: ID! ## def field Reading.id
+  amount: Int! ## def field Reading.amount
+  unit: Unit! ## def field Reading.unit; ref Unit; link Reading.unit -> Unit
+}
+
+enum Unit { ## def enum Unit
+  COUNT ## def enum_member Unit.COUNT
+  PERCENT ## def enum_member Unit.PERCENT
+}
+
+input Filter { ## def type Filter
+  limit: Int ## def field Filter.limit
+}
+
+type Query { ## def type Query
+  readings(filter: Filter): [Reading!]! ## def field Query.readings; ref Reading; ref Filter; link readings -> Filter; link readings -> Reading
+}

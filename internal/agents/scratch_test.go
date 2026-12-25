@@ -92,7 +92,7 @@ func index(t *testing.T, r *app.RepoContext) {
 	t.Helper()
 	wt := r.Git.Worktree
 	if err := r.Graph.ReconcileIfIdle(context.Background(), wt, graph.NewSource(wt),
-		func(attempt string) string { return graph.WorktreeToken(wt, attempt) }); err != nil {
+		func(attempt string) string { return graph.WorktreeToken(t.Context(), wt, attempt) }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -530,7 +530,7 @@ func TestScratchFirstIndexesSideBySide(t *testing.T) {
 				bg.Go(func() {
 					switch wt {
 					case big:
-						err := x.Graph.ReconcileIfIdle(context.Background(), wt, src, func(at string) string { return graph.WorktreeToken(wt, at) })
+						err := x.Graph.ReconcileIfIdle(context.Background(), wt, src, func(at string) string { return graph.WorktreeToken(t.Context(), wt, at) })
 						bigRan <- err
 						done <- err
 					default:
@@ -943,7 +943,7 @@ func TestScratchRefreshEndingInTheWaitShowsItsMap(t *testing.T) {
 	var refreshErr error
 	go func() {
 		defer close(refreshDone)
-		refreshErr = rx.Graph.ReconcileIfStale(context.Background(), x, src, graph.WorktreeToken(x, ""))
+		refreshErr = rx.Graph.ReconcileIfStale(context.Background(), x, src, graph.WorktreeToken(t.Context(), x, ""))
 	}()
 	stop := make(chan struct{})
 	openGate := sync.OnceFunc(func() { close(src.gate) })
@@ -1007,7 +1007,7 @@ func TestScratchIndexCutShortShowsTheLabel(t *testing.T) {
 	src := newGated(graph.FSSource{Root: x}, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	ran := make(chan error, 1)
-	go func() { ran <- rx.Graph.ReconcileIfStale(ctx, x, src, graph.WorktreeToken(x, "")) }()
+	go func() { ran <- rx.Graph.ReconcileIfStale(ctx, x, src, graph.WorktreeToken(t.Context(), x, "")) }()
 	await(t, "the refresh", src.entered)
 	cancel()
 	close(src.gate)

@@ -2,9 +2,13 @@ package graph
 
 import (
 	"context"
-	"fmt"
+	"math"
 	"slices"
 	"strings"
+	"unicode"
+
+	"github.com/gerwim/recarto/internal/parse"
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Lexical fusion tuning. The exact (unicode61) primary pass carries full weight;
@@ -20,16 +24,6 @@ const (
 	triMinTermLen = 4
 )
 
-// Candidate-symbol fusion weights. When the LLM supplies candidate_symbols (the
-// identifier names it expects), an exact name/qualified-name match is the highest
-// possible signal — the model's guess landing precisely — so it outranks every
-// lexical pass; an identifier-split match on the guesses ranks just above plain
-// natural-language lexical hits.
-const (
-	candidateExactWeight = 2.0
-	candidateSplitWeight = 1.2
-)
-
 // vecReserveNum/vecReserveDen reserve a minority share of the result page for the
 // vector tier (here 2/5). Lexical still owns the majority of slots and all the top
 // positions — so keyword queries never regress — but the reserved tail guarantees
@@ -42,9 +36,22 @@ const (
 	vecReserveDen = 5
 )
 
+type matchOrigin uint8
+
+const (
+	rankedMatch matchOrigin = iota
+	explicitMatch
+	definitionMatch
+)
+
 // SearchResult is one symbol match.
 type SearchResult struct {
 	NodeID        string
+	fileHash      string
+	origin        matchOrigin
+	isTest        bool
+	form          parse.BodyForm
+	links         *resultLinks
 	Name          string
 	QualifiedName string
 	Kind          string
@@ -53,232 +60,185 @@ type SearchResult struct {
 	Signature     string
 	Line          int
 	Score         float64 // higher = more relevant
+	// Direct type questions distinguish resolved links from a base
+	// spelling without an indexed target.
+	Relation string // extends or implements
+	Match    string // candidate guess or type evidence (name, methods, pointer_methods)
 }
 
+// NameOnly reports a hierarchy match with no known base definition.
+func (r SearchResult) NameOnly() bool { return r.Match == "name" }
+
+// Ref returns a versioned handle accepted by LookupSnippet.
+func (r SearchResult) Ref() string { return symbolRef(r.NodeID, r.fileHash) }
+
+// IsTest includes both test files and test declarations inside source files.
+func (r SearchResult) IsTest() bool { return r.isTest || isTestPath(r.Path) }
+
+// DirectMatch reports whether this hit came from an explicit name with
+// priority over ranked results. Multi-repo callers can merge those hits
+// without reinterpreting a prompt or comparing scores across indexes.
+func (r SearchResult) DirectMatch() bool { return r.origin != rankedMatch }
+
+// DefinitionMatch marks an explicit definition question with an exact
+// answer. Related suggestions from another repo can then be omitted.
+func (r SearchResult) DefinitionMatch() bool { return r.origin == definitionMatch }
+
 // Search returns symbols matching query, scoped to worktree and optionally
-// filtered by kind and language. It is SearchGuided with no candidate symbols:
-// purely lexical (an exact pass plus stemmed/synonym/trigram broadeners on
-// underfill), with the dormant vector tier fused in only when an embedder is set.
+// filtered by kind and language. Plain identifiers use the name indexes.
+// Multiword queries search a richer document and rerank a small candidate set.
 func (e *Engine) Search(ctx context.Context, worktree, query, kind, lang string, limit int) ([]SearchResult, error) {
 	return e.SearchGuided(ctx, worktree, query, nil, kind, lang, limit)
 }
 
-// SearchGuided is Search with optional candidate_symbols: the identifier names an
-// LLM expects to exist for the concept in query. They drive two high-priority
-// lexical passes — exact name/qualified-name equality, then identifier-split FTS —
-// fused ABOVE the natural-language passes, so a concept query the agent annotated
-// with the right names surfaces those symbols even when the prose shares no tokens
-// with them. With no candidates the behaviour is identical to the previous Search.
+// SearchGuided combines the original query with optional names suggested
+// by the caller. A guess can introduce a result without replacing the rest
+// of the independent ranking with variations of the same name.
 func (e *Engine) SearchGuided(ctx context.Context, worktree, query string, candidateSymbols []string, kind, lang string, limit int) ([]SearchResult, error) {
 	if limit <= 0 {
 		limit = DefaultSearchLimit
 	}
-	lex, err := e.lexicalSearch(ctx, worktree, query, kind, lang, limit)
-	if err != nil {
-		return nil, err
+	request := terms.ParseRequest(query)
+	if !request.ExcludeTests {
+		return e.searchGuided(ctx, worktree, query, candidateSymbols, kind, lang, limit)
 	}
-	_ = e.led.Incr(ctx, "lifetime", "graph_queries", 1)
-
-	// Candidate symbols are a stronger, agent-supplied signal than the dormant
-	// vector tier, so when they are present they replace it: the candidate path
-	// fuses its own passes with the lexical tier and returns, intentionally
-	// skipping the embedder branch below.
-	if len(candidateSymbols) > 0 {
-		return e.mergeCandidates(ctx, worktree, candidateSymbols, lex, kind, lang, limit)
-	}
-
-	if e.emb == nil {
-		return dedupBySymbol(reorderByValue(lex, nil), limit), nil
-	}
-	// Dormant semantic tier (set only under -tags ORT). Best-effort.
-	vec, verr := e.vectorPass(ctx, worktree, query, kind, lang, limit*3)
-	if verr != nil {
-		vec = nil
-	}
-	return mergeHybrid(lex, vec, limit), nil
+	// The scope applies equally to exact names, document matches,
+	// suggestions and optional vector results. Overfetch one bounded
+	// page so a test guess cannot claim the only slot.
+	n := min(limit, math.MaxInt/3)
+	hits, err := e.searchGuided(ctx, worktree, request.Text, candidateSymbols, kind, lang, n+min(n, DefaultSearchLimit))
+	hits = slices.DeleteFunc(hits, SearchResult.IsTest)
+	return hits[:min(limit, len(hits))], err
 }
 
-// mergeCandidates fuses the candidate exact-name and identifier-split passes above
-// the natural-language lexical list, then dedups by name. The exact pass leads
-// (its hits are the agent's guesses landing precisely), the split pass ranks above
-// plain lexical, and lexical backfills the remaining page.
-func (e *Engine) mergeCandidates(ctx context.Context, worktree string, candidates []string, lex []SearchResult, kind, lang string, limit int) ([]SearchResult, error) {
-	fetch := limit * 3
-	exact, err := e.candidateExactPass(ctx, worktree, candidates, kind, lang, fetch)
-	if err != nil {
-		return nil, err
+// Filter applies the task scope to a source's own result slice before
+// it competes with results from other repositories.
+func (h TaskHints) Filter(hits []SearchResult) []SearchResult {
+	if h.ExcludeTests {
+		return slices.DeleteFunc(hits, SearchResult.IsTest)
 	}
-	var split []SearchResult
-	if terms := baseTerms(strings.Join(candidates, " ")); len(terms) > 0 {
-		split, err = e.ftsPass(ctx, "nodes_fts", orMatch(terms), worktree, kind, lang, fetch)
+	return hits
+}
+
+func (e *Engine) searchGuided(ctx context.Context, worktree, query string, candidateSymbols []string, kind, lang string, limit int) ([]SearchResult, error) {
+	// A MATCH on a common word can visit every matching row when a filter
+	// excludes the entire corpus. Rule out missing languages before any pass.
+	if lang != "" {
+		ok, err := e.hasLanguage(ctx, worktree, lang)
 		if err != nil {
 			return nil, err
 		}
-	}
-	fused := fuseResults(
-		rankedList{weight: candidateExactWeight, results: exact},
-		rankedList{weight: candidateSplitWeight, results: split},
-		rankedList{weight: exactWeight, results: lex},
-	)
-	// Sink generated-file matches below hand-written ones, but never demote a
-	// symbol whose name is one of the agent's exact candidate guesses — that
-	// precise landing is the strongest signal we have, generated or not.
-	protect := make(map[string]bool, len(candidates))
-	for _, c := range candidates {
-		protect[strings.ToLower(strings.TrimSpace(c))] = true
-	}
-	return dedupBySymbol(reorderByValue(fused, protect), limit), nil
-}
-
-// reorderByValue applies the search-ranking demotions in priority order, sinking
-// less-navigable matches below the implementation an LLM almost always wants:
-//
-//	product code  >  tests  >  generated code  >  namespace containers
-//
-// Each tier is a stable partition (relative order preserved, nothing dropped), so
-// recall is intact and a query whose only matches are tests/generated/namespaces
-// is left untouched. protect holds the agent's exact candidate_symbols, which are
-// never demoted out of the test/generated tiers. The composition order is inside
-// out: demoteTests runs first so tests land above generated; demoteNamespaces runs
-// last so containers settle at the very bottom.
-func reorderByValue(in []SearchResult, protect map[string]bool) []SearchResult {
-	return demoteNamespaces(demoteGenerated(demoteTests(in, protect), protect))
-}
-
-// candidateExactPass returns symbols whose name OR qualified_name equals one of
-// the candidate identifiers (case-insensitive), scoped to worktree and optional
-// kind/language. These are the agent's guesses landing exactly, so the caller
-// fuses them at the top weight. Returns nil for an empty/blank candidate set.
-//
-// Matching is whole-string equality. The name arm is the primary path; the
-// qualified_name arm is a rare-hit safety net, since real qualified names are
-// dotted (App.AddressLookup) while candidates are usually bare (AddressLookup) —
-// the identifier-split FTS pass in mergeCandidates does the actual fuzzy bridging.
-func (e *Engine) candidateExactPass(ctx context.Context, worktree string, candidates []string, kind, lang string, limit int) ([]SearchResult, error) {
-	seen := map[string]bool{}
-	var lowered []any
-	var ph []string
-	for _, c := range candidates {
-		lc := strings.ToLower(strings.TrimSpace(c))
-		if lc == "" || seen[lc] {
-			continue
+		if !ok {
+			e.countSearch(ctx)
+			return []SearchResult{}, nil
 		}
-		seen[lc] = true
-		lowered = append(lowered, lc)
-		ph = append(ph, "?")
 	}
-	if len(lowered) == 0 {
-		return nil, nil
+	query = strings.TrimSpace(query)
+	limit = min(limit, math.MaxInt/3) // overfetch for fusion without overflowing
+	var literal []SearchResult
+	prose := strings.IndexFunc(query, unicode.IsSpace) >= 0
+	if query != "" && !prose {
+		query = canonicalSymbol(strings.TrimSuffix(query, "()"))
+		var err error
+		literal, err = e.lookup(ctx, worktree, nameLookup{
+			names: []string{query}, suffixes: true, kind: kind, lang: lang,
+		}, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(literal) >= limit && len(candidateSymbols) == 0 && !containerKinds[literal[limit-1].Kind] {
+			e.countSearch(ctx)
+			return literal, nil
+		}
 	}
-	inList := strings.Join(ph, ",")
-	args := []any{worktree}
-	args = append(args, lowered...) // lower(n.name) IN (...)
-	args = append(args, lowered...) // lower(n.qualified_name) IN (...)
-	sql := `
-SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line, n.signature
-  FROM nodes n
-  JOIN files f ON f.id = n.file_id
- WHERE f.worktree = ?
-   AND (lower(n.name) IN (` + inList + `) OR lower(n.qualified_name) IN (` + inList + `))`
-	if kind != "" {
-		sql += " AND n.kind = ?"
-		args = append(args, kind)
+	var lex []SearchResult
+	var err error
+	var concept conceptQuery
+	if prose {
+		concept = parseConcept(query)
+		lex, err = e.searchDescription(ctx, worktree, concept, kind, lang, limit)
+	} else {
+		lex, err = e.lexicalSearch(ctx, worktree, query, kind, lang, limit)
 	}
-	if lang != "" {
-		sql += " AND f.language = ?"
-		args = append(args, lang)
-	}
-	// Every row here is an exact name/qualified-name hit, so there is no intrinsic
-	// relevance order among them (unlike the bm25-ranked FTS passes). Order
-	// shortest-name-first as a tie-break — a shorter exact match is the tightest
-	// reading of the agent's guess — then by name for determinism.
-	sql += " ORDER BY length(n.name), n.name, f.path, n.start_line LIMIT ?"
-	args = append(args, limit)
-
-	rows, err := e.st.DB.QueryContext(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []SearchResult
-	for rows.Next() {
-		var r SearchResult
-		if err := rows.Scan(&r.NodeID, &r.Name, &r.QualifiedName, &r.Kind,
-			&r.Language, &r.Path, &r.Line, &r.Signature); err != nil {
+	e.countSearch(ctx)
+
+	// Suggested names must not supply a different type relationship or
+	// override the requested declaration.
+	if concept.hints.TypeQuestion() || len(lex) > 0 && lex[0].DefinitionMatch() {
+		return lex, nil
+	}
+	if !prose {
+		lex = concept.intent.order(lex, nil)
+	}
+	if e.emb != nil && len(candidateSymbols) == 0 {
+		// Optional vector tier (set only under -tags ORT). Best-effort.
+		vec, verr := e.vectorPass(ctx, worktree, query, kind, lang, limit*3)
+		if verr != nil {
+			vec = nil
+		}
+		lex = mergeHybrid(lex, concept.intent.order(vec, nil), limit)
+	}
+	// Exact spelling takes priority even for a stopword, an uncommon
+	// receiver or a definition that only appears in a test. Keep scope
+	// containers such as Rust impl blocks after navigable definitions.
+	if len(literal) > 0 {
+		lex = demoteNamespaces(append(literal, lex...))
+	}
+	base := navigationPage(lex, limit, concept)
+	if len(candidateSymbols) == 0 {
+		return base, nil
+	}
+	return e.mergeCandidates(ctx, worktree, candidateSymbols, base, kind, lang, limit, concept)
+}
+
+// A change description can name the exact definition while discussing
+// behavior that has not been implemented yet. Do the name lookup before
+// ranking, independently of the question's term limit and relevance floor.
+// Unlike candidate_symbols, a mention in a request for tests should not
+// push the implementation ahead of those tests.
+func (e *Engine) searchDescription(ctx context.Context, worktree string, q conceptQuery, kind, lang string, limit int) ([]SearchResult, error) {
+	hints := q.hints
+	if hints.TypeQuestion() {
+		return e.typeMatches(ctx, worktree, hints, kind, lang, limit, true)
+	}
+	if hints.Definition {
+		hits, named, err := e.taskDeclarations(ctx, worktree, hints, kind, lang)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// ValueTier ranks a result by how useful it is to open, lower first: 0 product
-// code, 1 tests and fixtures, 2 generated code, 3 namespace containers.
-func ValueTier(r SearchResult) int {
-	switch {
-	case containerKinds[r.Kind]:
-		return 3
-	case isGeneratedPath(r.Path):
-		return 2
-	case isTestPath(r.Path) || isFixturePath(r.Path):
-		return 1
-	}
-	return 0
-}
-
-// SymbolsNamed returns the symbols in worktree whose name or qualified name is
-// exactly one of names (case-sensitive), one entry per symbol (symbolKey),
-// ordered by ValueTier, then path and line; at most limit.
-func (e *Engine) SymbolsNamed(ctx context.Context, worktree string, names []string, limit int) ([]SearchResult, error) {
-	seen := map[string]bool{}
-	var vals []any
-	var ph []string
-	for _, n := range names {
-		if n == "" || seen[n] {
-			continue
+		if !named {
+			return e.conceptSearch(ctx, worktree, q, kind, lang, limit)
 		}
-		seen[n] = true
-		vals = append(vals, n)
-		ph = append(ph, "?")
+		for i := range hits {
+			hits[i].origin = definitionMatch
+		}
+		return dedupBySymbol(hits, limit), nil
 	}
-	if len(vals) == 0 {
-		return nil, nil
+	if overview, ok := q.overviewPlan(worktree, false); ok {
+		return e.overviewSearch(ctx, worktree, overview, kind, lang, limit)
 	}
-	inList := strings.Join(ph, ",")
-	args := append([]any{worktree}, vals...)
-	args = append(args, vals...)
-	// No LIMIT: the tier comes from the path in Go, so a row cap taken before
-	// ranking could drop a product match for tests that sort earlier by path.
-	rows, err := e.st.DB.QueryContext(ctx, `
-SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line, n.signature
-  FROM nodes n
-  JOIN files f ON f.id = n.file_id
- WHERE f.worktree = ?
-   AND (n.name IN (`+inList+`) OR n.qualified_name IN (`+inList+`))
- ORDER BY f.path, n.start_line`, args...)
+	if len(hints.Names) == 0 {
+		return e.conceptSearch(ctx, worktree, q, kind, lang, limit)
+	}
+	anchors, err := e.lookup(ctx, worktree, nameLookup{names: hints.Names, suffixes: true, kind: kind, lang: lang}, limit)
 	if err != nil {
 		return nil, err
 	}
-	// A read-only query: rows.Err below reports any read failure, and Close only
-	// releases the statement.
-	defer func() { _ = rows.Close() }()
-	var out []SearchResult
-	for rows.Next() {
-		var r SearchResult
-		if err := rows.Scan(&r.NodeID, &r.Name, &r.QualifiedName, &r.Kind,
-			&r.Language, &r.Path, &r.Line, &r.Signature); err != nil {
-			return nil, err
+	anchors = hints.anchors(anchors)
+	for i, h := range anchors {
+		if q.intent.priority(h) != 0 {
+			anchors[i].origin = rankedMatch
 		}
-		out = append(out, r)
 	}
-	if err := rows.Err(); err != nil {
+	ranked, err := e.conceptSearch(ctx, worktree, q, kind, lang, limit)
+	if err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(out, func(a, b SearchResult) int { return ValueTier(a) - ValueTier(b) })
-	return dedupBySymbol(out, limit), nil
+	hits := q.intent.order(append(anchors, ranked...), nil)
+	return dedupBySymbol(hits, limit*3), nil
 }
 
 // mergeHybrid fuses the lexical and vector tiers with a reserved tail. Lexical
@@ -290,20 +250,19 @@ SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line,
 // tiers folds while distinct same-named symbols survive. With no vector candidates
 // this degrades to a plain lexical dedup.
 func mergeHybrid(lex, vec []SearchResult, limit int) []SearchResult {
-	lex = reorderByValue(lex, nil)
-	vec = reorderByValue(vec, nil)
 	if len(vec) == 0 {
 		return dedupBySymbol(lex, limit)
 	}
 	lexCap := limit - limit*vecReserveNum/vecReserveDen
-	seen := make(map[string]bool, limit)
-	out := make([]SearchResult, 0, limit)
+	capacity := min(limit, len(lex)+len(vec))
+	seen := make(map[string]bool, capacity)
+	out := make([]SearchResult, 0, capacity)
 	push := func(rs []SearchResult, cap int) {
 		for _, r := range rs {
 			if len(out) >= cap {
 				return
 			}
-			k := symbolKey(r)
+			k := navigationKey(r)
 			if seen[k] {
 				continue
 			}
@@ -317,16 +276,9 @@ func mergeHybrid(lex, vec []SearchResult, limit int) []SearchResult {
 	return out
 }
 
-// symbolKey identifies a result by the symbol it points at, not by its bare name.
-// The qualified name (Namespace.Type.Method) distinguishes the genuinely different
-// symbols that share a short name — App.Alpha.Process vs App.Beta.Process, or the
-// 298 distinct ExecuteAsync methods across a large codebase — so a "find all
-// definitions of X" lookup surfaces every one instead of collapsing to a single
-// entry. The path component keeps distinct top-level symbols apart when the
-// language gives no qualifier (qualified name == bare name); overloads within one
-// type (same qualified name, same file) still fold to one navigable target. Keys
-// are case-sensitive, like the names: Python's Grid.cell method and Grid.Cell
-// class are two symbols.
+// symbolKey groups logical declarations for overviews and body selection.
+// Group qualified signatures and bodies even when they live in separate
+// files. Keep bare names local to their file. All spellings preserve case.
 func symbolKey(r SearchResult) string {
 	// A container (namespace) is one logical scope re-declared once per file. Its
 	// QualifiedName == Name, so it would otherwise fall to the path-keyed branch
@@ -341,25 +293,65 @@ func symbolKey(r SearchResult) string {
 	return "n\x00" + r.Name + "\x00" + r.Path
 }
 
-// dedupBySymbol collapses results that point at the same symbol (see symbolKey),
+// A parser's qualified name can omit the crate or package. Navigation
+// keeps separate files distinct, even for the same receiver and method.
+func navigationKey(r SearchResult) string {
+	if !containerKinds[r.Kind] && r.QualifiedName != "" && r.QualifiedName != r.Name {
+		return "q\x00" + r.QualifiedName + "\x00" + r.Path
+	}
+	return symbolKey(r)
+}
+
+// dedupBySymbol collapses results that point at the same navigable definition,
 // keeping the first (best-ranked) occurrence, and truncates to limit. This folds
 // the same node reappearing across FTS passes and true overloads within a type,
 // while preserving the distinct same-named symbols that a bare-name dedup would
 // have hidden.
 func dedupBySymbol(in []SearchResult, limit int) []SearchResult {
+	return navigationPage(in, limit, conceptQuery{})
+}
+
+// In a question there may be many platform versions of a method. Show
+// one alternative before spending the rest of the page on them. Explicit
+// navigation and short pages with no other matches still see every file.
+func navigationPage(in []SearchResult, limit int, q conceptQuery) []SearchResult {
+	limit = min(max(0, limit), len(in))
 	seen := make(map[string]bool, limit)
 	out := make([]SearchResult, 0, limit)
+	families := make(map[string]int)
+	var overflow []SearchResult
+	flush := func() {
+		out = append(out, overflow[:min(len(overflow), limit-len(out))]...)
+		overflow = overflow[:0]
+	}
 	for _, r := range in {
 		if len(out) >= limit {
 			break
 		}
-		k := symbolKey(r)
+		k := navigationKey(r)
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
+		// Preserve the existing priority of tests, generated code and
+		// namespaces relative to a deferred implementation.
+		if q.question && q.intent.priority(r) > 0 {
+			flush()
+			if len(out) == limit {
+				break
+			}
+		} else if q.question && !r.DirectMatch() && r.QualifiedName != "" && r.QualifiedName != r.Name {
+			families[r.QualifiedName]++
+			if families[r.QualifiedName] > 2 {
+				if len(overflow) < limit {
+					overflow = append(overflow, r)
+				}
+				continue
+			}
+		}
 		out = append(out, r)
 	}
+	flush()
 	return out
 }
 
@@ -406,55 +398,4 @@ func (e *Engine) lexicalSearch(ctx context.Context, worktree, query, kind, lang 
 		lists = append(lists, rankedList{weight: trigramWeight, results: triRes})
 	}
 	return fuseResults(lists...), nil
-}
-
-// ftsPass runs one FTS5 MATCH against the named virtual table (a trusted
-// constant — never user input), joining back to nodes/files, scoped to worktree
-// and optional kind/language, ordered by bm25 (most relevant first). bm25 is
-// negative, so ORDER BY score ASC puts the best match first; the sign is flipped
-// on the way out so callers see higher = better.
-func (e *Engine) ftsPass(ctx context.Context, table, match, worktree, kind, lang string, limit int) ([]SearchResult, error) {
-	args := []any{match, worktree}
-	sql := fmt.Sprintf(`
-SELECT n.id, n.name, n.qualified_name, n.kind, f.language, f.path, n.start_line,
-       n.signature,
-       bm25(%[1]s) AS score
-  FROM %[1]s
-  JOIN nodes n ON n.id = %[1]s.node_id
-  JOIN files f ON f.id = n.file_id
- WHERE %[1]s MATCH ? AND f.worktree = ?`, table)
-	if kind != "" {
-		sql += " AND n.kind = ?"
-		args = append(args, kind)
-	}
-	if lang != "" {
-		sql += " AND f.language = ?"
-		args = append(args, lang)
-	}
-	// Equal bm25 scores (e.g. one class split across partial-class files, all
-	// with identical FTS text) would otherwise come back in FTS rowid order —
-	// insertion order, which permutes across reindexes of an unchanged repo.
-	sql += " ORDER BY score ASC, f.path, n.start_line LIMIT ?"
-	args = append(args, limit)
-
-	rows, err := e.st.DB.QueryContext(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []SearchResult
-	for rows.Next() {
-		var r SearchResult
-		var bm float64
-		if err := rows.Scan(&r.NodeID, &r.Name, &r.QualifiedName, &r.Kind,
-			&r.Language, &r.Path, &r.Line, &r.Signature, &bm); err != nil {
-			return nil, err
-		}
-		r.Score = -bm // flip sign so higher = better
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
 }

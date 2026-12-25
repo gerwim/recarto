@@ -52,8 +52,10 @@ func TestParityWithReference(t *testing.T) {
 	if err := json.Unmarshal(b, &fixture); err != nil {
 		t.Fatal(err)
 	}
+	m := Default()
+	m.load()
 	for i, c := range fixture.Cases {
-		if got := tokenIDs(c.Text); !slices.Equal(got, c.IDs) {
+		if got := m.tokenizer.Encode(c.Text, 2048, -1); !slices.Equal(got, c.IDs) {
 			t.Errorf("case %d token IDs differ\n got: %v\nwant: %v", i, got, c.IDs)
 		}
 		got := Default().Embed(c.Text)
@@ -109,12 +111,6 @@ func TestEmbedNormalizedAndDeterministic(t *testing.T) {
 	}
 }
 
-func TestFold(t *testing.T) {
-	if got := Fold("Résumé İ"); got != "resume i" {
-		t.Fatalf("Fold = %q, want %q", got, "resume i")
-	}
-}
-
 func BenchmarkEmbedQuery(b *testing.B) {
 	m := Default()
 	query := "Why do concurrent SQLite writers report SQLITE_BUSY?"
@@ -156,4 +152,108 @@ func cosine(a, b []float32) float64 {
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func TestBufferReusesOnlyTemporaryVectors(t *testing.T) {
+	m := Default()
+	const phrase = "The scheduled worker is retrying confirmation emails."
+	owned := m.Embed(phrase)
+	want := slices.Clone(owned)
+	var buf Buffer
+	var first *float32
+	for _, text := range []string{phrase, "x", "", "Résumé SQL_ERRORS", strings.Repeat("retry ", 3000), phrase} {
+		got := buf.Embed(m, text)
+		if !slices.Equal(got, m.Embed(text)) {
+			t.Fatalf("reused vector disagrees for input of length %d", len(text))
+		}
+		if len(got) == 0 {
+			continue
+		}
+		if first == nil {
+			first = &got[0]
+		} else if first != &got[0] {
+			t.Fatal("buffer did not reuse its vector")
+		}
+	}
+	if v := buf.Embed(nil, phrase); v != nil {
+		t.Error("nil model returned a stale vector")
+	}
+	if !slices.Equal(owned, want) || &owned[0] == first {
+		t.Error("changed a caller-owned vector")
+	}
+}
+
+func TestPrintableASCIINormalization(t *testing.T) {
+	var printable strings.Builder
+	for i := 32; i <= 126; i++ {
+		printable.WriteByte(byte(i))
+	}
+	for _, s := range []string{printable.String(), "A\tB\nC\rD", "A\x00B\x7fC", "Summarize 行", "Résumé", "a\xffb"} {
+		if got, want := normalize(s), normalizeUnicode(s); got != want {
+			t.Errorf("%q normalized to %q, want %q", s, got, want)
+		}
+	}
+}
+
+func TestBestHalfWindowMatchesSequentialEmbed(t *testing.T) {
+	m := Default()
+	query := m.Embed("filter client settings by prefix")
+	vocab := []string{
+		"open", "database", "connection", "pool", "timeout", "retry", "backoff",
+		"validate", "header", "token", "session", "cookie", "refresh", "expire",
+		"filter", "client", "settings", "prefix", "expose", "public", "config",
+		"serialize", "json", "payload", "stream", "flush", "close", "socket",
+	}
+	sequential := func(words []string, half int, q []float32) string {
+		width := 2 * half
+		var buf Buffer
+		var best float64
+		var text string
+		for i := 0; i < len(words); i += half {
+			part := strings.Join(words[i:min(len(words), i+width)], " ")
+			v := buf.Embed(m, part)
+			if s := cosine(q, v); s > best {
+				best = s
+				text = part
+			}
+			if i+width >= len(words) {
+				break
+			}
+		}
+		return text
+	}
+	var buf Buffer
+	for _, n := range []int{0, 1, 7, 10, 11, 20, 21, 25, 30, 85, 512} {
+		words := make([]string, n)
+		for i := range words {
+			words[i] = vocab[i%len(vocab)]
+		}
+		got := buf.BestHalfWindow(m, words, 10, query)
+		want := sequential(words, 10, query)
+		if got != want {
+			t.Fatalf("len=%d: got %q, want %q", n, got, want)
+		}
+	}
+	if got := buf.BestHalfWindow(nil, vocab, 10, query); got != "" {
+		t.Fatalf("nil model: got %q", got)
+	}
+	if got := buf.BestHalfWindow(m, []string{"zzzzunknownword12345"}, 10, query); got != sequential([]string{"zzzzunknownword12345"}, 10, query) {
+		t.Fatalf("unknown word mismatch: %q", got)
+	}
+}
+
+func BenchmarkBestHalfWindow(b *testing.B) {
+	m := Default()
+	query := m.Embed("filter client settings by prefix")
+	base := []string{"open", "database", "connection", "timeout", "retry", "filter", "client", "settings", "prefix", "config"}
+	words := make([]string, 800)
+	for i := range words {
+		words[i] = base[i%len(base)]
+	}
+	var buf Buffer
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = buf.BestHalfWindow(m, words, 10, query)
+	}
 }

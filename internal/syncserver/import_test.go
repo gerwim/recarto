@@ -243,35 +243,35 @@ func TestImportSkipsFeedbackReservedKeyLikeAnyOtherRepo(t *testing.T) {
 	}
 }
 
-// TestImportErrorStatusMapsMaxBytesErrorTo413 pins the fix for a gap where a
+// TestRequestBodyErrorStatusMapsMaxBytesErrorTo413 pins the fix for a gap where a
 // compressed request body over maxImportWireBytes surfaced from
 // http.MaxBytesReader mid-stream (inside fullexport.Read, not just up front
 // in gzipRequestBody) as *http.MaxBytesError, and previously fell through
-// importErrorStatus's default case to 500 instead of the correct 413.
-func TestImportErrorStatusMapsMaxBytesErrorTo413(t *testing.T) {
-	status, _ := importErrorStatus(&http.MaxBytesError{Limit: maxImportWireBytes})
+// requestBodyErrorStatus's default case to 500 instead of the correct 413.
+func TestRequestBodyErrorStatusMapsMaxBytesErrorTo413(t *testing.T) {
+	status, _ := requestBodyErrorStatus(&http.MaxBytesError{Limit: maxImportWireBytes})
 	if status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413 for *http.MaxBytesError", status)
 	}
 
-	status, _ = importErrorStatus(fmt.Errorf("wrapped: %w", &http.MaxBytesError{Limit: maxImportWireBytes}))
+	status, _ = requestBodyErrorStatus(fmt.Errorf("wrapped: %w", &http.MaxBytesError{Limit: maxImportWireBytes}))
 	if status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413 for a wrapped *http.MaxBytesError", status)
 	}
 
-	status, _ = importErrorStatus(errBadRepoKey)
+	status, _ = requestBodyErrorStatus(errBadRepoKey)
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400 for errBadRepoKey", status)
 	}
 
-	status, _ = importErrorStatus(errDecompressedTooLarge)
+	status, _ = requestBodyErrorStatus(errDecompressedTooLarge)
 	if status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413 for errDecompressedTooLarge", status)
 	}
 
-	status, _ = importErrorStatus(errors.New("some unexpected failure"))
-	if status != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500 for an unrecognized error", status)
+	status, _ = requestBodyErrorStatus(errors.New("some unexpected failure"))
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a rejected request body", status)
 	}
 }
 
@@ -354,5 +354,64 @@ func TestImportBypassesSecretFilter(t *testing.T) {
 	}
 	if ir.TotalAccepted != 1 {
 		t.Fatalf("import response = %+v, want TotalAccepted=1", ir)
+	}
+}
+
+func TestImportRejectsMalformedTailBeforeApplyingAnyPage(t *testing.T) {
+	const first = `{"repo_key":"project","record":{"id":"m1","kind":"learning","body":"Observe commit order","updated_at":1}}`
+	for name, tail := range map[string]string{
+		"invalid id":         `{"repo_key":"second","record":{"id":"  ","deleted":true}}`,
+		"bad repo":           `{"repo_key":"../other","record":{"id":"m2","kind":"learning"}}`,
+		"unsupported status": `{"repo_key":"second","record":{"id":"m2","kind":"learning","status":"missing"}}`,
+		"truncated":          `{"repo_key":"second","record":`,
+		"wrong type":         `{"repo_key":5}`,
+		"bad vote":           `{"repo_key":"second","record":{"id":"m2","kind":"learning","votes":[{"session_id":"s","verdict":"other"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, rs := changeServer(t)
+			archive := strings.Repeat(first+"\n", 520) + tail + "\n"
+			r := httptest.NewRequest(http.MethodPost, "/v1/import", strings.NewReader(archive))
+			w := httptest.NewRecorder()
+			s.handleImport(w, r)
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("status: %d, want 400: %.100s", w.Code, w.Body.String())
+			}
+			checkEmptyPage(t, rs)
+		})
+	}
+}
+
+func TestImportSpansPagesAndRevisitsAProject(t *testing.T) {
+	s, rs := changeServer(t)
+	var entries []syncwire.ExportEntry
+	for i := range 505 {
+		entries = append(entries, syncwire.ExportEntry{RepoKey: "project", Record: syncwire.Record{ID: fmt.Sprint("gone", i), Deleted: true, UpdatedAt: 100}})
+	}
+	entries = append(entries, syncwire.ExportEntry{RepoKey: "other", Record: syncwire.Record{ID: "last", Kind: "decision", Body: "Also sent to another project"}})
+	entries = append(entries, entries[0])
+	data := importArchive(t, entries)
+	for _, want := range []int{506, 0} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/import", bytes.NewReader(data))
+		req.Header.Set("Content-Encoding", "gzip")
+		w := httptest.NewRecorder()
+		s.handleImport(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status: %d: %s", w.Code, w.Body.String())
+		}
+		var resp syncwire.ImportResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.TotalEntries != 507 || resp.TotalAccepted != want || len(resp.Repos) != 2 || resp.Repos["project"].Entries != 506 ||
+			resp.Repos["project"].Accepted != max(0, want-1) || resp.Repos["other"].Accepted != min(want, 1) {
+			t.Fatalf("invalid stats: %+v", resp)
+		}
+	}
+	page, err := rs.readChanges(t.Context(), 0, 600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Records) != 505 || page.Cursor != 505 {
+		t.Fatalf("stats cursor=%d entries=%d", page.Cursor, len(page.Records))
 	}
 }

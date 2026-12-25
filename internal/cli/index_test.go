@@ -3,8 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
-	"os"
-	"path/filepath"
+	"errors"
+	"io"
 	"testing"
 )
 
@@ -16,14 +16,8 @@ func TestIndexForceRebuilds(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	writeIndexFile := func(name, content string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(wt, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeIndexFile("a.go", "package p\n\nfunc A() {\n\tB()\n}\n")
-	writeIndexFile("b.go", "package p\n\nfunc B() {}\n")
+	writeRepoFile(t, wt, "a.go", "package p\n\nfunc A() {\n\tB()\n}\n")
+	writeRepoFile(t, wt, "b.go", "package p\n\nfunc B() {}\n")
 
 	resolved := func() int {
 		t.Helper()
@@ -67,14 +61,52 @@ func TestIndexReportsCounts(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	if err := os.WriteFile(filepath.Join(wt, "a.go"), []byte("package p\nfunc A(){}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeRepoFile(t, wt, "a.go", "package p\nfunc A(){}")
 	var out bytes.Buffer
 	if err := Index(context.Background(), a, &out, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(out.Bytes(), []byte("indexed")) {
+	if !bytes.Contains(out.Bytes(), []byte("indexed 1 files, 1 symbols")) {
 		t.Errorf("output = %q, want an 'indexed' summary", out.String())
+	}
+}
+
+func TestIndexReturnsOutputError(t *testing.T) {
+	a := newTestApp(t, "main")
+	a.Git.Worktree = t.TempDir()
+	writeRepoFile(t, a.Git.Worktree, "a.go", "package p\nfunc A(){}")
+	reader, writer := io.Pipe()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Index(t.Context(), a, writer, nil); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("index to closed pipe returned %v, want io.ErrClosedPipe", err)
+	}
+}
+
+func TestIndexHelpAndBadFlagsDoNotIndex(t *testing.T) {
+	a := newTestApp(t, "main")
+	wt := t.TempDir()
+	a.Git.Worktree = wt
+	writeRepoFile(t, wt, "a.go", "package p\nfunc A(){}\n")
+
+	var out bytes.Buffer
+	if err := Index(t.Context(), a, &out, []string{"--help"}); err != nil {
+		t.Fatalf("Index --help error: %v", err)
+	}
+	if !bytes.Contains(out.Bytes(), []byte("force")) {
+		t.Errorf("Index --help output = %q, want --force documented", out.String())
+	}
+	for _, bad := range [][]string{{"--bogus"}, {"extra"}} {
+		if err := Index(t.Context(), a, io.Discard, bad); err == nil {
+			t.Errorf("Index(%v) succeeded, want error", bad)
+		}
+	}
+	var files int
+	if err := a.Store.DB.QueryRow(`SELECT COUNT(*) FROM files WHERE worktree=?`, wt).Scan(&files); err != nil {
+		t.Fatal(err)
+	}
+	if files != 0 {
+		t.Fatalf("Index --help / bad flags indexed %d files, want 0", files)
 	}
 }

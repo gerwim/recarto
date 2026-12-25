@@ -96,7 +96,7 @@ func (b *barrierSource) Read(string) ([]byte, error) {
 }
 
 func TestReconcileParsesFilesConcurrently(t *testing.T) {
-	if runtime.NumCPU() < 2 {
+	if min(runtime.NumCPU(), runtime.GOMAXPROCS(0)) < 2 {
 		t.Skip("needs >= 2 CPUs to observe concurrency")
 	}
 	e := newTestEngine(t)
@@ -111,5 +111,49 @@ func TestReconcileParsesFilesConcurrently(t *testing.T) {
 	}
 	if got := countRows(t, e, "files", "/wt"); got != 4 {
 		t.Errorf("files = %d, want 4", got)
+	}
+}
+
+func TestReconcileManyTouchesWithSmallGraphChange(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	wt := t.TempDir()
+	src := memSource{files: map[string]string{
+		"stable.go": "package p\nfunc Stable(){ Keep() }\nfunc Keep(){}",
+		"client.go": "package p\nfunc Client(){ Old(); New(); Gone() }",
+		"edit.go":   "package p\nfunc Old(){}",
+		"delete.go": "package p\nfunc Gone(){}",
+	}}
+	for i := range maxIncrementalDirty + 1 {
+		src.files[fmt.Sprintf("touch%d.go", i)] = "package p"
+	}
+	if err := e.Reconcile(ctx, wt, src); err != nil {
+		t.Fatal(err)
+	}
+	// A full resolve clears all candidates, including this unrelated one.
+	// Force every hash to be rechecked as after a fresh checkout.
+	_, err := e.st.DB.Exec(`UPDATE files SET mtime=0;
+	    CREATE TRIGGER stable BEFORE DELETE ON edge_candidates
+	    WHEN old.edge_id IN (SELECT id FROM edges WHERE dst_name='Keep')
+	    BEGIN SELECT RAISE(ABORT,'rewriting a stable candidate'); END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := e.st.DB.QueryRow(`SELECT COUNT(*) FROM edge_candidates c
+	    JOIN edges e ON e.id=c.edge_id WHERE e.dst_name='Keep'`).Scan(&count); err != nil || count == 0 {
+		t.Fatalf("missing stable candidate: %d (%v)", count, err)
+	}
+	delete(src.files, "delete.go")
+	src.files["edit.go"] = "package p\nfunc New(){}"
+	if err := e.Reconcile(ctx, wt, src); err != nil {
+		t.Fatal(err)
+	}
+	full := newTestEngine(t)
+	if err := full.Reconcile(ctx, wt, src); err != nil {
+		t.Fatal(err)
+	}
+	if resolveSignature(t, e, wt) != resolveSignature(t, full, wt) {
+		t.Fatal("incremental resolution missed a rename or removal")
 	}
 }

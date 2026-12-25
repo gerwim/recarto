@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -189,5 +190,127 @@ func TestReferencesWordBoundaryPrecision(t *testing.T) {
 		if r.Path == "README.md" && r.Kind == "text" && r.Line == 2 {
 			t.Errorf("text hit at README.md:2 (TargetFactory line) — word-boundary regex must not match: %+v", r)
 		}
+	}
+}
+
+func TestReferencesCountEveryLineUpToLimit(t *testing.T) {
+	e, wt, ctx := newTestEngine(t), t.TempDir(), context.Background()
+	writeFile(t, wt, "notes.md", strings.Repeat("use Réviser and Target\n", 17)+"RéviserPlus\n")
+	for _, limit := range []int{9, 10, 16, 17, 50} {
+		got, meta, err := e.References(ctx, wt, "Target", limit)
+		if err != nil || len(got) != min(17, limit) || meta.Truncated != (limit < 17) {
+			t.Errorf("limit=%d: %d refs %+v %v", limit, len(got), meta, err)
+		}
+		got, meta, err = e.TextReferences(ctx, wt, "Réviser", limit, true)
+		if err != nil || len(got) != min(17, limit) || meta.Truncated != (limit < 17) {
+			t.Errorf("text limit=%d: %d refs %+v %v", limit, len(got), meta, err)
+		}
+	}
+}
+
+func TestReferencesExcludeDeclarationsAndOtherTargets(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"api.go": []byte(`package api
+type Cache struct{}
+func (c Cache) Open() {}
+type File struct{}
+func (f File) Open() {}
+func read(f File) { f.Open() }
+func run(c Cache) { c.Open() }
+`),
+	})
+	refs, meta, err := e.References(t.Context(), wt, "Cache.Open", 1)
+	if err != nil || !meta.Resolved || meta.Truncated || len(refs) != 1 || refs[0].From != "run" || refs[0].Match != "resolved" {
+		t.Errorf("only one use of Cache.Open: %+v %+v %v", refs, meta, err)
+	}
+	refs, meta, err = e.References(t.Context(), wt, "Open", 2)
+	if err != nil || !meta.Resolved || meta.Truncated || len(refs) != 2 || refs[0].From != "read" || refs[1].From != "run" {
+		t.Errorf("both uses of Open: %+v %+v %v", refs, meta, err)
+	}
+}
+
+func TestReferencesKeepRealUsesOnDeclarationLines(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"api.go": []byte(`package api
+func Loop(n int) { if n > 0 { Loop(n-1) } }
+func Mention() {} // Mention is used by a plugin.
+func Absent() {}
+`),
+	})
+	for _, tc := range []struct {
+		name, kind string
+		line       int
+	}{
+		{"Loop", "calls", 2},
+		{"Mention", "text", 3},
+		{"Absent", "", 0},
+	} {
+		refs, meta, err := e.References(t.Context(), wt, tc.name, 1)
+		want := 1
+		if tc.line == 0 {
+			want = 0
+		}
+		if err != nil || !meta.Resolved || meta.Truncated || len(refs) != want || (want > 0 && (refs[0].Kind != tc.kind || refs[0].Line != tc.line)) {
+			t.Errorf("%s: %+v %+v %v", tc.name, refs, meta, err)
+		}
+	}
+	// The definition moved away. An indexed location must never suppress
+	// a live mention in the replacement file.
+	writeFile(t, wt, "api.go", "package api\n\n\n// Absent is now part of the driver.\n")
+	refs, meta, err := e.References(t.Context(), wt, "Absent", 1)
+	if err != nil || meta.Truncated || len(refs) != 1 || refs[0].Kind != "text" || refs[0].From != "" || refs[0].Line != 4 {
+		t.Errorf("live mention: %+v %+v %v", refs, meta, err)
+	}
+}
+
+func TestReferencesPagePastDeclarations(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"a.go": []byte("package a\ntype A struct{}\nfunc (A) Get(){}\ntype B struct{}\nfunc (B) Get(){}\n"),
+	})
+	writeFile(t, wt, "z.md", "Get is called from a plugin\n")
+	check := func(refs []Reference, meta ReferencesMeta, err error) {
+		t.Helper()
+		if err != nil || meta.Truncated || len(refs) != 1 || refs[0].Kind != "text" || refs[0].Path != "z.md" {
+			t.Errorf("want only documentation: %+v %+v %v", refs, meta, err)
+		}
+	}
+	check(e.References(t.Context(), wt, "Get", 1))
+	check(e.TextReferences(t.Context(), wt, "Get", 1, false))
+}
+
+func TestReferenceWordBoundaries(t *testing.T) {
+	const text = "éUse Use界 Use\u0301 ²Use Use_ _Use é$ Use.Use!"
+	first := strings.Index(text, "Use.Use")
+	for skip, want := range []int{first, first + 4, -1} {
+		start, end, ok := wordIndex([]byte(text), []byte("Use"), skip)
+		if ok != (want >= 0) || (ok && (start != want || end != want+3)) {
+			t.Errorf("skip=%d got %d-%d %v, want %d", skip, start, end, ok, want)
+		}
+	}
+}
+
+func TestReferencesPreferResolvedUses(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"z.go": []byte("package api\nfunc Target(){}\nfunc Caller(){ Target() }\n"),
+	})
+	indexInto(t, e, wt, "a.go", "package api\nfunc Unknown(){ Target() }\n")
+	refs, meta, err := e.References(t.Context(), wt, "Target", 1)
+	if err != nil || !meta.Truncated || len(refs) != 1 || refs[0].From != "Caller" || refs[0].Match != "resolved" {
+		t.Errorf("first result: %+v %+v %v", refs, meta, err)
+	}
+}
+
+func TestMultilineCallIsNotRepeatedAsText(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{"runner.go": []byte(`package main
+type Client struct{}
+func (c Client) Flush() {}
+func Run(c Client) {
+    c.
+        Flush()
+}
+`)})
+	got, meta, err := e.References(t.Context(), wt, "Client.Flush", 10)
+	if err != nil || len(got) != 1 || got[0].Kind != "calls" || got[0].Line != 6 || got[0].From != "Run" || !meta.Resolved {
+		t.Fatalf("multiline use: %+v %+v %v", got, meta, err)
 	}
 }

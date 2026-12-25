@@ -58,8 +58,8 @@ func TestServerInstructionsNameOnlyRegisteredTools(t *testing.T) {
 			a.Features = tc.f
 			cs := connect(t, a)
 			instr := cs.InitializeResult().Instructions
-			if len(instr) > 1000 {
-				t.Errorf("instructions are %d characters, want at most 1000", len(instr))
+			if len(instr) > 300 {
+				t.Errorf("instructions are %d characters, want at most 300", len(instr))
 			}
 			tools := listTools(t, a)
 			named := toolNamed.FindAllStringIndex(instr, -1)

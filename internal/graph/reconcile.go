@@ -2,7 +2,6 @@ package graph
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"io/fs"
 	"path/filepath"
@@ -27,6 +26,20 @@ const indexBatchSize = 128
 // it periodically keeps peak on-disk size in check.
 const checkpointEvery = 2000
 
+type indexWrite uint8
+
+const (
+	// Unchanged files may need more than one independent backfill.
+	replaceGraph     indexWrite = 0
+	refreshSource    indexWrite = 1  // backfill the file index, no syntax tree needed
+	refreshSearch    indexWrite = 2  // declaration documents and body forms
+	refreshModules   indexWrite = 4  // relative imports and exports
+	refreshReceivers indexWrite = 8  // ownership of separate implementation blocks
+	refreshGoMethods indexWrite = 16 // Go package, receiver scopes and results
+	refreshWebBases  indexWrite = 32 // script type exports and qualified bases
+	refreshDerived              = refreshSearch | refreshModules | refreshReceivers | refreshGoMethods | refreshWebBases
+)
+
 // parsedFile is a file whose graph has been fully built (in a parse worker) and
 // is awaiting its batched write. The built rows (graph) carry everything the
 // writer needs, alongside the files-row metadata; the source bytes are not
@@ -35,17 +48,17 @@ type parsedFile struct {
 	path        string
 	lang        string
 	graph       fileGraph
+	write       indexWrite
+	refresh     documentRefresh
 	hash        string
 	anchorHash  string
 	mtime, size int64
+	stat        sourceStat
 	readFrom    int64 // when Read of the version began, Unix ns
 	readTo      int64 // when it returned, Unix ns
 	listed      listedVersion
 }
 
-// Reconcile makes the worktree's graph match src: it (re)indexes new and changed
-// files (mtime/size pre-check, then content-hash confirm), deletes removed files,
-// and resolves name references. Unchanged files are skipped cheaply.
 // graphTokenKey prefixes the meta key holding a worktree's freshness token.
 const graphTokenKey = "graph_token:"
 
@@ -81,11 +94,11 @@ func (e *Engine) markBeforeWrites(ctx context.Context, worktree string, writes, 
 }
 
 // resolvePending reports whether worktree has an interrupted reconcile to finish.
-func (e *Engine) resolvePending(ctx context.Context, worktree string) bool {
-	var v string
-	_ = e.st.DB.QueryRowContext(ctx,
-		`SELECT value FROM meta WHERE key=?`, resolvePendingKey(worktree)).Scan(&v)
-	return v != ""
+func (e *Engine) resolvePending(ctx context.Context, worktree string) (bool, error) {
+	var pending bool
+	err := e.st.DB.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM meta WHERE key=? AND value <> '')`, resolvePendingKey(worktree)).Scan(&pending)
+	return pending, err
 }
 
 func (e *Engine) setResolvePending(ctx context.Context, worktree string) error {
@@ -98,7 +111,16 @@ func (e *Engine) setResolvePending(ctx context.Context, worktree string) error {
 }
 
 func (e *Engine) clearResolvePending(ctx context.Context, worktree string) error {
-	return e.st.WriteTx(ctx, func(c store.Conn) error {
+	return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
+		// A hook or a deferred pass can replace the graph without
+		// publishing a Git token. An undo can then restore the exact
+		// previous clean token. Retire that token atomically with the
+		// marker. A distinct revision keeps the resolved graph available
+		// to code maps without reusing an older architecture cache.
+		if _, err := c.ExecContext(ctx, `UPDATE meta SET value=? WHERE key=? AND value<>''`,
+			"changed:"+ids.New(), graphTokenKey+worktree); err != nil {
+			return err
+		}
 		_, err := c.ExecContext(ctx,
 			`DELETE FROM meta WHERE key=?`, resolvePendingKey(worktree))
 		return err
@@ -107,22 +129,26 @@ func (e *Engine) clearResolvePending(ctx context.Context, worktree string) error
 
 // indexedFile is a file's stored content hash and stat.
 type indexedFile struct {
-	hash        string
-	mtime, size int64
+	refreshTerms  termRefresh
+	missingSource bool
+	reparse       parserRefresh
+	hash          string
+	mtime, size   int64
+	stat          sourceStat
 }
 
 // indexedFiles returns worktree's indexed files by path.
 func (e *Engine) indexedFiles(ctx context.Context, worktree string) (map[string]indexedFile, error) {
 	have := map[string]indexedFile{}
 	rows, err := e.st.DB.QueryContext(ctx,
-		`SELECT path, content_hash, mtime, size FROM files WHERE worktree=?`, worktree)
+		`SELECT path, content_hash, mtime, size, inode, ctime_ns, refresh_terms, reparse,source_rowid IS NULL FROM files WHERE worktree=?`, worktree)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var p string
 		var r indexedFile
-		if err := rows.Scan(&p, &r.hash, &r.mtime, &r.size); err != nil {
+		if err := rows.Scan(&p, &r.hash, &r.mtime, &r.size, &r.stat.inode, &r.stat.ctime, &r.refreshTerms, &r.reparse, &r.missingSource); err != nil {
 			return nil, errors.Join(err, rows.Close())
 		}
 		have[p] = r
@@ -133,21 +159,31 @@ func (e *Engine) indexedFiles(ctx context.Context, worktree string) (map[string]
 	return have, nil
 }
 
-// worklistOf splits entries into the files that may have changed since they
-// were indexed, and returns the listed paths. A file with a pending edit is
-// read even when its stat matches: the edit may have kept its size and its
-// mtime to the millisecond.
-func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[string][]pendingEdit) (worklist []FileEntry, seen map[string]bool) {
-	// A cheap mtime/size pre-check: the worklist is reported as the progress
+type indexJob struct {
+	FileEntry
+	verifyOnly bool // a matching hash needs no stat write, migration or edit acknowledgement
+}
+
+// worklistOf returns the files to check and all listed paths. A pending
+// edit or an explicit forced run can reveal a change even when both
+// size and mtime match the last index.
+func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[string][]pendingEdit, force bool) (worklist []indexJob, seen map[string]bool) {
+	// A cheap stat pre-check: the worklist is reported as the progress
 	// total, and reading + hashing happens in pass 2.
 	seen = map[string]bool{}
 	for _, fe := range entries {
-		seen[fe.Path] = true
-		prev, known := have[fe.Path]
-		if known && prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0 {
+		// A conflicted Git path can appear once per stage.
+		// Each file gets one source row and graph per transaction.
+		if seen[fe.Path] {
 			continue
 		}
-		worklist = append(worklist, fe)
+		seen[fe.Path] = true
+		prev, known := have[fe.Path]
+		verifyOnly := known && !prev.missingSource && prev.refreshTerms == 0 && prev.reparse == 0 &&
+			prev.mtime == fe.Mtime && prev.size == fe.Size && prev.stat == fe.stat && len(edits[fe.Path]) == 0
+		if !verifyOnly || force {
+			worklist = append(worklist, indexJob{FileEntry: fe, verifyOnly: verifyOnly})
+		}
 	}
 	return worklist, seen
 }
@@ -219,7 +255,31 @@ func (e *Engine) absentAt(worktree, path string, edits []pendingEdit, listedAt i
 	return listedAt, nil
 }
 
+// changedPaths includes new and modified files and any previously indexed
+// paths that disappeared from the listing.
+func changedPaths(worklist []indexJob, have map[string]indexedFile, seen map[string]bool) []string {
+	paths := make([]string, 0, len(worklist))
+	for _, fe := range worklist {
+		paths = append(paths, fe.Path)
+	}
+	for path := range have {
+		if !seen[path] {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+// Reconcile makes the worktree's graph match src: it (re)indexes new and changed
+// files (mtime/size pre-check, then content-hash confirm), deletes removed files,
+// and resolves name references. Unchanged files are skipped cheaply.
 func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opts ...ReconcileOption) error {
+	return e.reconcile(ctx, worktree, src, nil, opts...)
+}
+
+// publish records a completed locked index. Keep this after every required
+// phase succeeds and before the final checkpoint, including outside Git.
+func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, publish func([]FileEntry) error, opts ...ReconcileOption) error {
 	var o reconcileOptions
 	o.resolve(opts)
 
@@ -227,7 +287,10 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	// indexes are physically missing (aborted bulk load, possibly under an older
 	// binary that wrote no marker), or an explicit WithForce all force the
 	// rebuild-indexes + full-resolve path below even when no file changed.
-	marked := e.resolvePending(ctx, worktree)
+	marked, err := e.resolvePending(ctx, worktree)
+	if err != nil {
+		return err
+	}
 	pending := o.force || marked || e.graphIndexesMissing(ctx)
 
 	listedAt := e.clk.Now().UnixNano()
@@ -244,152 +307,63 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 	if err != nil {
 		return err
 	}
-	worklist, seen := worklistOf(entries, have, edits)
+	// An interrupted run may have been verifying content despite unchanged
+	// file stats. Recheck hashes on recovery before clearing its marker.
+	worklist, seen := worklistOf(entries, have, edits, o.force || marked)
 
-	// The dirty set drives incremental resolve: the paths this reconcile rewrites
-	// (worklist) plus the paths it deletes. A reconcile over an already-indexed
-	// worktree (have non-empty) that touches only a bounded number of files can
-	// re-resolve just the affected edges instead of the whole worktree (see
-	// ResolveIncremental); a first index, or a sweeping change, takes the full path.
-	dirtyPaths := make([]string, 0, len(worklist))
-	for _, fe := range worklist {
-		dirtyPaths = append(dirtyPaths, fe.Path)
-	}
-	deletions := 0
-	for p := range have {
-		if !seen[p] {
-			dirtyPaths = append(dirtyPaths, p)
-			deletions++
+	// Capture names and inheritance once, immediately before the first
+	// write. A migration or checkout can touch many files and change few.
+	// Include deletions and every path the workers have yet to check.
+	dirty := changedPaths(worklist, have, seen)
+	var before dirtyState
+	capture := func(touched []parsedFile) error {
+		if pending || len(have) == 0 {
+			return nil
 		}
-	}
-	// Incremental resolve trusts the store's existing resolution as its baseline;
-	// a pending recovery means that baseline is incomplete (Resolve nulls call
-	// edges before rebuilding them), so recovery always takes the full path.
-	incremental := !pending && len(have) > 0 && len(dirtyPaths) > 0 && len(dirtyPaths) <= maxIncrementalDirty
-	// Pre-edit signals, captured BEFORE the rewrite deletes the old rows: the name
-	// sequences of a dirty file (so a removed/renamed symbol still re-resolves the
-	// edges that pointed at it), the targets of the bases the rewrite re-creates or
-	// unlinks (so a call inherited through one that moves re-resolves too), and its
-	// `extends` edges (so structureChanged can re-scope a changed base's methods or
-	// resolve fully — see ResolveIncremental).
-	var old dirtyState
-	var oldExtends map[string]struct{}
-	if incremental {
+		paths := incrementalPaths(dirty, touched)
+		if len(paths) == 0 {
+			return nil
+		}
 		var err error
-		if old, err = e.captureDirty(ctx, worktree, dirtyPaths); err != nil {
-			return err
-		}
-		if oldExtends, err = e.extendsSigForPaths(ctx, worktree, dirtyPaths); err != nil {
-			return err
-		}
+		before, err = e.captureDirty(ctx, worktree, paths)
+		return err
 	}
 
-	// Pass 2: read + parse worklist files concurrently (tree-sitter parsing is
-	// CPU-bound and embarrassingly parallel), then write the extracted graph in
-	// serialized batches. A worker pool feeds a single writer, since SQLite has one
-	// writer; this keeps every core busy parsing while the lock is held only for
-	// inserts. mutated records whether the graph actually changed (so an unchanged
-	// worktree can skip the expensive Resolve pass).
-	// A fresh index of a large repo bulk-writes ~1M rows. Dropping the secondary
-	// indexes first and rebuilding them once over the finished tables (below, before
-	// Resolve) avoids per-row index maintenance across all those inserts — ~40%
-	// faster writes / ~12% faster first index on graphql-platform. Gated to a true
-	// first index (no rows yet) of a large repo, so incremental reindexes — which
-	// would pay a full rebuild to touch a few files — keep maintaining indexes inline.
 	// Set the pending marker durably BEFORE the first destructive step (the bulk
 	// index drop, or the first batch write inside indexWorklist), so an abort at
 	// any later point is detectable next run. A worklist of only-touched files
 	// that all skip on content hash still pays the marker (it is cleared, without
 	// a resolve, at the end); actual mutation cannot be known before parsing.
-	willMutate := len(worklist) > 0 || deletions > 0
+	willMutate := len(dirty) > 0
 	// A forced run or an index rebuild rewrites the resolution even when no file changed, so it marks too.
 	if err := e.markBeforeWrites(ctx, worktree, willMutate || pending, marked); err != nil {
 		return err
 	}
 
-	// Bulk-load only when the WHOLE store is empty, not just this worktree: the
-	// secondary indexes are shared by every worktree in the per-repo store, so
-	// dropping them during the first index of an ADDITIONAL worktree would make
-	// every other worktree's queries full-scan for the entire run — and the
-	// rebuild would pay for all worktrees' rows, not just this one's. (The ~40%
-	// write win was measured on a truly empty store.)
-	storeEmpty := false
-	if len(have) == 0 {
-		var one int
-		storeEmpty = errors.Is(
-			e.st.DB.QueryRowContext(ctx, `SELECT 1 FROM files LIMIT 1`).Scan(&one),
-			sql.ErrNoRows)
-	}
-	bulkLoad := storeEmpty && len(worklist) > bulkLoadMinFiles
-	if bulkLoad {
-		if err := e.dropGraphSecondaryIndexes(ctx); err != nil {
-			return err
-		}
+	if err := e.prepareBulkLoad(ctx, len(have), len(worklist)); err != nil {
+		return err
 	}
 
 	o.progress.Start(len(worklist))
-	mutated := false
-	if len(worklist) > 0 {
-		wrote, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt,
-			func(path string) (prevHash string, known bool) {
-				r, ok := have[path]
-				return r.hash, ok
-			}, o.progress)
-		if err != nil {
-			return err
-		}
-		mutated = wrote
+	changes, err := e.indexWorklist(ctx, worktree, src, worklist, listedAt, have, o.progress, capture)
+	if err != nil {
+		return err
 	}
 
 	removed, err := e.removeVanished(ctx, worktree, have, seen, listedAt)
 	if err != nil {
 		return err
 	}
-	mutated = mutated || removed
-	// Resolution depends only on the stored nodes/edges. If this reconcile changed
-	// nothing (e.g. the freshness token moved but no source file did), the existing
-	// resolution is still correct — skip the full-worktree re-resolve. A pending
-	// recovery (or WithForce) overrides that: the store's resolution is suspect, so
-	// resolve even with an empty worklist.
-	if mutated || pending {
-		// Ensure the secondary indexes exist before resolving (Resolve keys on
-		// idx_nodes_name / idx_type_bindings_file_name / ...). After a bulk first
-		// index this rebuilds, in one pass each, the indexes dropped above; otherwise
-		// it is a cheap IF NOT EXISTS no-op that also self-heals a store left without
-		// them by a crash between the drop and this rebuild.
-		if err := e.createGraphSecondaryIndexes(ctx); err != nil {
-			return err
+	changes.graph = changes.graph || removed
+	for _, path := range dirty {
+		if have[path].reparse == pythonOrderRefresh {
+			changes.pythonOrder = true
+			break
 		}
-		// Incremental resolve is exact while a dirty file's interface/base structure
-		// is unchanged (ResolveIncremental); a changed non-Python `extends` edge
-		// re-scopes the dispatch through that class by its methods (structureChanged's
-		// derived), and a changed Python base or a Python module others name resolves
-		// fully.
-		useIncremental := incremental
-		var derived []string
-		if useIncremental {
-			newExtends, err := e.extendsSigForPaths(ctx, worktree, dirtyPaths)
-			if err != nil {
-				return err
-			}
-			full, d, err := e.structureChanged(ctx, worktree, oldExtends, newExtends)
-			if err != nil {
-				return err
-			}
-			useIncremental, derived = !full, d
-		}
-		if useIncremental {
-			// The incremental path has no sub-phases of its own; announce the base
-			// "resolving references" label so observers (progress bar, MCP freshness
-			// hint, the crash-safety cancel hook) still see the resolve stage begin.
-			// A full Resolve emits the base label (and its sub-phases) itself.
-			o.progress.Phase("resolving references")
-			if err := e.ResolveIncremental(ctx, worktree, dirtyPaths, old, derived); err != nil {
-				return err
-			}
-		} else if err := e.Resolve(ctx, worktree, o.progress); err != nil {
-			return err
-		}
+	}
+	resolved, err := e.resolveReconciled(ctx, worktree, changes, before, pending, o.progress)
+	if err != nil {
+		return err
 	}
 	// Every committed write is now resolved (or nothing was written at all):
 	// drop the pending marker. Clearing any earlier would reopen the crash
@@ -399,32 +373,94 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 			return err
 		}
 	}
+	refreshed, err := e.refreshSemantic(ctx, worktree, o.progress)
+	if err != nil {
+		return err
+	}
 	// Semantic tier (no-op unless an embedder is set): bring the vector index up
 	// to date. Best-effort — a model error must not fail reconciliation, since
 	// the lexical graph is already written and fully usable on its own.
 	if e.emb != nil {
 		_ = e.embedWorktree(ctx, worktree)
 	}
+	if publish != nil {
+		if err := publish(entries); err != nil {
+			return err
+		}
+	}
 	// Flush the WAL once per mutating reconcile. The resolve phase writes the
 	// most bytes of the whole run (edge updates, candidates, index rebuilds) and
 	// lands AFTER the last in-loop checkpoint; without this, every completed
 	// index leaves all of that in the WAL. Best-effort: TRUNCATE yields to
 	// concurrent readers, and the Stop hook retries at the next idle boundary.
-	if mutated || pending {
+	if resolved || refreshed || publish != nil {
 		_ = e.st.Checkpoint(ctx)
 	}
 	o.progress.Done()
 	return nil
 }
 
+// resolveReconciled reports whether the graph needed a resolution pass.
+// Keep the durable pending marker until all such passes have succeeded.
+func (e *Engine) resolveReconciled(ctx context.Context, worktree string, changes indexChanges, before dirtyState, pending bool, progress Progress) (bool, error) {
+	// Resolution depends only on the stored nodes/edges. If this reconcile changed
+	// nothing (e.g. the freshness token moved but no source file did), the existing
+	// resolution is still correct — skip the full-worktree re-resolve. A pending
+	// recovery (or WithForce) overrides that: the store's resolution is suspect, so
+	// resolve even with an empty worklist.
+	bindings := changes.modules != 0 || len(changes.exports) > 0 || changes.webBases || changes.goMethods > 0 || changes.rustMethods || changes.pythonOrder
+	if !changes.graph && !bindings && !pending {
+		return false, nil
+	}
+	// Ensure the secondary indexes exist before resolving (Resolve keys on
+	// idx_nodes_name / idx_type_bindings_file_name / ...). After a bulk first
+	// index this rebuilds, in one pass each, the indexes dropped above; otherwise
+	// it is a cheap IF NOT EXISTS no-op that also self-heals a store left without
+	// them by a crash between the drop and this rebuild.
+	if err := e.createGraphSecondaryIndexes(ctx); err != nil {
+		return false, err
+	}
+	if changes.graph || pending {
+		if err := e.resolveChanges(ctx, worktree, before, progress); err != nil {
+			return false, err
+		}
+	}
+	// If an upgrade coincides with an edit, its metadata may
+	// affect calls outside the dirty files' resolution scope.
+	if bindings && !pending && (!changes.graph || len(before.paths) > 0) {
+		progress.Phase("resolving module calls")
+		if err := e.resolveModuleRefresh(ctx, worktree, changes); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+type indexChanges struct {
+	graph       bool           // replaced or removed a file graph
+	goMethods   int            // refreshed Go file count
+	rustMethods bool           // refreshed Rust impl ownership
+	pythonOrder bool           // revisit calls through multiple Python bases
+	webBases    bool           // updated existing script base clauses
+	modules     moduleFamilies // added metadata to existing call sites
+	exports     []string       // module keys with an export-only refresh
+}
+
 // indexWorklist reads, parses, and writes every file in worklist, parsing in a
-// worker pool and writing from a single goroutine in batched transactions. It
-// reports one progress tick per file and returns whether any file was actually
-// (re)written (a worklist entry whose content turned out identical writes
-// nothing). prevHash looks up a path's last-indexed content hash for the cheap
-// "mtime moved but bytes unchanged" skip.
+// worker pool and writing from a single goroutine in batched transactions.
+// Report changes to the graph separately from stat and search-only updates.
+// Only graph changes need reference resolution.
 func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
-	worklist []FileEntry, listedAt int64, prevHash func(path string) (string, bool), prog Progress) (bool, error) {
+	worklist []indexJob, listedAt int64, have map[string]indexedFile, prog Progress, capture func([]parsedFile) error) (indexChanges, error) {
+	if len(worklist) == 0 {
+		return indexChanges{}, capture(nil) // deletions only
+	}
+
+	read, done, err := openWorklistReader(src)
+	if err != nil {
+		return indexChanges{}, err
+	}
+	defer done() // results is drained after the last worker exits
 
 	// outcome is a worker's result for one file: a parsed graph to write, a skip
 	// (content unchanged / unparseable), or an error.
@@ -434,24 +470,41 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		touch bool
 		err   error
 	}
-	readParse := func(fe FileEntry) outcome {
+	readParse := func(job indexJob) outcome {
+		fe := job.FileEntry
 		from := e.clk.Now().UnixNano()
-		content, err := src.Read(fe.Path)
+		content, err := read(fe.Path)
 		to := e.clk.Now().UnixNano()
 		if err != nil {
 			return outcome{err: err}
 		}
-		listed := listedOf(fe, listedAt, len(content))
 		hash := sha256hex(content)
-		if prev, known := prevHash(fe.Path); known && prev == hash {
+		prev := have[fe.Path]
+		unchanged := prev.hash == hash
+		if unchanged && job.verifyOnly {
+			return outcome{skip: true}
+		}
+		listed := listedOf(fe, listedAt, len(content))
+		touch := func() outcome {
 			// Content identical (the mtime moved, or a pending record forced the
 			// read): refresh the stored stat so the next reconcile's cheap
 			// pre-check skips it instead of re-hashing it (and counting it as
 			// dirty), and take in the records of the edits this version includes.
-			return outcome{skip: true, touch: true, pf: parsedFile{
-				path: fe.Path, hash: hash, mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
+			pf := parsedFile{
+				path: fe.Path, hash: hash, mtime: fe.Mtime, size: fe.Size, stat: fe.stat, readFrom: from, readTo: to,
 				listed: listed,
-			}}
+			}
+			if prev.missingSource {
+				pf.write = refreshSource
+				pf.graph.source = sourceTags(fe.Path, content)
+				return outcome{pf: pf}
+			}
+			return outcome{skip: true, touch: true, pf: pf}
+		}
+		refresh := unchanged && prev.refreshTerms.required(fe.Path, content)
+		reparse := unchanged && prev.reparse.needsParse(fe.Path, content)
+		if unchanged && !refresh && !reparse {
+			return touch()
 		}
 		lang, ok := parse.LangForExt(fe.Path)
 		if !ok {
@@ -461,20 +514,62 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		if err != nil {
 			return outcome{err: err}
 		}
+		// An older pending grammar upgrade may also supply module data.
+		goMethods := reparse && lang == "go" && (prev.reparse == goMethodRefresh || prev.reparse == moduleRefresh)
+		modules := reparse && prev.reparse != goMethodRefresh && prev.reparse != webBaseRefresh &&
+			(prev.reparse != reexportRefresh || parse.MayReexport(content)) &&
+			(lang == "go" || lang == "python" || len(moduleSpecifiers(fe.Path)) != 0)
+		webBases := reparse && res.HasWebBases()
+		receivers := reparse && prev.reparse == receiverRefresh && lang == "rust"
+		if reparse && prev.reparse.affects(res, content) {
+			unchanged = false
+		} else if unchanged && !refresh && !modules && !receivers && !goMethods && !webBases {
+			return touch()
+		}
 		// Build the full graph here, in the parse worker, so the serial writer only
 		// binds and inserts (graph construction is otherwise the writer's CPU floor).
-		return outcome{pf: parsedFile{
-			path: fe.Path, lang: lang, graph: buildFileGraph(content, res),
-			hash: hash, anchorHash: NormalizedFileHash(content), mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
+		g, err := buildFileGraph(fe.Path, content, res)
+		if err != nil {
+			return outcome{err: err}
+		}
+		pf := parsedFile{
+			path: fe.Path, lang: res.Language, graph: g,
+			hash: hash, anchorHash: anchorHashFor(content, hash), mtime: fe.Mtime, size: fe.Size, stat: fe.stat, readFrom: from, readTo: to,
 			listed: listed,
-		}}
+		}
+		if unchanged {
+			if modules {
+				pf.write |= refreshModules
+			}
+			if webBases {
+				pf.write |= refreshWebBases
+			}
+			if receivers {
+				pf.write |= refreshReceivers
+			}
+			if goMethods {
+				pf.write |= refreshGoMethods
+			}
+			if refresh || prev.missingSource {
+				pf.write |= refreshSource
+			}
+			if refresh {
+				pf.refresh = prev.refreshTerms.documents(fe.Path, content, res, pf.graph.nodes)
+				if pf.refresh.forms || len(pf.refresh.rows) > 0 {
+					pf.write |= refreshSearch
+				}
+			}
+		}
+		return outcome{pf: pf}
 	}
 
-	nworkers := max(1, min(runtime.NumCPU(), len(worklist)))
+	// Tree-sitter runs in C, outside the Go scheduler. Bound the worker
+	// count by the runtime CPU budget too, including Linux cgroup quotas.
+	nworkers := max(1, min(runtime.GOMAXPROCS(0), runtime.NumCPU(), len(worklist)))
 
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	jobs := make(chan FileEntry)
+	jobs := make(chan indexJob)
 	// The writer drains results into a batch, then stops draining for the ~0.4s it
 	// holds the write lock flushing that batch. With only nworkers of buffer the
 	// pool fills it and stalls for the rest of every flush — on a large first index
@@ -512,32 +607,31 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	// statements reused across the batch) and truncate the WAL periodically.
 	batch := make([]parsedFile, 0, indexBatchSize)
 	sinceCheckpoint := 0
+	var changes indexChanges
+	var touched []parsedFile
 	flush := func() error {
+		if capture != nil {
+			if err := capture(touched); err != nil {
+				return err
+			}
+			capture = nil
+		}
 		if len(batch) == 0 {
 			return nil
 		}
-		now := e.clk.Now().UnixMilli()
-		ats, done, err := e.creditBatch(worktree, batch, now)
-		if err != nil {
-			return err
-		}
-		if err := e.st.WriteTx(ctx, func(c store.Conn) error {
-			st, err := prepareWriteStmts(ctx, c)
-			if err != nil {
-				return err
-			}
-			defer st.Close()
-			for i, pf := range batch {
-				if err := e.writeFileGraph(ctx, c, st, worktree, pf.path, pf.lang,
-					pf.graph, pf.hash, pf.anchorHash, pf.mtime, pf.size, stamp{at: ats[i], seen: msOf(pf.readFrom), now: now}); err != nil {
-					return err
+		err := e.writeIndexBatch(ctx, worktree, batch)
+		if errors.Is(err, errChangedDeclarations) {
+			// A mismatched parser or incomplete old graph needs a regular
+			// reindex. The refresh transaction has already rolled back.
+			for i := range batch {
+				if batch[i].write&refreshDerived != 0 {
+					batch[i].write = replaceGraph
 				}
 			}
-			return nil
-		}); err != nil {
-			return err
+			changes.graph = true
+			err = e.writeIndexBatch(ctx, worktree, batch)
 		}
-		if err := e.removeEdits(worktree, done); err != nil {
+		if err != nil {
 			return err
 		}
 		sinceCheckpoint += len(batch)
@@ -549,9 +643,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		return nil
 	}
 
-	wrote := false
 	var indexErr error
-	var touched []parsedFile
 	for out := range results {
 		if out.err != nil {
 			if indexErr == nil {
@@ -568,7 +660,26 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			continue
 		}
 		batch = append(batch, out.pf)
-		wrote = true
+		if out.pf.write&refreshGoMethods != 0 {
+			changes.goMethods++
+		}
+		if out.pf.write&refreshReceivers != 0 {
+			changes.rustMethods = true
+		}
+		changes.graph = changes.graph || out.pf.write == replaceGraph || changes.goMethods > maxIncrementalDirty
+		if out.pf.write&refreshWebBases != 0 {
+			changes.webBases = true
+			if out.pf.write&refreshModules == 0 && len(out.pf.graph.module.reexports) > 0 {
+				changes.exports = append(changes.exports, out.pf.graph.module.paths...)
+			}
+		}
+		if out.pf.write&refreshModules != 0 {
+			if have[out.pf.path].reparse == reexportRefresh {
+				changes.exports = append(changes.exports, out.pf.graph.module.paths...)
+			} else {
+				changes.modules |= moduleFamily(out.pf.lang)
+			}
+		}
 		if len(batch) >= indexBatchSize {
 			if err := flush(); err != nil {
 				indexErr = err
@@ -580,12 +691,41 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 	if indexErr != nil {
 		for range results { // unblock any in-flight workers so they can exit
 		}
-		return false, indexErr
+		return indexChanges{}, indexErr
 	}
 	if err := flush(); err != nil {
-		return false, err
+		return indexChanges{}, err
 	}
-	return wrote, e.touchFiles(ctx, worktree, touched)
+	return changes, e.touchFiles(ctx, worktree, touched)
+}
+
+// writeIndexBatch applies all parsed graphs in one writer transaction. Only
+// after it commits can the corresponding deferred edits be acknowledged.
+func (e *Engine) writeIndexBatch(ctx context.Context, worktree string, batch []parsedFile) error {
+	now := e.clk.Now().UnixMilli()
+	stamps, done, err := e.creditBatch(worktree, batch, now)
+	if err != nil {
+		return err
+	}
+	var count int64
+	for i := range batch {
+		if batch[i].write == replaceGraph {
+			count += batch[i].graph.internalIDs()
+		} else if batch[i].write&refreshGoMethods != 0 {
+			count += int64(len(batch[i].graph.bindings))
+		}
+	}
+	if err := e.st.WriteTxIndex(ctx, func(c store.Conn) error {
+		st, err := prepareWriteStmts(ctx, c, count)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		return st.writeFiles(ctx, c, worktree, batch, stamps)
+	}); err != nil {
+		return err
+	}
+	return e.removeEdits(worktree, done)
 }
 
 // touchFiles stores the new stat of files whose content is unchanged.
@@ -594,10 +734,14 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 		return nil
 	}
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		stmt, err := c.PrepareContext(ctx,
+			`UPDATE files SET mtime=?, size=?, inode=?, ctime_ns=?, refresh_terms=0, reparse=0 WHERE worktree=? AND path=?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
 		for _, pf := range touched {
-			if _, err := c.ExecContext(ctx,
-				`UPDATE files SET mtime=?, size=? WHERE worktree=? AND path=?`,
-				pf.mtime, pf.size, worktree, pf.path); err != nil {
+			if _, err := stmt.ExecContext(ctx, pf.mtime, pf.size, pf.stat.inode, pf.stat.ctime, worktree, pf.path); err != nil {
 				return err
 			}
 		}
@@ -613,28 +757,28 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 // reconciles. On a successful reconcile it records the new token. This makes
 // query-time freshness cheap: an unchanged worktree skips the file walk entirely.
 //
-// The git token (see WorktreeToken) folds in the mtime+size of every dirty file,
-// making it exactly as precise as Reconcile's own mtime/size pre-check: even
-// re-editing an ALREADY-dirty file (whose porcelain line stays "M <path>") bumps
-// the token and triggers a reconcile. The only residual gap is a re-edit that
-// leaves both mtime and size byte-for-byte identical, which a real write does not
-// produce.
+// The git token folds in the same file stats as Reconcile for every dirty
+// file. On Linux and macOS these include inode and status change time to
+// catch replacements that preserve mtime and size. A stat check can still
+// miss changes, e.g. on a coarse filesystem. Post-edit hooks bypass the
+// shortcut for files they report. WithForce bypasses it for every file.
 //
 // While another process indexes the worktree it waits for that process, then
 // re-checks freshness, so the work is done once. Before it returns it takes in
 // the edits the post-edit hook left to it, each with the time its change counts
 // at (see ReindexFileIncremental).
 func (e *Engine) ReconcileIfStale(ctx context.Context, worktree string, src Source, token string, opts ...ReconcileOption) error {
-	// The mark comes before the freshness check and the reconcile's reads, so a
-	// sweep pruning this worktree concurrently sees it and stops (see PruneWorktree).
-	if err := e.MarkUsed(ctx, worktree); err != nil {
+	// Protect a returning worktree before checking freshness. An existing
+	// recent mark already excludes it from a sweep, so a current index can
+	// finish without competing for the SQLite writer or flushing the WAL.
+	if err := e.NoteUsed(ctx, worktree); err != nil {
 		return err
 	}
 	var o reconcileOptions
 	o.resolve(opts)
 	// A matching token alone is not proof of health: a reconcile that died
 	// mid-recovery leaves the pending marker (or physically missing indexes)
-	// behind a token an earlier run stamped, so graphFresh checks all three.
+	// behind a token an earlier run stamped. A migration can also queue documents.
 	// Each is a microsecond point lookup, keeping the per-query check cheap.
 	if !o.force && e.graphFresh(ctx, worktree, token) {
 		return nil
@@ -675,7 +819,7 @@ func (e *Engine) ReconcileIfIdle(ctx context.Context, worktree string, src Sourc
 	o.resolve(opts)
 	// As in ReconcileIfStale, the mark comes before the reconcile's reads, so a
 	// concurrent prune of this worktree stops.
-	err = e.MarkUsed(ctx, worktree)
+	err = e.NoteUsed(ctx, worktree)
 	if err == nil {
 		err = e.reconcileLocked(ctx, worktree, src, token(attempt), o.force, opts...)
 	}
@@ -698,8 +842,23 @@ func (e *Engine) finishLocked(ctx context.Context, worktree string, src Source, 
 // reconcileLocked is ReconcileIfStale's work under worktree's index lock.
 func (e *Engine) reconcileLocked(ctx context.Context, worktree string, src Source, token string, force bool, opts ...ReconcileOption) error {
 	// The process this one waited for may have just indexed this same state.
-	if !force && e.graphFresh(ctx, worktree, token) {
-		return nil
+	if !force {
+		if s, current := e.currentIndex(ctx, worktree, token); current {
+			if !s.needsDocuments() {
+				return nil
+			}
+			// A schema upgrade or a switch from fast mode needs only
+			// the graph already on disk. Avoid even listing the checkout.
+			var o reconcileOptions
+			o.resolve(opts)
+			o.progress.Start(0)
+			if _, err := e.refreshSemantic(ctx, worktree, o.progress); err != nil {
+				return err
+			}
+			_ = e.st.Checkpoint(ctx)
+			o.progress.Done()
+			return nil
+		}
 	}
 	// A lost count only understates the runs; the index itself goes ahead.
 	_ = e.led.Incr(ctx, "lifetime", "graph_index_runs", 1)
@@ -708,29 +867,25 @@ func (e *Engine) reconcileLocked(ctx context.Context, worktree string, src Sourc
 			return err
 		}
 	}
-	if err := e.Reconcile(ctx, worktree, src, opts...); err != nil {
-		return err
-	}
-	if token != "" {
-		if err := e.st.WriteTx(ctx, func(c store.Conn) error {
+	return e.reconcile(ctx, worktree, src, func(listed []FileEntry) error {
+		if token == "" {
+			// Outside Git a partial first index also has file rows. A
+			// completed build mark lets the next session skip the wait.
+			return e.writeBuilt(ctx, worktree)
+		}
+		// The initial Git check can precede a wait for another indexer.
+		// Do not certify this graph if the checkout moved in the meantime.
+		if git, ok := src.(gitSource); ok && !git.matches(ctx, token, listed) {
+			return ctx.Err()
+		}
+		return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 			_, err := c.ExecContext(ctx,
 				`INSERT INTO meta(key, value) VALUES (?, ?)
 				 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 				graphTokenKey+worktree, token)
 			return err
-		}); err != nil {
-			return err
-		}
-		// The stamp itself appended a WAL frame after Reconcile's flush; clear it
-		// so a completed reconcile leaves the WAL empty (best-effort, like all
-		// checkpoints: it yields to concurrent readers).
-		_ = e.st.Checkpoint(ctx)
-		return nil
-	}
-	// Outside git no token records that an index finished, and file rows alone
-	// may be a cut-short first index; the mark tells a session start this
-	// worktree needs no first-index wait.
-	return e.writeBuilt(ctx, worktree)
+		})
+	}, opts...)
 }
 
 // markBuiltIfFinished writes worktree's built mark when its stored graph, outside
@@ -751,7 +906,7 @@ func (e *Engine) markBuiltIfFinished(ctx context.Context, worktree string) error
 
 // writeBuilt writes worktree's built mark.
 func (e *Engine) writeBuilt(ctx context.Context, worktree string) error {
-	return e.st.WriteTx(ctx, func(c store.Conn) error {
+	return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 		_, err := c.ExecContext(ctx,
 			`INSERT INTO meta(key, value) VALUES (?, '1') ON CONFLICT(key) DO NOTHING`, builtKey(worktree))
 		return err

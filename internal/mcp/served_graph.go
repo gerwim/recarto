@@ -16,67 +16,66 @@ func searchGraphServed(ctx context.Context, a *app.App, in SearchGraphInput) (Se
 	if err != nil {
 		return SearchGraphOutput{}, err
 	}
-	limit := in.Limit
-	if limit <= 0 {
-		limit = graph.DefaultSearchLimit
-	}
-	parts, _, more, err := gather(rs, limit, func(s repoState, cap int) ([]graph.SearchResult, error) {
-		return s.rc.Graph.SearchGuided(ctx, s.rc.Git.Worktree, in.Query, in.CandidateSymbols, in.Kind, in.Language, cap)
-	})
-	if err != nil {
-		return SearchGraphOutput{}, err
-	}
 	out := SearchGraphOutput{Results: []GraphSymbol{}, Notes: replyNotes(rs, nil, nil)}
-	exactNames := make(map[string]struct{}, len(in.CandidateSymbols)+1)
-	if in.Query != "" {
-		exactNames[in.Query] = struct{}{}
-	}
-	for _, name := range in.CandidateSymbols {
-		if name != "" {
-			exactNames[name] = struct{}{}
+	exact := make([][]GraphSymbol, len(rs))
+	other := make([][]GraphSymbol, len(rs))
+	var bestDefinition float64
+	for i, s := range rs {
+		if s.empty {
+			continue
 		}
-	}
-	exact := make([][]GraphSymbol, len(parts))
-	other := make([][]GraphSymbol, len(parts))
-	for i, part := range parts {
-		for _, r := range part {
-			name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-			result := GraphSymbol{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path, Signature: r.Signature, Line: r.Line, Score: roundScore(r.Score)}
-			_, nameMatches := exactNames[r.Name]
-			_, qualifiedNameMatches := exactNames[r.QualifiedName]
-			if nameMatches || qualifiedNameMatches {
+		hits, err := s.rc.Graph.SearchGuided(ctx, s.rc.Git.Worktree, in.Query, in.CandidateSymbols, in.Kind, in.Language, in.Limit)
+		if err != nil {
+			return SearchGraphOutput{}, fmt.Errorf("%s: %w", s.label, err)
+		}
+		for _, r := range hits {
+			result := searchSymbol(r, in.IncludeRefs)
+			result.Repo = s.label
+			if r.DirectMatch() {
+				if r.DefinitionMatch() && len(in.CandidateSymbols) == 0 {
+					bestDefinition = max(bestDefinition, result.Score)
+				}
 				exact[i] = append(exact[i], result)
 			} else {
 				other[i] = append(other[i], result)
 			}
 		}
 	}
-	// Scores from different repos use different scales, so merge by each repo's rank.
-	out.Results = append(out.Results, takeInTurn(exact)...)
-	out.Results = append(out.Results, takeInTurn(other)...)
-	out.Count = len(out.Results)
-	if out.Count == 0 && len(in.CandidateSymbols) == 0 {
-		out.Hint = weakResultHint
-	} else if more {
-		out.Hint = sharedCapHint(a) + " Narrow with candidate_symbols, a kind, a language, or more specific query terms."
+	// Explicit definitions use the same path, name and kind weights
+	// everywhere. Omit fallback matches from other repositories.
+	if bestDefinition > 0 {
+		for i, rows := range exact {
+			if len(rows) > 0 && rows[0].Score < bestDefinition {
+				exact[i] = nil
+			}
+		}
+		out.Results = appendInTurn(out.Results, exact, in.Limit)
+		return out, nil
 	}
+	// Repositories have different score distributions. Alternate by
+	// rank within each group, then apply the shared limit. Capping each
+	// repo's share first can discard the only literal match.
+	out.Results = appendInTurn(out.Results, exact, in.Limit)
+	out.Results = appendInTurn(out.Results, other, in.Limit)
 	return out, nil
 }
 
-func takeInTurn(parts [][]GraphSymbol) []GraphSymbol {
-	var out []GraphSymbol
-	for round := 0; ; round++ {
-		added := false
+func appendInTurn[T any](out []T, parts [][]T, limit int) []T {
+	for round := 0; len(out) < limit; round++ {
+		start := len(out)
 		for _, part := range parts {
 			if round < len(part) {
 				out = append(out, part[round])
-				added = true
+				if len(out) == limit {
+					return out
+				}
 			}
 		}
-		if !added {
-			return out
+		if len(out) == start {
+			break
 		}
 	}
+	return out
 }
 
 func queryGraphServed(ctx context.Context, a *app.App, in QueryGraphInput, spec graph.QuerySpec) (QueryGraphOutput, error) {
@@ -87,6 +86,8 @@ func queryGraphServed(ctx context.Context, a *app.App, in QueryGraphInput, spec 
 	if err != nil {
 		return QueryGraphOutput{}, err
 	}
+	targets := rs
+	var paths []app.OwnedFile
 	if in.Path != "" {
 		owned := app.OwnedFiles(a.Repos, in.Path)
 		switch len(owned) {
@@ -107,59 +108,41 @@ func queryGraphServed(ctx context.Context, a *app.App, in QueryGraphInput, spec 
 			out.Repo, out.Notes = owner.label, replyNotes(rs, map[*app.RepoContext]bool{owner.rc: true}, nil)
 			return out, nil
 		default:
-			parts := make([]repoState, len(owned))
+			paths = owned
+			targets = make([]repoState, len(owned))
 			for i, f := range owned {
-				parts[i] = *stateForPtr(rs, f.Repo)
+				targets[i] = stateFor(rs, f.Repo)
 			}
-			fetched := make([][]graph.QueryNode, len(owned))
-			avail := make([]int, len(owned))
-			filledFetch := false
-			limit := effectiveLimit(in.Limit, graph.DefaultListLimit)
-			for i, f := range owned {
-				if parts[i].empty {
-					continue
-				}
-				spec.Path, spec.Limit = f.Rel, limit
-				fetched[i], err = f.Repo.Graph.Query(ctx, f.Repo.Git.Worktree, spec)
-				if err != nil {
-					return QueryGraphOutput{}, fmt.Errorf("%s: %w", parts[i].label, err)
-				}
-				avail[i] = len(fetched[i])
-				filledFetch = filledFetch || avail[i] == limit
-			}
-			shares := shareCap(avail, limit)
-			out := QueryGraphOutput{Nodes: []GraphSymbol{}, Notes: replyNotes(rs, nil, nil)}
-			for i, nodes := range fetched {
-				for _, n := range nodes[:min(len(nodes), shares[i])] {
-					name, qual := canonicalIdentifier(n.Name, n.QualifiedName)
-					out.Nodes = append(out.Nodes, GraphSymbol{Repo: parts[i].label, Name: name, QualifiedName: qual, Kind: n.Kind, Path: owned[i].Rel, Signature: n.Signature, Line: n.Line})
-				}
-			}
-			out.Count = len(out.Nodes)
-			if filledFetch || sumInts(avail) > out.Count {
-				out.Hint = sharedCapHint(a)
-			}
-			return out, nil
 		}
 	}
-	limit := effectiveLimit(in.Limit, graph.DefaultListLimit)
-	parts, _, more, err := gather(rs, limit, func(s repoState, cap int) ([]graph.QueryNode, error) {
-		spec.Limit = cap
-		return s.rc.Graph.Query(ctx, s.rc.Git.Worktree, spec)
+	parts, more, err := gather(targets, in.Limit, func(i int, s repoState, limit int) ([]graph.QueryNode, error) {
+		q := spec
+		q.Limit = limit
+		if len(paths) > 0 {
+			q.Path = paths[i].Rel
+		}
+		return s.rc.Graph.Query(ctx, s.rc.Git.Worktree, q)
 	})
 	if err != nil {
 		return QueryGraphOutput{}, err
 	}
 	out := QueryGraphOutput{Nodes: []GraphSymbol{}, Notes: replyNotes(rs, nil, nil)}
+	mapped := make([][]GraphSymbol, len(parts))
 	for i, nodes := range parts {
+		rows := make([]GraphSymbol, 0, len(nodes))
 		for _, n := range nodes {
 			name, qual := canonicalIdentifier(n.Name, n.QualifiedName)
-			out.Nodes = append(out.Nodes, GraphSymbol{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: n.Kind, Path: n.Path, Signature: n.Signature, Line: n.Line})
+			rows = append(rows, GraphSymbol{Repo: targets[i].label, Name: name, QualifiedName: qual, Kind: n.Kind, Path: n.Path, Signature: n.Signature, Line: n.Line})
 		}
+		mapped[i] = rows
 	}
+	out.Nodes = appendInTurn(out.Nodes, mapped, in.Limit)
 	out.Count = len(out.Nodes)
+	out.Truncated = more
 	if more {
 		out.Hint = sharedCapHint(a)
+	} else if out.Count == in.Limit && len(targets) > 1 {
+		out.Hint = "The limit is shared across repositories."
 	}
 	return out, nil
 }
@@ -170,21 +153,33 @@ func findImplementationsServed(ctx context.Context, a *app.App, in FindImplement
 		return FindImplementationsOutput{}, err
 	}
 	limit := effectiveLimit(in.Limit, graph.DefaultListLimit)
-	parts, _, more, err := gather(rs, limit, func(s repoState, cap int) ([]graph.TypeRelation, error) {
-		return s.rc.Graph.Implementations(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, cap)
-	})
-	if err != nil {
-		return FindImplementationsOutput{}, err
-	}
-	out := FindImplementationsOutput{Results: []ImplSymbol{}, Notes: replyNotes(rs, nil, nil)}
-	for i, rels := range parts {
+	resolved := make([][]ImplSymbol, len(rs))
+	nameOnly := make([][]ImplSymbol, len(rs))
+	totalAvail := 0
+	for i, s := range rs {
+		if s.empty {
+			continue
+		}
+		rels, err := s.rc.Graph.Implementations(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, limit+1)
+		if err != nil {
+			return FindImplementationsOutput{}, fmt.Errorf("%s: %w", s.label, err)
+		}
+		totalAvail += len(rels)
 		for _, r := range rels {
-			name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-			out.Results = append(out.Results, ImplSymbol{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path, Line: r.Line, Relation: r.Relation})
+			sym := implementationSymbol(r, s.label)
+			if r.NameOnly() {
+				nameOnly[i] = append(nameOnly[i], sym)
+			} else {
+				resolved[i] = append(resolved[i], sym)
+			}
 		}
 	}
+	out := FindImplementationsOutput{Results: []ImplSymbol{}, Notes: replyNotes(rs, nil, nil)}
+	out.Results = appendInTurn(out.Results, resolved, limit)
+	out.Results = appendInTurn(out.Results, nameOnly, limit)
 	out.Count = len(out.Results)
-	if more {
+	out.Truncated = totalAvail > out.Count
+	if out.Truncated {
 		out.Hint = sharedCapHint(a)
 	}
 	return out, nil
@@ -196,20 +191,25 @@ func findAnnotatedServed(ctx context.Context, a *app.App, in FindAnnotatedInput)
 		return FindAnnotatedOutput{}, err
 	}
 	limit := effectiveLimit(in.Limit, graph.DefaultListLimit)
-	parts, _, more, err := gather(rs, limit, func(s repoState, cap int) ([]graph.AnnotatedSymbol, error) {
+	parts, more, err := gather(rs, limit, func(_ int, s repoState, cap int) ([]graph.AnnotatedSymbol, error) {
 		return s.rc.Graph.Annotated(ctx, s.rc.Git.Worktree, in.Attribute, cap)
 	})
 	if err != nil {
 		return FindAnnotatedOutput{}, err
 	}
 	out := FindAnnotatedOutput{Results: []AnnotatedSym{}, Notes: replyNotes(rs, nil, nil)}
+	mapped := make([][]AnnotatedSym, len(parts))
 	for i, rels := range parts {
+		rows := make([]AnnotatedSym, 0, len(rels))
 		for _, r := range rels {
 			name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-			out.Results = append(out.Results, AnnotatedSym{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path, Line: r.Line, Attribute: r.Attribute})
+			rows = append(rows, AnnotatedSym{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path, Line: r.Line, Attribute: r.Attribute})
 		}
+		mapped[i] = rows
 	}
+	out.Results = appendInTurn(out.Results, mapped, limit)
 	out.Count = len(out.Results)
+	out.Truncated = more
 	if more {
 		out.Hint = sharedCapHint(a)
 	}
@@ -325,12 +325,16 @@ func getGraphDeltaServed(ctx context.Context, a *app.App, in GetGraphDeltaInput)
 	}
 	shares := shareCap(avail, cap)
 	out := GetGraphDeltaOutput{Deltas: []GraphDeltaEntry{}, Sections: sections, Notes: replyNotes(rs, nil, nil)}
+	mapped := make([][]GraphDeltaEntry, len(parts))
 	for i, deltas := range parts {
+		rows := make([]GraphDeltaEntry, 0, min(len(deltas), shares[i]))
 		for _, d := range deltas[:min(len(deltas), shares[i])] {
-			out.Deltas = append(out.Deltas, GraphDeltaEntry{Repo: rs[i].label, Path: d.Path, QualifiedName: d.QualifiedName, Kind: d.Kind, Change: d.Change})
+			rows = append(rows, GraphDeltaEntry{Repo: rs[i].label, Path: d.Path, QualifiedName: d.QualifiedName, Kind: d.Kind, Change: d.Change})
 		}
+		mapped[i] = rows
 		out.Total += sections[i].Total
 	}
+	out.Deltas = appendInTurn(out.Deltas, mapped, cap)
 	out.Count = len(out.Deltas)
 	out.Truncated = out.Total > out.Count
 	if out.Truncated {
@@ -375,10 +379,11 @@ func traceCallPathServed(ctx context.Context, a *app.App, in TraceCallPathInput)
 			if s.empty {
 				continue
 			}
-			_, parts[i], err = s.rc.Graph.TraceCallPathFiltered(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, in.Depth, in.MinConfidence)
+			trace, err := s.rc.Graph.TraceCallPath(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, in.Depth, in.MinConfidence)
 			if err != nil {
 				return TraceCallPathOutput{}, fmt.Errorf("%s: %w", s.label, err)
 			}
+			parts[i] = trace.Suggestions
 		}
 		avail := make([]int, len(parts))
 		for i := range parts {
@@ -386,11 +391,15 @@ func traceCallPathServed(ctx context.Context, a *app.App, in TraceCallPathInput)
 		}
 		shares := shareCap(avail, graph.TraceSuggestions)
 		out := TraceCallPathOutput{Chains: [][]TraceHop{}, RepoSuggestions: []RepoSuggestion{}, Hint: noSymbolHint(in.Symbol, servedLabels(rs)), Notes: replyNotes(rs, nil, nil)}
+		mapped := make([][]RepoSuggestion, len(parts))
 		for i, suggestions := range parts {
+			rows := make([]RepoSuggestion, 0, min(len(suggestions), shares[i]))
 			for _, name := range suggestions[:min(len(suggestions), shares[i])] {
-				out.RepoSuggestions = append(out.RepoSuggestions, RepoSuggestion{Repo: rs[i].label, Symbol: name})
+				rows = append(rows, RepoSuggestion{Repo: rs[i].label, Symbol: name})
 			}
+			mapped[i] = rows
 		}
+		out.RepoSuggestions = appendInTurn(out.RepoSuggestions, mapped, graph.TraceSuggestions)
 		return out, nil
 	}
 }
@@ -441,12 +450,16 @@ func findReferencesServed(ctx context.Context, a *app.App, in FindReferencesInpu
 		shares := shareCap(avail, limit)
 		out := FindReferencesOutput{References: []ReferenceOut{}, Notes: replyNotes(rs, nil, nil)}
 		truncated := false
+		mapped := make([][]ReferenceOut, len(parts))
 		for i, refs := range parts {
 			truncated = truncated || metas[i].Truncated
+			rows := make([]ReferenceOut, 0, min(len(refs), shares[i]))
 			for _, r := range refs[:min(len(refs), shares[i])] {
-				out.References = append(out.References, ReferenceOut{Repo: rs[i].label, Path: r.Path, Line: r.Line, Kind: r.Kind, From: r.From, Text: r.Text, IsTest: r.IsTest})
+				rows = append(rows, ReferenceOut{Repo: rs[i].label, Path: r.Path, Line: r.Line, Kind: r.Kind, From: r.From, Text: r.Text, IsTest: r.IsTest, Match: r.Match})
 			}
+			mapped[i] = rows
 		}
+		out.References = appendInTurn(out.References, mapped, limit)
 		out.Count, out.Resolved = len(out.References), false
 		out.Truncated = truncated || sumInts(avail) > out.Count
 		if out.Truncated {
@@ -682,7 +695,7 @@ func getCodeSnippetBatchServed(ctx context.Context, a *app.App, rs []repoState, 
 			}
 			entry.Found, entry.Path, entry.StartLine, entry.EndLine = one.Found, one.Path, one.StartLine, one.EndLine
 			entry.QualifiedName, entry.Snippet, entry.Candidates = one.QualifiedName, one.Snippet, one.Candidates
-			entry.Repo = settled.owner.label
+			entry.Repo, entry.Truncated, entry.usage = settled.owner.label, one.Truncated, one.usage
 			answered[settled.owner.rc] = true
 			if h := settled.owner.hint(); h != "" && !answeredHint[settled.owner.rc] {
 				entry.Hint = h

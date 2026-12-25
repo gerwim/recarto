@@ -7,7 +7,53 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
+
+// On first use the driver's journal_mode(WAL) can hit SQLITE_BUSY while
+// establishing the connection, before any migration statement runs.
+func TestOpenRetriesContendedWALSetup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	writer, err := sql.Open("sqlite", sqliteURI(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, writer)
+	tx, err := writer.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("CREATE TABLE pending (id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify that this lock blocks the initial connection itself.
+	probe, err := openPool(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, probe)
+	if err := probe.Ping(); !IsBusy(err) {
+		t.Fatalf("expected contention on WAL setup, got %v", err)
+	}
+
+	released := make(chan error, 1)
+	time.AfterFunc(80*time.Millisecond, func() { released <- tx.Rollback() })
+	st, err := open(path, 1)
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if err != nil {
+		t.Fatalf("opening a new store after transient WAL contention: %v", err)
+	}
+	defer storetest.Close(t, st)
+	var mode string
+	if err := st.DB.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("journal mode = %q, err = %v", mode, err)
+	}
+}
 
 // TestMigrateCurrentSchemaSkipsWriteLock is the regression test for the
 // read-path contention that produced intermittent "database is locked"
@@ -29,7 +75,7 @@ func TestMigrateCurrentSchemaSkipsWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	// Hold the single WAL writer lock for the duration from an independent
@@ -38,7 +84,7 @@ func TestMigrateCurrentSchemaSkipsWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Close()
+	defer storetest.Close(t, blocker)
 	bconn, err := blocker.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +112,7 @@ func TestMigratePendingRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	// Roll the recorded version back one so the last migration is pending again.
@@ -81,7 +127,7 @@ func TestMigratePendingRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Close()
+	defer storetest.Close(t, blocker)
 	bconn, err := blocker.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -111,5 +157,70 @@ func TestMigratePendingRetriesPastTransientBusy(t *testing.T) {
 	}
 	if v != schemaVersion {
 		t.Fatalf("user_version = %d after migrate, want %d", v, schemaVersion)
+	}
+}
+
+// Two binaries saw the same pending migration. Run the newer one between
+// the older one's lock-free read and its acquisition of the writer lock.
+func TestMigratePendingPreservesNewerVersion(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := openPool(path, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, db)
+	older, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, older)
+	var version int
+	if err := older.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 0 {
+		t.Fatalf("initial version = %d, err = %v", version, err)
+	}
+
+	newer, err := openPool(path, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, newer)
+	steps := []migration{
+		{sql: "CREATE TABLE notes (id INTEGER PRIMARY KEY)"},
+		{sql: "ALTER TABLE notes ADD COLUMN body TEXT"},
+	}
+	if err := migrateOnce(ctx, newer, steps); err != nil {
+		t.Fatal(err)
+	}
+	if err := migratePending(ctx, older, steps[:1], true); err != nil {
+		t.Fatal(err)
+	}
+	if err := older.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		t.Fatalf("version after older opener = %d, want 2, err = %v", version, err)
+	}
+	if err := migrateOnce(ctx, newer, steps); err != nil {
+		t.Fatalf("reopened store replayed an applied migration: %v", err)
+	}
+}
+
+func TestMigrateInvalidVersion(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, db)
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA user_version = -1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err == nil {
+		t.Fatal("accepted a negative migration index")
+	}
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != -1 {
+		t.Fatalf("version after failed migration = %d, err = %v", version, err)
+	}
+	if _, err := db.Exec("BEGIN IMMEDIATE; ROLLBACK"); err != nil {
+		t.Fatalf("failed migration held the writer lock: %v", err)
 	}
 }

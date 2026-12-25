@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
+	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
 )
 
@@ -34,111 +36,115 @@ const (
 	ImportReinforced                      // near-duplicate of an existing memory → reinforced
 )
 
-// ImportMemory merges one snapshot record into the store, reusing the same
-// MinHash near-dup path as Record. Identity is the snapshot id (idempotent
-// re-import); a different id whose body is a near-duplicate reinforces the
-// existing memory so independently-authored copies converge.
+// ImportMemory merges one snapshot record. Replaying a known ID returns its
+// local ID without changing the memory. A new ID with a near-duplicate body
+// reinforces the existing memory so independently authored copies converge.
 func (e *Engine) ImportMemory(ctx context.Context, im ImportMemory) (ImportOutcome, string, error) {
-	if !im.Kind.Valid() {
-		return ImportSkipped, "", errInvalidKind
+	var outcome ImportOutcome
+	var id string
+	err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		var err error
+		outcome, id, err = e.mergeSnapshotRecord(ctx, c, im)
+		if err != nil || outcome == ImportSkipped {
+			return err
+		}
+		return ledger.IncrIn(ctx, c, "lifetime", "memories_recorded", 1)
+	})
+	if err != nil {
+		return ImportSkipped, "", err
 	}
+	return outcome, id, nil
+}
+
+func (im ImportMemory) validate() error {
+	if strings.TrimSpace(im.ID) == "" {
+		return errors.New("memory: snapshot record requires an id")
+	}
+	if !im.Kind.Valid() {
+		return errInvalidKind
+	}
+	for _, ref := range im.Refs {
+		switch ref.Type {
+		case RefTag, RefFile, RefSymbol:
+		default:
+			return errors.New("memory: unknown reference type in snapshot")
+		}
+	}
+	return nil
+}
+
+// snapshotIdentity returns the existing ID if the record was already applied.
+// A near-duplicate lives under its canonical ID. Replaying a snapshot after
+// an unrelated edit must not reinforce that row again. If the canonical row
+// has disappeared, a later re-authoring can legitimately recreate the ID.
+func (e *Engine) snapshotIdentity(ctx context.Context, c store.Conn, im ImportMemory) (string, bool, error) {
+	var id string
+	err := c.QueryRowContext(ctx, `
+		SELECT id FROM memories WHERE id=?
+		UNION ALL
+		SELECT m.id FROM memory_sync_merges s JOIN memories m ON m.id=s.canonical_id
+		WHERE s.id=? AND s.updated_at>=?
+		LIMIT 1`, im.ID, im.ID, im.CreatedAt).Scan(&id)
+	if err == nil {
+		return id, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", false, err
+	}
+	// Deleted rows have no MinHash bands. Check the original ID and any
+	// canonical tombstone before a stale snapshot can resurrect the memory.
+	covered, err := e.tombstoneCovers(ctx, c, im.ID, im.CreatedAt)
+	return im.ID, covered, err
+}
+
+func (e *Engine) mergeSnapshotRecord(ctx context.Context, c store.Conn, im ImportMemory) (ImportOutcome, string, error) {
+	if err := im.validate(); err != nil {
+		return ImportSkipped, "", err
+	}
+	if id, seen, err := e.snapshotIdentity(ctx, c, im); err != nil || seen {
+		return ImportSkipped, id, err
+	}
+
+	// Fingerprinting and search tokenization only matter for new identities.
 	nm := NewMemory{
 		Kind: im.Kind, Title: im.Title, Body: im.Body, Refs: im.Refs,
 		Branch: im.Branch, Author: im.Author, Source: im.Source,
 		Pinned: im.Pinned, Extra: im.Extra,
 	}
-	searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
 	set := shingleSet(nm.Body)
 	bands := bandHashes(minHashSignature(set))
-	sim := simHash64(set)
-	now := e.clk.Now().UnixMilli()
-
-	outcome := ImportSkipped
-	retID := im.ID
-	err := e.st.WriteTx(ctx, func(c store.Conn) error {
-		var exists int
-		if err := c.QueryRowContext(ctx,
-			`SELECT 1 FROM memories WHERE id=? LIMIT 1`, im.ID).Scan(&exists); err == nil {
-			outcome = ImportSkipped
-			return nil
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-
-		// A stale committed .recarto/memory.jsonl snapshot may still list an id
-		// that HTTP sync has since forgotten elsewhere (the row and its MinHash
-		// bands were already deleted, so findNearDup below has nothing left to
-		// match against). Without this guard, that id would look identical to a
-		// fresh insert and resurrect a memory the fleet already agreed to forget.
-		if covered, terr := e.tombstoneCovers(ctx, c, im.ID, im.CreatedAt); terr != nil {
-			return terr
-		} else if covered {
-			outcome = ImportSkipped
-			return nil
-		}
-
-		candID, found, _, ferr := e.findNearDup(ctx, c, im.Kind, bands, set, nil, true)
-		if ferr != nil {
-			return ferr
-		}
-		if found {
-			outcome, retID = ImportReinforced, candID
-			if rerr := e.reinforce(ctx, c, candID, nm, now); rerr != nil {
-				return rerr
-			}
-			// Spec §6: an incoming snapshot record keeps the HIGHER pinned/confidence
-			// of the two near-duplicates (reinforce alone only ratchets confidence +0.1
-			// and never pins).
-			if _, uerr := c.ExecContext(ctx,
-				`UPDATE memories SET pinned = MAX(pinned, ?), confidence = MAX(confidence, ?) WHERE id=?`,
-				boolToInt(im.Pinned), clampConfidence(im.Confidence), candID); uerr != nil {
-				return uerr
-			}
-			// im.ID never becomes its own row (candID absorbs it), but a later HTTP
-			// sync tombstone for im.ID — authored on the machine that originated
-			// this snapshot record under its own id — must still resolve to and
-			// delete candID, exactly like SyncApply's identical alias recording
-			// (syncApplyAbsent) already does for an HTTP-sourced near-dup merge.
-			// Without this, SyncApply's tombstone branch finds no memory_sync_merges
-			// row for im.ID, tombstones a non-existent id, and leaves candID live
-			// and recallable forever.
-			if merr := e.upsertSyncMerge(ctx, c, im.ID, candID, im.CreatedAt); merr != nil {
-				return merr
-			}
-			// This machine now holds content a remote sync peer may not have yet
-			// (the snapshot could have arrived via the committed .recarto/memory.jsonl
-			// file, not via HTTP sync) — queue it for the next push.
-			return e.markDirty(ctx, c, candID, now)
-		}
-
-		// insert stamps both created_at and updated_at from im.CreatedAt, so an
-		// imported memory preserves its original timestamps rather than appearing
-		// artificially fresh in recency-ranked recall.
-		if err := e.insert(ctx, c, im.ID, nm, searchText, sim, bands, im.CreatedAt, nil); err != nil {
-			return err
-		}
-		// im.ID may carry a stale memory_sync_merges alias from an earlier merge
-		// (see syncApplyAbsent's identical precaution): retire it now that im.ID
-		// is a real row again, so a later tombstone for im.ID resolves to im.ID
-		// itself rather than being misdirected through a defunct alias.
-		if err := e.clearSyncMerge(ctx, c, im.ID); err != nil {
-			return err
-		}
-		if _, err := c.ExecContext(ctx,
-			`UPDATE memories SET confidence=?, reinforcement_count=? WHERE id=?`,
-			clampConfidence(im.Confidence), im.ReinforcementCount, im.ID); err != nil {
-			return err
-		}
-		outcome = ImportInserted
-		return e.markDirty(ctx, c, im.ID, now)
-	})
+	target, found, _, err := findNearDup(ctx, c, nm, bands, set, nil, true)
 	if err != nil {
 		return ImportSkipped, "", err
 	}
-	if outcome != ImportSkipped {
-		_ = e.led.Incr(ctx, "lifetime", "memories_recorded", 1)
+
+	now := e.clk.Now().UnixMilli()
+	if found {
+		version, err := e.reinforceLocal(ctx, c, target, nm, now, clampConfidence(im.Confidence))
+		if err != nil {
+			return ImportSkipped, "", err
+		}
+		// A later HTTP tombstone for the original ID must reach this local row.
+		if err := e.upsertSyncMerge(ctx, c, im.ID, target, im.CreatedAt); err != nil {
+			return ImportSkipped, "", err
+		}
+		return ImportReinforced, target, e.markDirty(ctx, c, target, version)
 	}
-	return outcome, retID, nil
+
+	// Preserve the original timestamp so a new checkout does not make old
+	// memories look recent. A re-authored ID now owns its own row again.
+	if err := e.insert(ctx, c, im.ID, nm, nm.searchText(), simHash64(set), bands, im.CreatedAt, nil); err != nil {
+		return ImportSkipped, "", err
+	}
+	if err := e.clearSyncMerge(ctx, c, im.ID); err != nil {
+		return ImportSkipped, "", err
+	}
+	if _, err := c.ExecContext(ctx,
+		`UPDATE memories SET confidence=?, reinforcement_count=? WHERE id=?`,
+		clampConfidence(im.Confidence), im.ReinforcementCount, im.ID); err != nil {
+		return ImportSkipped, "", err
+	}
+	return ImportInserted, im.ID, e.markDirty(ctx, c, im.ID, now)
 }
 
 func clampConfidence(c float64) float64 {

@@ -47,6 +47,21 @@ func writeIndexed(t *testing.T, a *app.App, rel string, src []byte) {
 	}
 }
 
+func TestTaskOnlyHookKeepsFactsWithFullServer(t *testing.T) {
+	a, _ := newTreeApp(t)
+	indexWidgetBug(t, a)
+	ev := Event{Kind: KindAugment, SessionID: "one", Pattern: "Widget"}
+	res, err := Handle(WithTaskOnlyHooks(t.Context()), a, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Context, "widget.go:3") || !strings.Contains(res.Context, "Widget overflow") || toolNamed.MatchString(res.Context) {
+		t.Errorf("want the source location and bug without unavailable tools, got %q", res.Context)
+	}
+	ev.SessionID = "full"
+	assertNamesRecartoTools(t, "full search", handle(t, a, ev))
+}
+
 func TestNoServerKeepsFactsDropsPointers(t *testing.T) {
 	a, dir := newUnservedTreeApp(t)
 	ctx := context.Background()
@@ -209,4 +224,78 @@ func TestPointersNameTheRecartoServer(t *testing.T) {
 	} else {
 		assertNamesRecartoTools(t, "stop reason", res.Reason)
 	}
+}
+
+func TestCoreHookKeepsCorePointersDropsFullOnlyTools(t *testing.T) {
+	coreAllowed := map[string]bool{
+		"get_code_snippet": true, "get_memory": true, "get_task_context": true,
+		"recall_memory": true, "record_bug": true, "record_memory": true,
+		"search_content": true, "search_graph": true,
+	}
+	for _, named := range toolNamed.FindAllString(CoreInstructions(nil), -1) {
+		if !coreAllowed[named] {
+			t.Errorf("CoreInstructions named non-core tool %s", named)
+		}
+	}
+
+	a, dir := newUnservedTreeApp(t)
+	relCore, err := app.MarkCoreServing(a.Git.RepoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relCore()
+
+	ctx := WithCoreHooks(t.Context())
+	indexWidgetBug(t, a)
+	checkOnlyCore := func(what, text string) {
+		t.Helper()
+		for _, named := range toolNamed.FindAllString(text, -1) {
+			if !coreAllowed[named] {
+				t.Errorf("%s named non-core tool %s:\n%s", what, named, text)
+			}
+		}
+	}
+
+	augRes, err := Handle(ctx, a, Event{Kind: KindAugment, SessionID: "cg", Pattern: "Widget"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(augRes.Context, "get_code_snippet") || strings.Contains(augRes.Context, "search_bugs") {
+		t.Errorf("core augment pointers wrong:\n%s", augRes.Context)
+	}
+	checkOnlyCore("augment", augRes.Context)
+
+	_, src := writeLines(t, dir, "big.go", 3000)
+	writeIndexed(t, a, "big.go", src)
+	record(t, a, memory.KindBug, "alpha overflows", "big.go")
+	record(t, a, memory.KindLearning, "wal mode needs busy timeout", "")
+	readRes, err := Handle(ctx, a, Event{Kind: KindPostRead, SessionID: "cr", FilePath: filepath.Join(dir, "big.go"),
+		ReadFirst: 1, ReadLast: 3000, ToolResult: largeReadResult()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(readRes.Context, "get_code_snippet") || !strings.Contains(readRes.Context, "get_memory") || strings.Contains(readRes.Context, "get_file_outline") {
+		t.Errorf("core read pointers wrong:\n%s", readRes.Context)
+	}
+	checkOnlyCore("post-read", readRes.Context)
+
+	finishIndex(t, a, dir)
+	a.Clock.(*clock.Fake).Advance(time.Second)
+	startRes, err := Handle(ctx, a, Event{Kind: KindSessionStart, SessionID: "c1", Source: "startup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(startRes.Context, "record_memory") || strings.Contains(startRes.Context, "rate_memory") || strings.Contains(startRes.Context, "search_bugs") {
+		t.Errorf("core session start pointers wrong:\n%s", startRes.Context)
+	}
+	checkOnlyCore("session start", startRes.Context)
+
+	stopRes, err := Handle(ctx, a, Event{Kind: KindStop, SessionID: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stopRes.SystemMessage, "record_memory") || strings.Contains(stopRes.SystemMessage, "report_recarto_issue") {
+		t.Errorf("core stop reminder wrong: %q", stopRes.SystemMessage)
+	}
+	checkOnlyCore("stop reminder", stopRes.SystemMessage)
 }

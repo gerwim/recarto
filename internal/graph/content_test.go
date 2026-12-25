@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,7 +17,7 @@ func TestListErrorAndCanList(t *testing.T) {
 	if !errors.As(searchErr, &listErr) || searchErr.Error() != listErr.Err.Error() {
 		t.Fatalf("search error = %v, want a message-preserving ListError", searchErr)
 	}
-	if err := CanList(missing); !errors.As(err, &listErr) {
+	if err := CanList(t.Context(), missing); !errors.As(err, &listErr) {
 		t.Fatalf("CanList error = %v, want ListError", err)
 	}
 }
@@ -331,5 +332,84 @@ func TestSearchContentMetaNoTruncation(t *testing.T) {
 	}
 	if meta.Truncated || meta.PerFileCapped {
 		t.Errorf("unexpected truncation flags: %+v", meta)
+	}
+}
+
+func TestSearchContentRespectsWorktreeBoundary(t *testing.T) {
+	e, wt := newTestEngine(t), t.TempDir()
+	other := t.TempDir()
+	writeFile(t, other, "external.go", "package ext\n// outOfTree\n")
+	if err := os.Symlink(filepath.Join(other, "external.go"), filepath.Join(wt, "outside.go")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	m, meta, err := e.SearchContentWithMeta(t.Context(), wt, "outOfTree", ContentSearchOpts{})
+	if err != nil || len(m) != 0 || meta.Total != 0 {
+		t.Fatalf("outside-file hit: %+v, %+v, %v", m, meta, err)
+	}
+}
+
+func TestSearchContentDoesNotWalkAfterFailedGitListing(t *testing.T) {
+	e, wt := newTestEngine(t), t.TempDir()
+	writeFile(t, wt, ".git", "gitdir: missing\n")
+	writeFile(t, wt, ".gitignore", "hidden.txt\n")
+	writeFile(t, wt, "hidden.txt", "unlisted")
+	_, err := e.SearchContent(t.Context(), wt, "unlisted", ContentSearchOpts{})
+	var listErr *ListError
+	if !errors.As(err, &listErr) {
+		t.Fatalf("expected a Git listing error, got %v", err)
+	}
+}
+
+func TestSearchContentHonorsCancellation(t *testing.T) {
+	e, wt := newTestEngine(t), t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := e.SearchContent(ctx, wt, "missing", ContentSearchOpts{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("search error = %v, want context.Canceled", err)
+	}
+}
+
+func TestLanguageSearchChecksCurrentIgnoreRules(t *testing.T) {
+	e, wt := newTestEngine(t), t.TempDir()
+	gitInit(t, wt)
+	indexInto(t, e, wt, "local.go", "package p\n// needle\n")
+	indexInto(t, e, wt, "public.go", "package p\n// needle\n")
+	writeFile(t, wt, ".gitignore", "local.go\n")
+	matches, meta, err := e.SearchContentWithMeta(t.Context(), wt, "needle", ContentSearchOpts{Language: "go"})
+	if err != nil || meta.Total != 1 || len(matches) != 1 || matches[0].Path != "public.go" {
+		t.Fatalf("new ignore rule: %+v, %+v, %v", matches, meta, err)
+	}
+}
+
+func TestContentCountOnlyDoesNotNeedSymbolData(t *testing.T) {
+	e, wt := newTestEngine(t), t.TempDir()
+	writeFile(t, wt, "a.md", "needle\nneedle\nneedle\n")
+	writeFile(t, wt, "b.md", "needle\n")
+	if _, err := e.st.DB.Exec("DROP TABLE nodes"); err != nil {
+		t.Fatal(err)
+	}
+	m, meta, err := e.SearchContentWithMeta(t.Context(), wt, "needle", ContentSearchOpts{CountOnly: true, MaxPerFile: 2})
+	if err != nil || len(m) != 0 || meta.Shown != 0 || meta.Total != 4 || meta.Available != 3 || !meta.PerFileCapped {
+		t.Fatalf("count only: %+v, %+v, %v", m, meta, err)
+	}
+}
+
+func TestLiveGitPathsCombinesTrackedAndUntrackedCandidates(t *testing.T) {
+	root := t.TempDir()
+	gitInit(t, root)
+	for _, path := range []string{"a/keep.go", "b/keep.go", "c/new.go", "d/private.go", "e/other.go"} {
+		writeFile(t, root, path, "package p\n")
+	}
+	gitRun(t, root, "add", "a/keep.go", "b/keep.go")
+	writeFile(t, root, ".gitignore", "keep.go\nprivate.go\n")
+	for _, paths := range [][]string{
+		{"a/keep.go", "b/keep.go"},
+		{"a/keep.go", "b/keep.go", "c/new.go", "d/private.go", "e/*.go"},
+	} {
+		got, err := liveGitPaths(t.Context(), root, paths...)
+		if err != nil || !got["a/keep.go"] || !got["b/keep.go"] || got["c/new.go"] != (len(paths) > 2) || got["d/private.go"] || got["e/other.go"] {
+			t.Errorf("paths %q: %v, %v", paths, got, err)
+		}
 	}
 }

@@ -25,6 +25,7 @@ const (
 	KindAugment
 	KindStop
 	KindShell
+	KindTaskContext
 )
 
 // FileStamp records a file's size and mtime captured at read time for hosts
@@ -52,6 +53,7 @@ type Event struct {
 	Source   string
 	FilePath string // absolute path (PostRead/PostEdit)
 	Pattern  string // grep/glob query (Augment)
+	Prompt   string // user input, used in memory only (TaskContext)
 	// Path is the path a Grep/Glob call searches, as the tool got it; "" when
 	// the call names none (Augment).
 	Path       string
@@ -128,6 +130,8 @@ func KindFromString(s string) (EventKind, error) {
 		return KindAugment, nil
 	case "stop":
 		return KindStop, nil
+	case "task-context":
+		return KindTaskContext, nil
 	case "shell":
 		return KindShell, nil
 	}
@@ -184,6 +188,8 @@ func Opened(a *app.App) func(Event) (*app.App, error) {
 // each feature itself; this only spares a hook with none on from opening a store.
 func Wanted(kind EventKind, f features.Set) bool {
 	switch kind {
+	case KindTaskContext:
+		return f.On(features.TaskContext) && f.On(features.GraphTools)
 	case KindPostRead:
 		return f.On(features.RepeatedReads) || f.On(features.LargeReads) ||
 			f.On(features.BugWarnings) || f.On(features.Guidance) || f.On(features.Todos)
@@ -203,6 +209,8 @@ func Wanted(kind EventKind, f features.Set) bool {
 // file: builds, tests, git and writes never reach the store.
 func idle(ev Event) bool {
 	switch ev.Kind {
+	case KindTaskContext:
+		return !HasTaskClues(ev.Prompt)
 	case KindPostRead:
 		return ev.FilePath == ""
 	case KindPostEdit:

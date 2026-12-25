@@ -1,0 +1,21 @@
+syntax = "proto3";
+package demo.api; //# def namespace demo.api
+
+import "shared.proto";
+
+message Reading { //# def struct demo.api.Reading
+  common.Header header = 1; //# def field demo.api.Reading.header; ref common; ref Header; link header -> Header
+  int32 value = 2; //# def field demo.api.Reading.value
+  oneof state { //# def oneof demo.api.Reading.state
+    bool ready = 3; //# def field demo.api.Reading.state.ready
+    string error = 4; //# def field demo.api.Reading.state.error
+  }
+}
+
+message Request { //# def struct demo.api.Request
+  string name = 1; //# def field demo.api.Request.name
+}
+
+service Reader { //# def interface demo.api.Reader
+  rpc Read (Request) returns (stream Reading); //# def method demo.api.Reader.Read; ref Reading; ref Request; link Read -> Request; link Read -> Reading
+}

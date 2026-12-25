@@ -1,0 +1,5 @@
+{
+  "language": "sql",
+  "comment": "--",
+  "source_exts": [".sql"]
+}

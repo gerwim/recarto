@@ -953,17 +953,17 @@ func TestCompactionNeverWritesTombstones(t *testing.T) {
 	if _, _, _, err := e.Record(ctx, NewMemory{Kind: KindLearning, Title: "t", Body: "always vendor go modules for reproducible builds!"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.dedupSweep(ctx, false, defaultDedupBuckets); err != nil {
+	if _, err := sweepTest(ctx, e); err != nil {
 		t.Fatal(err)
 	}
 	// Also exercise archive/GC paths directly.
-	if _, err := e.gcSuperseded(ctx, false); err != nil {
+	if _, err := gcSupersededTest(ctx, e, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := e.evictToBudget(ctx, 1, 0, false); err != nil {
+	if _, _, _, err := evictTest(ctx, e, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.gcArchived(ctx, 1000, false); err != nil {
+	if _, err := gcArchivedTest(ctx, e, 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1124,7 +1124,7 @@ func TestSyncApplyBootstrapInsertLandsNonActiveStatus(t *testing.T) {
 	}
 }
 
-func TestSyncApplyTxHookFailureRollsBackTheMerge(t *testing.T) {
+func TestSyncApplyTxRollsBackWithCaller(t *testing.T) {
 	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1_000_000)))
 	ctx := context.Background()
 
@@ -1132,18 +1132,22 @@ func TestSyncApplyTxHookFailureRollsBackTheMerge(t *testing.T) {
 		ID: "r1", Kind: string(KindLearning), Title: "t", Body: "a durable learning about retries",
 		CreatedAt: 500, UpdatedAt: 700,
 	}
-	hookErr := errors.New("simulated index-bump failure")
-	_, _, err := e.SyncApplyTx(ctx, rec, func(c store.Conn, outcome SyncOutcome, canonID string) error {
-		return hookErr
+	indexErr := errors.New("simulated index-bump failure")
+	err := e.st.WriteTx(ctx, func(c store.Conn) error {
+		outcome, id, err := e.SyncApplyTx(ctx, c, rec)
+		if err != nil {
+			return err
+		}
+		if id != rec.ID || outcome != SyncInserted {
+			t.Errorf("apply returned %q, %v", id, outcome)
+		}
+		return indexErr
 	})
-	if !errors.Is(err, hookErr) {
-		t.Fatalf("SyncApplyTx must surface the hook's error, got %v", err)
+	if !errors.Is(err, indexErr) {
+		t.Fatalf("write failed: %v", err)
 	}
-	// The whole write transaction — merge AND hook — must roll back together:
-	// this is the atomicity the hook exists to provide (the sync server's
-	// seq/sync_index bump must never be separable from the memory it indexes).
-	if got, _ := e.GetByID(ctx, "r1"); got != nil {
-		t.Fatalf("a failed afterApply hook must roll back the merge too, but the row was committed: %+v", got)
+	if got, err := e.GetByID(ctx, rec.ID); err != nil || got != nil {
+		t.Fatalf("merge visible after rollback: %+v, %v", got, err)
 	}
 }
 
@@ -1477,10 +1481,10 @@ func TestSyncCRDTOrderIndependentReplacementAndAlias(t *testing.T) {
 	}
 	clk.Advance(time.Second)
 	repRes, err := origin.Rate(ctx, RateInput{
-		ID:      origID,
+		ID:        origID,
 		SessionID: "s1",
-		Verdict: VerdictOutdated,
-		Reason:  "local pipeline",
+		Verdict:   VerdictOutdated,
+		Reason:    "local pipeline",
 		Replacement: &RateReplacement{
 			Body:  "always pass timeout flag when running integration tests in local pipeline",
 			Title: "local timeout",
@@ -1796,5 +1800,33 @@ func TestSyncApplyReinforcePreservesConfidenceBump(t *testing.T) {
 				t.Fatalf("Confidence = %v, want %v", got.Confidence, tc.want)
 			}
 		})
+	}
+}
+
+func TestAliasReinforcementCannotRewindCanonicalVersion(t *testing.T) {
+	e := newTestEngine(t, clock.NewFake(time.UnixMilli(1000)))
+	ctx := t.Context()
+	original := syncwire.Record{
+		ID: "original", Kind: "decision", Body: "reset the worker between jobs on the main queue",
+		CreatedAt: 4000, UpdatedAt: 5000, ReinforcementCount: 2,
+	}
+	if out, _, err := e.SyncApply(ctx, original); err != nil || out != SyncInserted {
+		t.Fatalf("seed: %v, %v", out, err)
+	}
+	alias := original
+	alias.ID, alias.CreatedAt, alias.UpdatedAt = "copy", 2000, 3000
+	alias.ReinforcementCount = 20
+	if out, id, err := e.SyncApply(ctx, alias); err != nil || out != SyncReinforced || id != original.ID {
+		t.Fatalf("merge: %v, %s, %v", out, id, err)
+	}
+	stale := original
+	stale.UpdatedAt = 4500
+	stale.Body = "stale instructions should never overwrite this memory"
+	if out, _, err := e.SyncApply(ctx, stale); err != nil || out != SyncNoop {
+		t.Fatalf("stale edit changed canonical content: %v, %v", out, err)
+	}
+	m, err := e.GetByID(ctx, original.ID)
+	if err != nil || m == nil || m.Body != original.Body || m.UpdatedAt != original.UpdatedAt || m.ReinforcementCount != 3 {
+		t.Fatalf("canonical memory after merge: %+v, %v", m, err)
 	}
 }

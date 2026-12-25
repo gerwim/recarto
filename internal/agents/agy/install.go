@@ -13,17 +13,20 @@ import (
 var goos = runtime.GOOS // indirected for cross-platform unit tests
 
 type coreTool struct {
-	name    string
-	feature *features.Feature
+	name     string
+	feature  *features.Feature
+	coreOnly bool
 }
 
 var coreTools = []coreTool{
-	{"recall_memory", features.MemoryTools},
-	{"record_memory", features.MemoryTools},
-	{"record_bug", features.MemoryTools},
-	{"search_graph", features.GraphTools},
-	{"search_content", features.GraphTools},
-	{"get_code_snippet", features.GraphTools},
+	{"recall_memory", features.MemoryTools, false},
+	{"get_memory", features.MemoryTools, true},
+	{"record_memory", features.MemoryTools, false},
+	{"record_bug", features.MemoryTools, false},
+	{"get_task_context", features.GraphTools, false},
+	{"search_graph", features.GraphTools, false},
+	{"search_content", features.GraphTools, false},
+	{"get_code_snippet", features.GraphTools, false},
 }
 
 // Install configures Recarto for Antigravity CLI at the given scope. It is
@@ -50,7 +53,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	if ensureMCPServer(mcpDoc, binary, f) {
+	if ensureMCPServer(mcpDoc, binary, f, p) {
 		if err := agents.WriteJSONObject(mcpPath, mcpDoc); err != nil {
 			return res, err
 		}
@@ -63,7 +66,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	hookStatus, hooksChanged := syncHooks(hookDoc, binary)
+	hookStatus, hooksChanged := syncHooks(hookDoc, binary, p)
 	if hooksChanged {
 		if err := agents.WriteJSONObject(hookPath, hookDoc); err != nil {
 			return res, err
@@ -71,7 +74,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	}
 	res.Hooks = hookStatus
 
-	if err := agents.WriteInstructionsBlock(docPath, f); err != nil {
+	if err := p.WriteInstructions(docPath, f); err != nil {
 		return res, err
 	}
 	res.Docs = "written"
@@ -80,7 +83,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 
 // ensureMCPServer keeps mcpServers.recarto current with binary, args, and the
 // eager flags for enabled core tools while preserving unrelated keys.
-func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
+func ensureMCPServer(doc map[string]any, binary string, f features.Set, p agents.Paths) bool {
 	servers, ok := doc["mcpServers"].(map[string]any)
 	if !ok {
 		servers = map[string]any{}
@@ -90,10 +93,10 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
 	if !ok {
 		rec = map[string]any{
 			"command": binary,
-			"args":    []any{"serve"},
+			"args":    p.ServeArgs(),
 		}
 		servers["recarto"] = rec
-		syncCoreTools(rec, f)
+		syncCoreTools(rec, f, p.Core, p.TaskOnly)
 		return true
 	}
 
@@ -102,19 +105,19 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set) bool {
 		rec["command"] = binary
 		changed = true
 	}
-	if !reflect.DeepEqual(rec["args"], []any{"serve"}) {
-		rec["args"] = []any{"serve"}
+	if !reflect.DeepEqual(rec["args"], p.ServeArgs()) {
+		rec["args"] = p.ServeArgs()
 		changed = true
 	}
-	if syncCoreTools(rec, f) {
+	if syncCoreTools(rec, f, p.Core, p.TaskOnly) {
 		changed = true
 	}
 	return changed
 }
 
-// syncCoreTools updates rec["tools"] for the 6 core tools according to f,
+// syncCoreTools updates rec["tools"] for the core tools according to f,
 // preserving any custom user entries or extra per-tool keys.
-func syncCoreTools(rec map[string]any, f features.Set) bool {
+func syncCoreTools(rec map[string]any, f features.Set, core, taskOnly bool) bool {
 	rawTools, hasTools := rec["tools"]
 	tools, ok := rawTools.(map[string]any)
 	hadWrongType := hasTools && !ok
@@ -124,7 +127,7 @@ func syncCoreTools(rec map[string]any, f features.Set) bool {
 
 	changed := hadWrongType
 	for _, ct := range coreTools {
-		if f.On(ct.feature) {
+		if f.On(ct.feature) && (!taskOnly || ct.name == "get_task_context") && (!ct.coreOnly || core) {
 			entry, ok := tools[ct.name].(map[string]any)
 			if !ok {
 				tools[ct.name] = map[string]any{"eager": true}
@@ -171,30 +174,33 @@ func syncCoreTools(rec map[string]any, f features.Set) bool {
 
 // syncHooks merges Recarto's hook definitions under doc["recarto"] while
 // preserving unrelated top-level entries and any existing recarto.enabled flag.
-func syncHooks(doc map[string]any, binary string) (string, bool) {
+func syncHooks(doc map[string]any, binary string, p agents.Paths) (string, bool) {
+	command := func(event string) map[string]any {
+		return map[string]any{"type": "command", "command": hookCommand(binary, event, p)}
+	}
 	desired := map[string]any{
 		"SessionStart": []any{
-			map[string]any{"type": "command", "command": hookCommand(binary, "session-start")},
+			command("session-start"),
 		},
 		"PostToolUse": []any{
 			map[string]any{
 				"matcher": "read_file",
-				"hooks":   []any{map[string]any{"type": "command", "command": hookCommand(binary, "post-read")}},
+				"hooks":   []any{command("post-read")},
 			},
 			map[string]any{
 				"matcher": "edit_file|write_file",
-				"hooks":   []any{map[string]any{"type": "command", "command": hookCommand(binary, "post-edit")}},
+				"hooks":   []any{command("post-edit")},
 			},
 			map[string]any{
 				"matcher": "run_command",
-				"hooks":   []any{map[string]any{"type": "command", "command": hookCommand(binary, "shell")}},
+				"hooks":   []any{command("shell")},
 			},
 		},
 		"PreInvocation": []any{
-			map[string]any{"type": "command", "command": hookCommand(binary, "pre-invocation")},
+			command("pre-invocation"),
 		},
 		"Stop": []any{
-			map[string]any{"type": "command", "command": hookCommand(binary, "stop")},
+			command("stop"),
 		},
 	}
 
@@ -211,8 +217,8 @@ func syncHooks(doc map[string]any, binary string) (string, bool) {
 	return "installed 6", true
 }
 
-func hookCommand(binary, event string) string {
-	args := " hook " + event + " --agent agy"
+func hookCommand(binary, event string, p agents.Paths) string {
+	args := " hook " + event + " " + strings.Join(p.HookFlags("agy"), " ")
 	if goos == "windows" {
 		return cmdQuote(binary) + args
 	}

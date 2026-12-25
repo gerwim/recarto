@@ -1,0 +1,49 @@
+title	body	task
+Badge delivery	When a course finishes, the job attaches the certificate to an email and sends it to the student's verified address.	How does a student get their certificate after they finish a course?
+?	?	How long after a course ends can a student ask for a replacement certificate?
+Transcript correction	A grade change needs two instructors to approve it. The transcript is regenerated after the second signature.	Can one instructor correct a grade on a transcript without anyone else signing off?
+?	?	Can an instructor change a grade after the transcript has been printed?
+Lab dates	Put all workshop start times in the campus time zone. The calendar converts them to the viewer's local time for display.	Which time zone should we use when entering a new workshop on the calendar?
+?	?	Which time zone does the calendar use for the workshop reminder email?
+Waiting list	When a slot opens, offer it to the earliest person on the waiting list. Give them a day to accept before moving on.	How long do we hold an open slot for the first person in line?
+?	?	How many people can join the waiting list for a slot?
+Shared folders	Course staff get write access to shared folders through the teaching group. Never add individual staff accounts.	How do we let the new instructor edit files in the course folder?
+?	?	Who can view the edit history of files in the shared course folder?
+Exam uploads	For each attempt, keep the last upload received before the exam closes. Later submissions go into the appeal queue.	What happens to exam submissions uploaded after the cutoff?
+?	?	What is the file size limit for an exam submission?
+Survey reports	Hide the survey results for classes with fewer than eight responses. Release the rest after grading closes.	Why are the survey results missing for a class with just five responses?
+?	?	Why do the survey results include responses from students who dropped the class?
+Tutor matching	Tutors are matched to students by subject and availability. Prefer a tutor who has worked with the student before.	Who has priority when two tutors can cover the same subject at the requested time?
+?	?	Who can change the availability of a tutor who has already been matched?
+Receipt archive	Store receipts as PDF files in the finance bucket. Retain the original currency on every page.	Where do we keep PDF copies of receipts?
+?	?	When do we delete old PDF receipts from the finance bucket?
+Freight estimates	Round parcel weight up to the nearest kilogram before calculating postage. Ignore the carton dimensions for domestic orders.	How does the postage calculator round the weight of a domestic parcel?
+?	?	How does the postage calculator round the cost of an international parcel?
+Batch refunds	The refund job groups transactions by payment provider. Process each group in order and stop that group on the first failure.	Does the refund worker continue with the same provider if one transaction fails?
+?	?	Does the refund worker support multiple currencies in one provider group?
+Stock count	A warehouse scan replaces the previous count for the same bin. Scans from different bins add up across the site.	What happens if a warehouse operator scans the same bin twice?
+?	?	What happens when a warehouse operator scans a bin without a barcode?
+Order cancellation	Only support staff can cancel an order once a driver has accepted it. Customers can cancel before acceptance.	Can customers cancel their own order once the driver accepts it?
+?	?	Can customers track the driver once the order is accepted?
+Invoice numbering	Create the invoice number at the point of payment. Leave gaps when a paid invoice is voided.	What do we do with the invoice number after a paid invoice is voided?
+?	?	What prefix do we add to invoice numbers for corporate customers?
+Discount imports	Import discount percentages as whole numbers. Reject the row if the percentage exceeds 90.	What should the importer do with a discount of 95 percent?
+?	?	What discount should the importer use if the column is empty?
+Pickup labels	Print a pickup label only after the parcel has been sealed. Include the depot code and shelf number.	What information goes on the pickup label for a sealed parcel?
+?	?	What printer should we use for pickup labels at the depot?
+Local preview	The preview server binds only to loopback. Use the development proxy to test from a phone on the same network.	How can I open the local preview from my phone?
+?	?	How can I change the port of the local preview server?
+Release notes	Publish the release notes from the signed tag. Ignore merge commits and include the short issue link for each change.	Should merge commits show up when we generate the release notes?
+?	?	Should the release notes include commits from maintenance branches?
+Cache invalidation	Invalidate the thumbnail cache after the crop coordinates change. You can reuse the original image download.	Do we have to rebuild cached thumbnails when the crop is moved?
+?	?	Do we store the thumbnail cache on disk or in memory?
+Crash report uploads	The desktop client queues crash reports while offline and uploads them at the next successful sign-in.	When does the desktop app send reports of crashes that happened offline?
+?	?	When does the desktop app remove uploaded crash reports from the queue?
+Schema check	A schema mismatch must fail the build before the package is published. Run the compatibility check on both release branches.	At what point in a release should a schema mismatch stop the build?
+?	?	Which schema changes count as compatible on the release branch?
+Playback logs	Every playback log entry carries the request ID and the selected audio track. Leave the user name out of the logs.	Which fields belong in a playback log entry?
+?	?	Which service collects playback logs and indexes them by request ID?
+Fixture updates	Rebuild the parser fixtures from the raw samples with the test generator. Never edit the expected output by hand.	How should I update the expected parser output after changing a sample?
+?	?	How do we choose samples for the parser fixture generator?
+Dependency mirror	The build downloads packages from the internal mirror. If the mirror is down, use the local cache and fail on a cache miss.	What does the build do when it cannot reach the package mirror?
+?	?	What account does the build use to sign in to the package mirror?

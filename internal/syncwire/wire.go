@@ -1,7 +1,7 @@
 // Package syncwire defines the portable JSON wire shapes exchanged between a
 // recarto client (internal/remotesync) and the recarto sync server
-// (internal/syncserver) over the HTTP memory-sync API. It carries no logic —
-// merge semantics live in memory.SyncApply, which both sides call with these
+// (internal/syncserver) over the HTTP memory-sync API.
+// Merge semantics live in memory.SyncApply, which both sides call with these
 // same types (the server is, structurally, a headless recarto store).
 package syncwire
 
@@ -25,9 +25,8 @@ type Vote struct {
 //
 // Deliberately excluded (local runtime/activity state, never portable):
 // worktree, last_used_epoch, recall_count, archived_epoch, and the derived
-// FTS/MinHash rows (recomputed on apply). Only active memories and tombstones
-// are ever placed on the wire — the code graph never is (internal/graph is
-// per-worktree, derived, and rebuilt locally in seconds).
+// FTS/MinHash rows (recomputed on apply). The full history, including inactive memories and
+// tombstones, is portable. The code graph stays local to the worktree.
 type Record struct {
 	ID                 string         `json:"id"`
 	Kind               string         `json:"kind,omitempty"`

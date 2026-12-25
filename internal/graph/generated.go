@@ -51,41 +51,6 @@ func isGeneratedPath(p string) bool {
 	})
 }
 
-// demoteGenerated stably partitions results so machine-generated symbols sink
-// below hand-written ones, while each group keeps its incoming (fused) order.
-// Nothing is dropped — generated symbols remain findable, just lower — so a
-// concept search surfaces real code first without losing recall on the page.
-//
-// protect holds lowercased symbol names that must NOT be demoted even when they
-// live in a generated file: these are the agent's exact candidate_symbols
-// guesses, whose "the model's guess landed precisely" signal outranks the
-// generated penalty. Pass nil for plain (non-candidate) search.
-func demoteGenerated(in []SearchResult, protect map[string]bool) []SearchResult {
-	isGen := func(r SearchResult) bool {
-		return isGeneratedPath(r.Path) && !protect[strings.ToLower(r.Name)]
-	}
-	anyGen := false
-	for i := range in {
-		if isGen(in[i]) {
-			anyGen = true
-			break
-		}
-	}
-	if !anyGen {
-		return in // no-op: preserve the input slice and its order
-	}
-	head := make([]SearchResult, 0, len(in))
-	var tail []SearchResult
-	for _, r := range in {
-		if isGen(r) {
-			tail = append(tail, r)
-		} else {
-			head = append(head, r)
-		}
-	}
-	return append(head, tail...)
-}
-
 // containerKinds are declaration kinds that name a scope rather than a navigable
 // unit of code — a C# namespace, a TS internal module, a Rust impl block (named
 // after its type, which usually has several). One is re-declared in every file of
@@ -99,10 +64,8 @@ var containerKinds = map[string]bool{
 	"impl":      true,
 }
 
-// demoteNamespaces stably partitions results so container (namespace) nodes sink
-// below concrete symbols, each group keeping its incoming order. Like
-// demoteGenerated it drops nothing — the container stays findable, just last — so
-// a concept query surfaces real code first without losing the namespace itself.
+// Keep literal names first, including tests and generated symbols,
+// but prefer the declaration of a type over its namespace or impl block.
 func demoteNamespaces(in []SearchResult) []SearchResult {
 	anyContainer := false
 	for i := range in {

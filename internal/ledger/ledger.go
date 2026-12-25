@@ -24,6 +24,19 @@ func (l *Ledger) Incr(ctx context.Context, scope, metric string, n int64) error 
 	})
 }
 
+// IncrBatch applies related counters in the same commit, so readers never
+// see half of one measurement, even when a write fails.
+func (l *Ledger) IncrBatch(ctx context.Context, scope string, increments map[string]int64) error {
+	return l.st.WriteTx(ctx, func(c store.Conn) error {
+		for metric, n := range increments {
+			if err := IncrIn(ctx, c, scope, metric, n); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // IncrIn adds n to counters[scope, metric] on c, inserting it if absent.
 func IncrIn(ctx context.Context, c store.Conn, scope, metric string, n int64) error {
 	_, err := c.ExecContext(ctx,
@@ -45,6 +58,24 @@ func (l *Ledger) Get(ctx context.Context, scope, metric string) (int64, error) {
 		return 0, err
 	}
 	return v, nil
+}
+
+// CountersIn reads a complete scope in one query on the caller's snapshot.
+// An absent metric, like Get, reads as zero from the returned map.
+func CountersIn(ctx context.Context, c store.Conn, scope string) (map[string]int64, error) {
+	counts := map[string]int64{}
+	err := store.ReadRows(ctx, c, `SELECT metric,value FROM counters WHERE scope=?`, func(rows *sql.Rows) error {
+		for rows.Next() {
+			var metric string
+			var n int64
+			if err := rows.Scan(&metric, &n); err != nil {
+				return err
+			}
+			counts[metric] = n
+		}
+		return nil
+	}, scope)
+	return counts, err
 }
 
 // Metrics returns the names of scope's metrics that start with prefix.

@@ -45,33 +45,34 @@
 (_ . [
   (identifier) @bind.name
   (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
-] type: (type [
-  (identifier) @bind.type
-  (attribute attribute: (identifier) @bind.type)
-  (string (string_content) @bind.type)
-  (generic_type (identifier) @bind.type)
-  (generic_type (identifier) @_optional (type_parameter . (type [
-    (identifier) @bind.type
-    (attribute attribute: (identifier) @bind.type)
-    (string (string_content) @bind.type)]) .))
-  (subscript value: [(identifier) @bind.type (attribute attribute: (identifier) @bind.type)])
-  (subscript value: (attribute attribute: (identifier) @_optional) subscript: [
-    (identifier) @bind.type
-    (attribute attribute: (identifier) @bind.type)
-    (string (string_content) @bind.type)])
-  (binary_operator left: [(identifier) @bind.type (attribute attribute: (identifier) @bind.type)] right: (none))
-]) (#eq? @_self "self") (#eq? @_optional "Optional") (#not-eq? @bind.type "Optional"))
+] type: (type) @bind.type (#eq? @_self "self"))
 ; x = T(..) and self.x = T(..) for a CapWords callee (a class, by PEP 8)
-(assignment left: [
+(assignment !type left: [
   (identifier) @bind.name
   (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
 ] right: (call function: [(identifier) @bind.type (attribute attribute: (identifier) @bind.type)])
-  (#eq? @_self "self") (#match? @bind.type "^[A-Z]"))
+  (#eq? @_self "self"))
 ; self.x = param: the attribute takes the parameter's annotated type (ParseFile)
-(assignment left: (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
+(assignment !type left: (attribute object: (identifier) @_self attribute: (identifier) @bind.attr)
   right: (identifier) @bind.from (#eq? @_self "self"))
 ; a method's first parameter, self or cls, is its class (scoped to the method);
 ; ParseFile names the class by the rule that makes the def a method, so a def
 ; under a class-body if or try counts too
 (function_definition parameters: (parameters . [(identifier) @bind.recv (typed_parameter . (identifier) @bind.recv)])
   (#any-of? @bind.recv "self" "cls"))
+
+; Names that can mask a module-level function or import. Walk binding
+; patterns only, excluding initializer expressions and parameter types.
+(parameters) @python.binding
+(lambda_parameters) @python.binding
+(assignment left: (_) @python.binding)
+(augmented_assignment left: (_) @python.binding)
+(named_expression name: (_) @python.binding)
+(for_statement left: (_) @python.binding)
+(for_in_clause left: (_) @python.binding)
+(as_pattern alias: (_) @python.binding)
+(case_clause (case_pattern) @python.binding)
+(delete_statement) @python.binding
+(wildcard_import) @python.binding
+(global_statement) @python.binding
+(nonlocal_statement) @python.binding

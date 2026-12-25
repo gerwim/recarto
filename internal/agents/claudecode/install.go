@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -23,7 +24,9 @@ type hookSpec struct {
 	ifRule                  string
 }
 
-// hookSpecs are the advisory hooks. SessionStart and Stop run unconditionally
+var simpleExecutable = regexp.MustCompile(`^[a-zA-Z0-9_./:+-]+$`)
+
+// hookSpecs are the advisory hooks. SessionStart, UserPromptSubmit and Stop run unconditionally
 // (no matcher); post-read, post-edit, and augment are scoped to their tools. Each
 // command carries `--agent claude` so the dispatcher selects the Claude adapter.
 //
@@ -38,28 +41,34 @@ type hookSpec struct {
 // whose start costs several times the hook's own run. Exec form (Claude Code
 // 2.1.139+) starts the binary directly, with no shell and no quoting. See
 // docs/validation/2026-11-17-windows-hook-launch.md.
-func hookSpecs(binary string) []hookSpec {
-	hook := func(event, matcher, ifRule string, words ...string) hookSpec {
-		args := append([]string{"hook"}, words...)
+func hookSpecs(binary string, p agents.Paths) []hookSpec {
+	if goos != "windows" && !simpleExecutable.MatchString(binary) {
+		binary = "'" + strings.ReplaceAll(binary, "'", `'\''`) + "'"
+	}
+	flags := p.HookFlags("claude")
+	hook := func(event, matcher, ifRule, action string, words ...string) hookSpec {
+		args := append([]string{"hook", action}, flags...)
+		args = append(args, words...)
 		if goos == "windows" {
 			return hookSpec{event: event, matcher: matcher, command: binary, args: args, ifRule: ifRule}
 		}
 		return hookSpec{event: event, matcher: matcher, command: binary + " " + strings.Join(args, " "), ifRule: ifRule}
 	}
 	specs := []hookSpec{
-		hook("SessionStart", "", "", "session-start", "--agent", "claude"),
-		hook("PostToolUse", "Read", "", "post-read", "--agent", "claude"),
-		hook("PostToolUse", "Edit|Write", "", "post-edit", "--agent", "claude"),
-		hook("PostToolUse", "Grep|Glob", "", "augment", "--agent", "claude"),
+		hook("SessionStart", "", "", "session-start"),
+		hook("UserPromptSubmit", "", "", "task-context"),
+		hook("PostToolUse", "Read", "", "post-read"),
+		hook("PostToolUse", "Edit|Write", "", "post-edit"),
+		hook("PostToolUse", "Grep|Glob", "", "augment"),
 	}
 	for _, c := range agents.ShellCommands {
 		rule := c
 		if c == "git" {
 			rule = "git grep"
 		}
-		specs = append(specs, hook("PostToolUse", "Bash", "Bash("+rule+" *)", "shell", "--agent", "claude", "--cmd", c))
+		specs = append(specs, hook("PostToolUse", "Bash", "Bash("+rule+" *)", "shell", "--cmd", c))
 	}
-	return append(specs, hook("Stop", "", "", "stop", "--agent", "claude"))
+	return append(specs, hook("Stop", "", "", "stop"))
 }
 
 // Install sets up Claude Code integration at the given scope. It is idempotent:
@@ -88,7 +97,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	if ensureMCPServer(mcpDoc, binary) {
+	if ensureMCPServer(mcpDoc, binary, p.ServeArgs()) {
 		res.MCP = "configured"
 	} else {
 		res.MCP = "already present"
@@ -102,13 +111,13 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	res.Hooks = syncHooks(settings, binary)
+	res.Hooks = syncHooks(settings, hookSpecs(binary, p))
 	if err := agents.WriteJSONObject(settingsPath, settings); err != nil {
 		return res, err
 	}
 
 	// 3. Write the instructions block.
-	if err := agents.WriteInstructionsBlock(docPath, features.Load()); err != nil {
+	if err := p.WriteInstructions(docPath, features.Load()); err != nil {
 		return res, err
 	}
 	res.Docs = "written"

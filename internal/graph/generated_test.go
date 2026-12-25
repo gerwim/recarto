@@ -46,24 +46,24 @@ func TestDemoteGeneratedStablePartition(t *testing.T) {
 		{Name: "C", Path: "src/c.ts"},
 		{Name: "D", Path: "src/generated/h.ts"},
 	}
-	got := demoteGenerated(in, nil)
+	got := implementationSearch.order(in, nil)
 	want := []string{"A", "C", "B", "D"} // hand-written first, each group stable
 	for i, w := range want {
 		if got[i].Name != w {
-			t.Fatalf("demoteGenerated order = %v, want %v", names(got), want)
+			t.Fatalf("generated code ordering order = %v, want %v", names(got), want)
 		}
 	}
 	// Nothing is dropped.
 	if len(got) != len(in) {
-		t.Fatalf("demoteGenerated dropped results: %d != %d", len(got), len(in))
+		t.Fatalf("generated code ordering dropped results: %d != %d", len(got), len(in))
 	}
 }
 
 func TestDemoteGeneratedNoGeneratedIsIdentity(t *testing.T) {
 	in := []SearchResult{{Name: "A", Path: "a.ts"}, {Name: "B", Path: "b.ts"}}
-	got := demoteGenerated(in, nil)
+	got := implementationSearch.order(in, nil)
 	if len(got) != 2 || got[0].Name != "A" || got[1].Name != "B" {
-		t.Fatalf("demoteGenerated should be a no-op without generated results, got %v", names(got))
+		t.Fatalf("generated code ordering should be a no-op without generated results, got %v", names(got))
 	}
 }
 
@@ -73,7 +73,7 @@ func TestDemoteGeneratedProtectsExactCandidate(t *testing.T) {
 		{Name: "CreateProductInput", Path: "src/generated/g.ts"}, // generated but explicitly requested
 	}
 	protect := map[string]bool{"createproductinput": true}
-	got := demoteGenerated(in, protect)
+	got := implementationSearch.order(in, protect)
 	// The protected generated symbol keeps its position (not sunk).
 	if got[1].Name != "CreateProductInput" {
 		t.Fatalf("protected candidate was reordered: %v", names(got))
@@ -106,23 +106,7 @@ func TestSearchDemotesGeneratedBelowHandwritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) == 0 {
-		t.Fatal("search returned nothing")
-	}
-	// First result must be hand-written.
-	if isGeneratedPath(got[0].Path) {
-		t.Fatalf("generated result ranked first: %v", resultPaths(got))
-	}
-	// Generated results are still present (no recall loss).
-	var sawGen bool
-	for _, r := range got {
-		if isGeneratedPath(r.Path) {
-			sawGen = true
-		}
-	}
-	if !sawGen {
-		t.Fatalf("generated results were dropped entirely: %v", resultPaths(got))
-	}
+	assertSearchDemotion(t, got, isGeneratedPath)
 }
 
 // TestSearchGuidedExactCandidateInGeneratedNotDemoted guards the contract that an

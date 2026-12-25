@@ -2,7 +2,6 @@ package syncserver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -52,30 +51,9 @@ func (s *Server) issueInbox() (*issueInbox, error) {
 	return s.inbox, nil
 }
 
-func issueBodyErrorStatus(err error) (int, string) {
-	if errors.Is(err, errDecompressedTooLarge) {
-		return http.StatusRequestEntityTooLarge, err.Error()
-	}
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		return http.StatusRequestEntityTooLarge, "request body exceeds limit"
-	}
-	return http.StatusBadRequest, "bad request body: " + err.Error()
-}
-
 func (s *Server) handlePostIssue(w http.ResponseWriter, r *http.Request) {
-	body, err := gzipRequestBody(w, r, maxIssueWireBytes, maxIssueDecompressedBytes)
-	if err != nil {
-		code, msg := issueBodyErrorStatus(err)
-		httpError(w, code, msg)
-		return
-	}
-	defer func() { _ = body.Close() }() // closing a request body only frees it
-
 	var occ syncwire.IssueOccurrence
-	if err := json.NewDecoder(body).Decode(&occ); err != nil {
-		code, msg := issueBodyErrorStatus(err)
-		httpError(w, code, msg)
+	if !readRequest(w, r, maxIssueWireBytes, maxIssueDecompressedBytes, &occ) {
 		return
 	}
 	if strings.TrimSpace(occ.OccurrenceID) == "" {

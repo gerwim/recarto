@@ -6,12 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // runCmd runs args in dir and fails the test on error.
@@ -68,43 +68,24 @@ func TestMultiProcessIndexAcrossWorktrees(t *testing.T) {
 		wts[i] = wt
 	}
 
-	// Run `recarto index` in every worktree CONCURRENTLY, all sharing one store.
-	// Retry on SQLITE_BUSY: busy_timeout(5000) in the binary is sufficient for
-	// normal load but can be exceeded when the full test suite saturates the CPU.
+	// Start each process once. Retrying here would hide failures when
+	// the first connections compete to enable WAL on the shared store.
 	var wg sync.WaitGroup
-	errs := make(chan error, n)
 	for _, wt := range wts {
-		wg.Add(1)
-		go func(wt string) {
-			defer wg.Done()
-			for attempt := 0; attempt < 5; attempt++ {
-				cmd := exec.Command(bin, "index")
-				cmd.Dir = wt
-				// The empty trailing overrides neutralize ambient RECARTO_*
-				// (workspace/sync/served-repo config on the host running the
-				// tests — e.g. a ForgeBoard session) so the subprocess opens
-				// ONLY this repo's store under the test cache dir.
-				cmd.Env = append(os.Environ(), "RECARTO_CACHE_DIR="+cache,
-					"RECARTO_WORKSPACE=", "RECARTO_REPOS=", "RECARTO_SYNC_URL=", "RECARTO_SYNC_KEY=")
-				out, err := cmd.CombinedOutput()
-				if err == nil {
-					return
-				}
-				// Retry transient SQLITE_BUSY (can occur under high test parallelism).
-				if strings.Contains(string(out), "SQLITE_BUSY") || strings.Contains(string(out), "database is locked") {
-					time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
-					continue
-				}
-				errs <- fmt.Errorf("index %s: %v\n%s", wt, err, out)
-				return
+		wg.Go(func() {
+			cmd := exec.Command(bin, "index")
+			cmd.Dir = wt
+			// Only open this repo's store under the test cache directory.
+			cmd.Env = append(os.Environ(), "RECARTO_CACHE_DIR="+cache,
+				"RECARTO_WORKSPACE=", "RECARTO_REPOS=", "RECARTO_SYNC_URL=", "RECARTO_SYNC_KEY=")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("index %s: %v\n%s", wt, err, out)
 			}
-			errs <- fmt.Errorf("index %s: still SQLITE_BUSY after retries", wt)
-		}(wt)
+		})
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
+	if t.Failed() {
+		return
 	}
 
 	// Exactly one shared store.db was created (one repo-id across all worktrees).
@@ -116,7 +97,7 @@ func TestMultiProcessIndexAcrossWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer storetest.Close(t, db)
 
 	var integrity string
 	if err := db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {

@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/gerwim/recarto/internal/clock"
 	"github.com/gerwim/recarto/internal/embedding"
@@ -19,32 +19,27 @@ import (
 
 // Engine is the memory subsystem: write+dedup and recall over the store.
 type Engine struct {
-	st    *store.Store
-	led   *ledger.Ledger
-	clk   clock.Clock
-	lex   Lexical
-	res   RefResolver // optional; nil → dangling-ref check disabled
-	emb   Embedder
-	floor bool
+	st         *store.Store
+	led        *ledger.Ledger
+	clk        clock.Clock
+	lex        Lexical
+	res        RefResolver // optional; nil → dangling-ref check disabled
+	emb        Embedder
+	vectors    atomic.Pointer[vectorSnapshot]
+	floor      bool
+	contextual bool
 }
 
 // New returns an Engine with the default FTS5 lexical backend.
 func New(st *store.Store, led *ledger.Ledger, clk clock.Clock) *Engine {
 	e := &Engine{st: st, led: led, clk: clk, lex: NewFTSLexical(st), floor: os.Getenv("RECARTO_RECALL_FLOOR") != "0"}
-	if os.Getenv("RECARTO_SEMANTIC") != "0" && features.Load().On(features.SemanticRecall) {
+	mode := os.Getenv("RECARTO_SEMANTIC")
+	if mode != "0" && features.Load().On(features.SemanticRecall) {
 		e.emb = embedding.Default()
+		e.contextual = mode != "fast"
 	}
 	return e
 }
-
-const selectMemoriesSQL = `
-SELECT id, kind, title, body, search_text, created_at, updated_at,
-       COALESCE(branch,''), COALESCE(worktree,''), author, source, confidence,
-       reinforcement_count, pinned, status, COALESCE(superseded_by,''), simhash, extra,
-       supersedes_id, upvote_count, noise_count, downvote_count,
-       last_verified_at, disputed_at, dispute_reason, active_dispute_count,
-       dispute_archived, recall_count
-  FROM memories`
 
 // insert writes a brand-new memory row + refs + minhash bands + FTS entry,
 // optionally superseding prior active records. It runs on the caller's
@@ -75,12 +70,8 @@ func (e *Engine) insert(ctx context.Context, c store.Conn, id string, nm NewMemo
 			return err
 		}
 	}
-	for b := 0; b < lshBands; b++ {
-		if _, err := c.ExecContext(ctx,
-			`INSERT INTO memory_minhash(memory_id, band, hash) VALUES (?,?,?)`,
-			id, b, int64(bands[b])); err != nil {
-			return err
-		}
+	if err := insertBands(ctx, c, id, bands); err != nil {
+		return err
 	}
 	for _, tid := range supersedeIDs {
 		if tid == "" {
@@ -103,77 +94,11 @@ func (e *Engine) insert(ctx context.Context, c store.Conn, id string, nm NewMemo
 
 // GetByID returns a stored record (with refs) by id, or (nil, nil) if absent.
 func (e *Engine) GetByID(ctx context.Context, id string) (*Record, error) {
-	rows, err := e.st.DB.QueryContext(ctx, selectMemoriesSQL+` WHERE id = ?`, id)
-	if err != nil {
-		return nil, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if len(recs) == 0 {
-		return nil, nil
-	}
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return nil, err
-	}
-	if err := e.loadVotes(ctx, recs); err != nil {
+	recs, err := e.readRecords(ctx, true, selectMemoriesSQL+` WHERE id = ?`, id)
+	if err != nil || len(recs) == 0 {
 		return nil, err
 	}
 	return recs[0], nil
-}
-
-func scanMemories(rows *sql.Rows) ([]*Record, error) {
-	var out []*Record
-	for rows.Next() {
-		var r Record
-		var kind, status, extra string
-		var sim int64
-		var pinned, disputeArchived int
-		if err := rows.Scan(&r.ID, &kind, &r.Title, &r.Body, &r.SearchText,
-			&r.CreatedAt, &r.UpdatedAt, &r.Branch, &r.Worktree, &r.Author, &r.Source,
-			&r.Confidence, &r.ReinforcementCount, &pinned, &status, &r.SupersededBy,
-			&sim, &extra, &r.SupersedesID, &r.UpvoteCount, &r.NoiseCount, &r.DownvoteCount,
-			&r.LastVerifiedAt, &r.DisputedAt, &r.DisputeReason, &r.ActiveDisputeCount,
-			&disputeArchived, &r.RecallCount); err != nil {
-			return nil, err
-		}
-		r.Kind = Kind(kind)
-		r.Status = status
-		r.Pinned = pinned != 0
-		r.DisputeArchived = disputeArchived != 0
-		r.SimHash = uint64(sim)
-		if extra != "" && extra != "{}" {
-			_ = json.Unmarshal([]byte(extra), &r.Extra)
-		}
-		out = append(out, &r)
-	}
-	return out, rows.Err()
-}
-
-func (e *Engine) loadRefs(ctx context.Context, recs []*Record) error {
-	for _, r := range recs {
-		rows, err := e.st.DB.QueryContext(ctx,
-			`SELECT ref_type, ref_value, anchor_hash FROM memory_refs WHERE memory_id = ?`, r.ID)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var t, v, ah string
-			if err := rows.Scan(&t, &v, &ah); err != nil {
-				rows.Close()
-				return err
-			}
-			r.Refs = append(r.Refs, Ref{Type: RefType(t), Value: v, AnchorHash: ah})
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-	}
-	return nil
 }
 
 func boolToInt(b bool) int {
@@ -473,13 +398,17 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 			excludeIDs[tid] = true
 		}
 		allowReinforce := len(activeTargets) == 0
-		candID, found, mid, ferr := e.findNearDup(ctx, c, nm.Kind, bands, set, excludeIDs, allowReinforce)
+		candID, found, mid, ferr := findNearDup(ctx, c, nm, bands, set, excludeIDs, allowReinforce)
 		if ferr != nil {
 			return ferr
 		}
 		if found {
 			res = RecordResult{ID: candID, Reinforced: true}
-			return e.reinforceAndRefreshTx(ctx, c, candID, nm, now)
+			version, err := e.reinforceLocal(ctx, c, candID, nm, now, 0)
+			if err != nil {
+				return err
+			}
+			return e.markDirty(ctx, c, candID, version)
 		}
 
 		if anyPinned {
@@ -499,7 +428,7 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 				return err
 			}
 		}
-		searchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+		searchText := nm.searchText()
 
 		newID := ids.New()
 		insertNM := nm
@@ -544,90 +473,6 @@ func (e *Engine) record(ctx context.Context, nm NewMemory, mustHold bool) (Recor
 	return res, nil
 }
 
-// midCandidate is an internal pairing of a ConflictCandidate with its Jaccard
-// score so we can sort before returning (highest similarity first).
-type midCandidate struct {
-	cc ConflictCandidate
-	j  float64
-}
-
-// findNearDup returns the id of an active same-kind memory whose body has
-// Jaccard >= dedupThreshold with set (the reinforce target), plus the
-// middle-band candidates (conflictJaccardFloor <= j < dedupThreshold) that are
-// about the same topic without being the same statement — the contradiction
-// suspects Record surfaces. Middle-band candidates are returned sorted by
-// Jaccard descending so the highest-similarity suspects survive the cap in Record.
-func (e *Engine) findNearDup(ctx context.Context, c store.Conn, kind Kind,
-	bands [lshBands]uint64, set map[string]struct{}, excludeIDs map[string]bool, allowReinforce bool) (string, bool, []ConflictCandidate, error) {
-	seen := map[string]bool{}
-	var candidates []string
-	for b := 0; b < lshBands; b++ {
-		rows, err := c.QueryContext(ctx,
-			`SELECT mh.memory_id
-			   FROM memory_minhash mh
-			   JOIN memories m ON m.id = mh.memory_id
-			  WHERE mh.band = ? AND mh.hash = ? AND m.kind = ? AND m.status = 'active'`,
-			b, int64(bands[b]), string(kind))
-		if err != nil {
-			return "", false, nil, err
-		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return "", false, nil, err
-			}
-			if !seen[id] {
-				seen[id] = true
-				candidates = append(candidates, id)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return "", false, nil, err
-		}
-		rows.Close()
-	}
-	var mid []midCandidate
-	for _, id := range candidates {
-		if excludeIDs[id] {
-			continue
-		}
-		var title, body string
-		if err := c.QueryRowContext(ctx,
-			`SELECT title, body FROM memories WHERE id = ?`, id).Scan(&title, &body); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			return "", false, nil, err
-		}
-		j := jaccard(set, shingleSet(body))
-		if j >= dedupThreshold {
-			if allowReinforce {
-				return id, true, nil, nil
-			}
-			mid = append(mid, midCandidate{
-				cc: ConflictCandidate{ID: id, Title: title, Snippet: bodySnippet(body), Reason: "similar wording"},
-				j:  j,
-			})
-			continue
-		}
-		if conflictKinds[kind] && j >= conflictJaccardFloor {
-			mid = append(mid, midCandidate{
-				cc: ConflictCandidate{ID: id, Title: title, Snippet: bodySnippet(body), Reason: "similar wording"},
-				j:  j,
-			})
-		}
-	}
-	// Sort highest Jaccard first so the most-similar suspects survive the cap.
-	sort.SliceStable(mid, func(i, k int) bool { return mid[i].j > mid[k].j })
-	out := make([]ConflictCandidate, len(mid))
-	for i, m := range mid {
-		out[i] = m.cc
-	}
-	return "", false, out, nil
-}
-
 // refConflicts returns active same-kind memories (excluding selfID) anchored to
 // any of the new memory's file/symbol refs — the structural "same topic" signal
 // when wording differs entirely.
@@ -666,65 +511,4 @@ func (e *Engine) refConflicts(ctx context.Context, c store.Conn, kind Kind, self
 		out = append(out, ConflictCandidate{ID: id, Title: title, Snippet: bodySnippet(body), Reason: "shares refs"})
 	}
 	return out, rows.Err()
-}
-
-// reinforce bumps an existing memory's reinforcement_count and confidence,
-// refreshes updated_at, and unions in any new refs. It runs on the caller's
-// transaction connection c.
-//
-// The winning row's body/search_text and its FTS index are intentionally NOT
-// rewritten here: lexical content from a reinforcing restatement is dropped
-// (Phase 1C may revisit), but the unioned refs keep the structural signal —
-// the recall workhorse — current.
-func (e *Engine) reinforceAndRefreshTx(ctx context.Context, c store.Conn, candID string, nm NewMemory, now int64) error {
-	var prevUpdatedAt int64
-	if err := c.QueryRowContext(ctx, `SELECT updated_at FROM memories WHERE id = ?`, candID).Scan(&prevUpdatedAt); err != nil {
-		return err
-	}
-	if err := e.reinforce(ctx, c, candID, nm, now); err != nil {
-		return err
-	}
-	hashChanged := false
-	for _, r := range nm.Refs {
-		if (r.Type != RefFile && r.Type != RefSymbol) || r.AnchorHash == "" {
-			continue
-		}
-		res, err := c.ExecContext(ctx,
-			`UPDATE memory_refs SET anchor_hash = ?
-			  WHERE memory_id = ? AND ref_type = ? AND ref_value = ? AND anchor_hash <> ?`,
-			r.AnchorHash, candID, string(r.Type), r.Value, r.AnchorHash)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			hashChanged = true
-		}
-	}
-	dirtyAt := now
-	if hashChanged {
-		dirtyAt = max(prevUpdatedAt+1, now)
-		if _, err := c.ExecContext(ctx, `UPDATE memories SET updated_at = ? WHERE id = ?`, dirtyAt, candID); err != nil {
-			return err
-		}
-	}
-	return e.markDirty(ctx, c, candID, dirtyAt)
-}
-
-func (e *Engine) reinforce(ctx context.Context, c store.Conn, id string, nm NewMemory, now int64) error {
-	if _, err := c.ExecContext(ctx,
-		`UPDATE memories
-		    SET reinforcement_count = reinforcement_count + 1,
-		        updated_at = ?,
-		        confidence = MIN(1.0, confidence + 0.1)
-		  WHERE id = ?`, now, id); err != nil {
-		return err
-	}
-	for _, r := range nm.Refs {
-		if _, err := c.ExecContext(ctx,
-			`INSERT OR IGNORE INTO memory_refs(memory_id, ref_type, ref_value, anchor_hash)
-			 VALUES (?,?,?,?)`, id, string(r.Type), r.Value, r.AnchorHash); err != nil {
-			return err
-		}
-	}
-	return nil
 }

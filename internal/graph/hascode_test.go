@@ -35,6 +35,11 @@ func TestHasCode(t *testing.T) {
 			writeFile(t, dir, "A.java", "class A {}")
 			writeFile(t, dir, "README.md", "# a")
 			return dir, false, nil
+		}, true, true},
+		{"git, only documentation", func(t *testing.T) (string, bool, []string) {
+			dir := repo(t)
+			writeFile(t, dir, "README.md", "# a")
+			return dir, false, nil
 		}, false, true},
 		{"git, committed Go file deleted", func(t *testing.T) (string, bool, []string) {
 			dir := repo(t)

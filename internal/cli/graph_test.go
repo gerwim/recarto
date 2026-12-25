@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,7 +11,33 @@ import (
 	"testing"
 
 	"github.com/gerwim/recarto/internal/graph"
+	"github.com/gerwim/recarto/internal/parse/grammar"
 )
+
+func TestGraphLanguagesOutsideRepo(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var out bytes.Buffer
+	if err := Run([]string{"graph", "languages"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range grammar.IDs() {
+		patterns := grammar.FilePatterns(id)
+		if !strings.Contains(out.String(), id+" ") || len(patterns) == 0 {
+			t.Errorf("missing language %s in %q", id, out.String())
+		}
+		for _, pat := range patterns {
+			if !strings.Contains(out.String(), pat) {
+				t.Errorf("missing %s file pattern %s", id, pat)
+			}
+			if strings.HasPrefix(pat, ".") {
+				pat = "sample" + pat
+			}
+			if got, _ := grammar.ForPath("dir/" + pat); got != id {
+				t.Errorf("%s matches %s, want %s", pat, got, id)
+			}
+		}
+	}
+}
 
 // writeRepoFile writes content to a file at wt/rel, creating it with 0o644.
 func writeRepoFile(t *testing.T, wt, rel, content string) {
@@ -285,7 +312,7 @@ func TestGraphCallersReadInCallsDirection(t *testing.T) {
 	if iOuter < 0 || iMiddle < 0 || iTarget < 0 {
 		t.Fatalf("expected Outer→Middle→Target chain, got:\n%s", s)
 	}
-	if !(iOuter < iMiddle && iMiddle < iTarget) {
+	if iOuter >= iMiddle || iMiddle >= iTarget {
 		t.Errorf("callers chain must read outer→inner→target (calls direction); got order Outer@%d Middle@%d Target@%d:\n%s", iOuter, iMiddle, iTarget, s)
 	}
 }
@@ -314,7 +341,7 @@ func TestGraphCalleesReadInCallsDirection(t *testing.T) {
 	}
 	iOuter := bytes.Index(out.Bytes(), []byte("Outer"))
 	iMiddle := bytes.Index(out.Bytes(), []byte("Middle"))
-	if iOuter < 0 || iMiddle < 0 || !(iOuter < iMiddle) {
+	if iOuter < 0 || iMiddle < 0 || iOuter >= iMiddle {
 		t.Errorf("callees must read queried→callee (Outer before Middle); got:\n%s", out.String())
 	}
 }
@@ -325,7 +352,7 @@ func TestGraphImplementations(t *testing.T) {
 	a.Git.Worktree = wt
 	if err := os.WriteFile(filepath.Join(wt, "Greet.cs"),
 		[]byte("namespace N;\ninterface IGreeter { string Greet(); }\n"+
-			"class EnglishGreeter : IGreeter { public string Greet() => \"hi\"; }\n"+
+			"class EnglishGreeter : ExternalBase, IGreeter { public string Greet() => \"hi\"; }\n"+
 			"class FrenchGreeter : IGreeter { public string Greet() => \"salut\"; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -350,6 +377,21 @@ func TestGraphImplementations(t *testing.T) {
 	if !bytes.Contains(flagged.Bytes(), []byte("EnglishGreeter")) ||
 		!bytes.Contains(flagged.Bytes(), []byte("FrenchGreeter")) {
 		t.Errorf("impls with a trailing --limit flag must still find implementers, got %q", flagged.String())
+	}
+	var byName bytes.Buffer
+	if err := Graph(t.Context(), a, &byName, []string{"impls", "ExternalBase"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(byName.String(), "EnglishGreeter") || !strings.Contains(byName.String(), "base matched by name only") {
+		t.Errorf("missing external-base evidence: %q", byName.String())
+	}
+	var bases bytes.Buffer
+	if err := Graph(context.Background(), a, &bases, []string{"impls", "EnglishGreeter", "--super"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(bases.String(), "[unresolved] ExternalBase  (no indexed definition)") ||
+		!strings.Contains(bases.String(), "[interface] N.IGreeter") {
+		t.Errorf("impls should distinguish missing and indexed supertypes, got %q", bases.String())
 	}
 }
 
@@ -458,8 +500,7 @@ func TestGraphSnippetBySymbol(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	os.WriteFile(filepath.Join(wt, "a.go"),
-		[]byte("package p\n\nfunc Uniq() int {\n\treturn 7\n}\n"), 0o644)
+	writeRepoFile(t, wt, "a.go", "package p\n\nfunc Uniq() int {\n\treturn 7\n}\n")
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -479,10 +520,8 @@ func TestGraphSnippetBySymbolAmbiguous(t *testing.T) {
 	a := newTestApp(t, "main")
 	wt := t.TempDir()
 	a.Git.Worktree = wt
-	if err := os.WriteFile(filepath.Join(wt, "a.go"), []byte("package a\n\nfunc Dup() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(wt, "b.go"), []byte("package b\n\nfunc Dup() {}\n"), 0o644)
+	writeRepoFile(t, wt, "a.go", "package a\n\nfunc Dup() {}\n")
+	writeRepoFile(t, wt, "b.go", "package b\n\nfunc Dup() {}\n")
 	if err := Index(context.Background(), a, &bytes.Buffer{}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -693,6 +732,21 @@ func TestGraphGrepOffset(t *testing.T) {
 	if !strings.Contains(out, "t.go:3") || strings.Contains(out, "t.go:2") {
 		t.Errorf("offset=1 must return only the second match (t.go:3):\n%s", out)
 	}
+	buf.Reset()
+	if err := Graph(t.Context(), a, &buf, []string{"grep", "needle", "--offset=1", "--max-per-file=1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "showing 0 of 2") || !strings.Contains(buf.String(), "--max-per-file") {
+		t.Errorf("a capped empty page should explain how to see the rest: %q", buf.String())
+	}
+	buf.Reset()
+	if err := Graph(t.Context(), a, &buf, []string{"grep", "needle", "--offset=30"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "2 total") {
+		t.Errorf("an overshoot should preserve the total: %q", buf.String())
+	}
+
 }
 
 func TestGraphSnippetPrintsPathHeader(t *testing.T) {
@@ -728,11 +782,51 @@ func TestGraphCallersMarksTestCallers(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "helperT [test]") && !strings.Contains(out, "helperT [test·") {
 		// label order: name, then [test], then [resolution·confidence] — assert leniently on "helperT" + "[test]"
-		if !(strings.Contains(out, "helperT") && strings.Contains(out, "[test]")) {
+		if !strings.Contains(out, "helperT") || !strings.Contains(out, "[test]") {
 			t.Errorf("test caller must carry a [test] marker:\n%s", out)
 		}
 	}
 	if !strings.Contains(out, "every caller shown is test code") {
 		t.Errorf("all-test callers must print the steer note:\n%s", out)
+	}
+}
+
+func TestGraphTaskAndImpact(t *testing.T) {
+	a := newTestApp(t, "main")
+	a.Git.Worktree = t.TempDir()
+	writeRepoFile(t, a.Git.Worktree, "billing.go", "package shop\ntype Price int\nfunc GetPrice() {}\nfunc Calculate() { GetPrice() }\n")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"context", "Fix", "GetPrice", "--token-budget", "180"}, "GetPrice"},
+		{[]string{"context", "Price", "--overview"}, "GetPrice"},
+		{[]string{"context", "GetPrice", "--include-snippet"}, "func GetPrice()"},
+		{[]string{"context", "GetPrice", "--evidence", "passages_v1"}, "func GetPrice()"},
+		{[]string{"context", "GetPrice", "--evidence=passages_v1"}, "func GetPrice()"},
+		{[]string{"context", "What does GetPrice do?", "--evidence=auto_v1"}, "func GetPrice()"},
+		{[]string{"impact", "GetPrice", "--depth=1", "--token-budget", "180"}, "Calculate"},
+	} {
+		var out bytes.Buffer
+		if err := Graph(context.Background(), a, &out, tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if !json.Valid(out.Bytes()) || !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("%v: %s", tc.args, out.String())
+		}
+	}
+	for _, args := range [][]string{
+		{"context"}, {"impact", "X", "--depth", "5"},
+		{"impact", "X", "--token-budget=zero"}, {"context", "X", "--depth=2"},
+		{"impact", "X", "--include-snippet"}, {"impact", "Price", "--overview"},
+		{"context", "Price", "--overview=yes"},
+		{"impact", "X", "--evidence=passages_v1"}, {"context", "Price", "--evidence"},
+		{"context", "Price", "--evidence=unknown"},
+		{"context", "Price", "--evidence=passages_v1", "--include-snippet"},
+		{"context", "Price", "--evidence=auto_v1", "--include-snippet"},
+	} {
+		if err := Graph(context.Background(), a, &bytes.Buffer{}, args); err == nil {
+			t.Errorf("accepted %v", args)
+		}
 	}
 }

@@ -155,6 +155,8 @@ func TestParsePythonBindingShapes(t *testing.T) {
 		"Area", "geo.Area", `"Area"`, "Area[int]", "geo.Area[int]", "Optional[Area]",
 		"Optional[geo.Area]", `Optional["Area"]`, "typing.Optional[Area]", "typing.Optional[geo.Area]",
 		`typing.Optional["Area"]`, "Area | None", "geo.Area | None",
+		"None | Area", "(None | geo.Area)", "Optional[Area[int]]", "typing.Annotated[Area, 'trace']",
+		"Annotated[geo.Area, 1]", "'geo.Area'", "'Area | None'",
 	} {
 		for _, c := range []struct{ src, want string }{
 			{"def f(x: " + ty + "): pass", "x:Area"},
@@ -177,10 +179,18 @@ func TestParsePythonBindingShapes(t *testing.T) {
 	}
 	// Neither a lowercase callee (a function, by PEP 8) nor a bare Optional, nor a
 	// list of T, says what x is.
-	for _, src := range []string{"x = make()", "x = Area.create()", "def f(x: Optional): pass", "def f(x: Optional[A, B]): pass", "def f(*x: Area): pass"} {
+	for _, src := range []string{"x = make()", "x = Area.create()", "def f(x: Optional): pass", "def f(x: Optional[A, B]): pass", "def f(*x: Area): pass",
+		"def f(x: A | B): pass", "def f(x: 'A | B'): pass", "def f(x: typing.Optional[A, B]): pass"} {
 		if b := parsePy(src).Bindings; len(b) != 0 {
 			t.Errorf("%q: bindings %v, want none", src, b)
 		}
+	}
+	var got []string
+	for _, b := range parsePy("x: Area = SubArea()\ny = Über()").Bindings {
+		got = append(got, b.Name+":"+b.TypeName)
+	}
+	if !slices.Equal(got, []string{"x:Area", "y:Über"}) {
+		t.Errorf("annotated and inferred bindings: %v", got)
 	}
 }
 
@@ -342,5 +352,39 @@ func TestParsePythonModules(t *testing.T) {
 		if want := strings.Split(c.want, "; "); !slices.Equal(got, want) {
 			t.Errorf("%s %q: %q, want %q", c.path, c.src, got, want)
 		}
+	}
+}
+
+func TestPythonBaseOrder(t *testing.T) {
+	parse := pythonParser(t)
+	var hashes []string
+	for i, src := range []string{
+		"class Entry(Primary, cache.Backup): pass",
+		"class Entry(Primary,\n    # fallback\n    cache.Backup): pass",
+		"class Entry(cache.Backup, Primary): pass",
+	} {
+		result := parse(src)
+		var names []string
+		var previous uint
+		for _, e := range result.Edges {
+			if e.Kind == "extends" {
+				if e.StartByte <= previous {
+					t.Fatalf("base order lost: %v", result.Edges)
+				}
+				previous = e.StartByte
+				names = append(names, e.DstName)
+			}
+		}
+		want := []string{"Primary", "Backup"}
+		if i == 2 {
+			slices.Reverse(want)
+		}
+		if !slices.Equal(names, want) || len(result.Symbols) != 1 {
+			t.Fatalf("%q: got %v, want %v", src, names, want)
+		}
+		hashes = append(hashes, result.Symbols[0].BodyHash)
+	}
+	if hashes[0] != hashes[1] || hashes[0] == hashes[2] {
+		t.Errorf("only changing base order should affect body hashes: %v", hashes)
 	}
 }

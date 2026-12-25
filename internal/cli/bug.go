@@ -11,10 +11,86 @@ import (
 	"github.com/gerwim/recarto/internal/memory"
 )
 
+type bugAddFlags struct {
+	msg         string
+	cause       string
+	fix         string
+	file        string
+	symbols     string
+	tags        string
+	allowSecret bool
+}
+
+func parseBugAddFlags(w io.Writer, args []string) (bf bugAddFlags, helped bool, err error) {
+	fs := flag.NewFlagSet("bug add", flag.ContinueOnError)
+	fs.SetOutput(w)
+	msg := fs.String("error", "", "error message or user complaint (required)")
+	var causeVal string
+	// --cause is the short form; --root-cause mirrors the record_bug MCP tool's
+	// field name so the two surfaces stay in sync. Both write the same value.
+	fs.StringVar(&causeVal, "cause", "", "root cause")
+	fs.StringVar(&causeVal, "root-cause", "", "root cause (alias of --cause)")
+	fix := fs.String("fix", "", "what fixed it")
+	file := fs.String("file", "", "file that was fixed")
+	symbols := fs.String("symbols", "", "comma-separated related symbol names")
+	tags := fs.String("tags", "", "comma-separated tags")
+	allowSecret := fs.Bool("allow-secret", false, "allow content that looks like a secret")
+	helped, err = parseFlags(fs, args)
+	if err != nil || helped {
+		return bugAddFlags{}, helped, err
+	}
+	if *msg == "" {
+		return bugAddFlags{}, false, fmt.Errorf("bug add: --error is required")
+	}
+	return bugAddFlags{
+		msg:         *msg,
+		cause:       causeVal,
+		fix:         *fix,
+		file:        *file,
+		symbols:     *symbols,
+		tags:        *tags,
+		allowSecret: *allowSecret,
+	}, false, nil
+}
+
+func parseBugSearchFlags(w io.Writer, args []string) (hint string, helped bool, err error) {
+	fs := flag.NewFlagSet("bug search", flag.ContinueOnError)
+	fs.SetOutput(w)
+	helped, err = parseFlags(fs, args)
+	if err != nil || helped {
+		return "", helped, err
+	}
+	return strings.Join(fs.Args(), " "), false, nil
+}
+
+func checkBugArgs(w io.Writer, args []string) (helped bool, err error) {
+	if len(args) == 0 {
+		return false, fmt.Errorf("bug: subcommand required (add|search)")
+	}
+	if isHelpToken(args[0]) {
+		_, err := fmt.Fprintln(w, "usage: recarto bug <add|search> [flags]")
+		return true, err
+	}
+	switch args[0] {
+	case "add":
+		_, helped, err = parseBugAddFlags(w, args[1:])
+		return helped, err
+	case "search":
+		_, helped, err = parseBugSearchFlags(w, args[1:])
+		return helped, err
+	default:
+		return false, fmt.Errorf("bug: unknown subcommand %q (add|search)", args[0])
+	}
+}
+
 // Bug dispatches `bug add` and `bug search`.
 func Bug(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("bug: subcommand required (add|search)")
+	}
+	if isHelpToken(args[0]) {
+		_, err := fmt.Fprintln(w, "usage: recarto bug <add|search> [flags]")
+		return err
 	}
 	switch args[0] {
 	case "add":
@@ -28,55 +104,39 @@ func Bug(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 
 // bugAdd records a kind=bug memory with structured OpenWolf-style fields in Extra.
 func bugAdd(ctx context.Context, a *app.App, w io.Writer, args []string) error {
-	fs := flag.NewFlagSet("bug add", flag.ContinueOnError)
-	fs.SetOutput(w)
-	msg := fs.String("error", "", "error message or user complaint (required)")
-	var causeVal string
-	// --cause is the short form; --root-cause mirrors the record_bug MCP tool's
-	// field name so the two surfaces stay in sync. Both write the same value.
-	fs.StringVar(&causeVal, "cause", "", "root cause")
-	fs.StringVar(&causeVal, "root-cause", "", "root cause (alias of --cause)")
-	cause := &causeVal
-	fix := fs.String("fix", "", "what fixed it")
-	file := fs.String("file", "", "file that was fixed")
-	symbols := fs.String("symbols", "", "comma-separated related symbol names")
-	tags := fs.String("tags", "", "comma-separated tags")
-	allowSecret := fs.Bool("allow-secret", false, "allow content that looks like a secret")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	bf, helped, err := parseBugAddFlags(w, args)
+	if err != nil || helped {
 		return err
-	}
-	if *msg == "" {
-		return fmt.Errorf("bug add: --error is required")
 	}
 
 	extra := map[string]any{
-		"error_message": *msg,
-		"root_cause":    *cause,
-		"fix":           *fix,
-		"file":          *file,
+		"error_message": bf.msg,
+		"root_cause":    bf.cause,
+		"fix":           bf.fix,
+		"file":          bf.file,
 	}
-	if tg := splitCSV(*tags); len(tg) > 0 {
+	if tg := splitCSV(bf.tags); len(tg) > 0 {
 		extra["tags"] = tg
 	}
 	// Only --file becomes a structural ref (the recall dimension that resurfaces a
 	// bug when that file is touched). --tags are descriptive metadata kept in Extra,
 	// not structural RefTag entries, so they don't skew structural scoring.
 	var refs []memory.Ref
-	if *file != "" {
-		refs = append(refs, memory.Ref{Type: memory.RefFile, Value: memory.RelFileRef(a.Git.Worktree, *file)})
+	if bf.file != "" {
+		refs = append(refs, memory.Ref{Type: memory.RefFile, Value: memory.RelFileRef(a.Git.Worktree, bf.file)})
 	}
-	for _, s := range splitCSV(*symbols) {
+	for _, s := range splitCSV(bf.symbols) {
 		refs = append(refs, memory.Ref{Type: memory.RefSymbol, Value: s})
 	}
 	// The body carries error + fix so the lexical index can match either.
-	body := *msg
-	if *fix != "" {
-		body = *msg + " — fix: " + *fix
+	body := bf.msg
+	if bf.fix != "" {
+		body = bf.msg + " — fix: " + bf.fix
 	}
 
 	id, reinforced, _, err := a.Engine.Record(ctx, memory.NewMemory{
 		Kind:        memory.KindBug,
-		Title:       *msg,
+		Title:       bf.msg,
 		Body:        body,
 		Refs:        refs,
 		Branch:      a.Git.Branch,
@@ -84,7 +144,7 @@ func bugAdd(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 		Author:      "cli",
 		Source:      "cli",
 		Extra:       extra,
-		AllowSecret: *allowSecret,
+		AllowSecret: bf.allowSecret,
 	})
 	if err != nil {
 		return err
@@ -99,13 +159,12 @@ func bugAdd(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 
 // bugSearch is OpenWolf "bug search" parity: a recall restricted to kind=bug.
 func bugSearch(ctx context.Context, a *app.App, w io.Writer, args []string) error {
-	fs := flag.NewFlagSet("bug search", flag.ContinueOnError)
-	fs.SetOutput(w)
-	if helped, err := parseFlags(fs, args); err != nil || helped {
+	hint, helped, err := parseBugSearchFlags(w, args)
+	if err != nil || helped {
 		return err
 	}
 	set, err := a.Engine.Recall(ctx, memory.RecallQuery{
-		TaskHint: strings.Join(fs.Args(), " "),
+		TaskHint: hint,
 		Kind:     memory.KindBug,
 		Branch:   a.Git.Branch,
 	})
@@ -122,11 +181,19 @@ func bugSearch(ctx context.Context, a *app.App, w io.Writer, args []string) erro
 		if title == "" {
 			title = "(untitled)"
 		}
-		// Include the kind: recall always includes pinned do_not_repeat memories
-		// (budget-exempt), so a result here isn't guaranteed to be a bug.
-		fmt.Fprintf(w, "• [%s] %s  (score %.3f)\n", r.Record.Kind, title, r.Score)
-		if fix, ok := r.Record.Extra["fix"].(string); ok && fix != "" {
-			fmt.Fprintf(w, "    fix: %s\n", fix)
+		if _, err := fmt.Fprintf(w, "• [%s] %s  (score %.3f)\n", r.Record.Kind, title, r.Score); err != nil {
+			return err
+		}
+		fix, _ := r.Record.Extra["fix"].(string)
+		cause, _ := r.Record.Extra["root_cause"].(string)
+		switch {
+		case fix != "":
+			_, err = fmt.Fprintf(w, "    fix: %s\n", fix)
+		case cause != "":
+			_, err = fmt.Fprintf(w, "    cause: %s\n", cause)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

@@ -4,7 +4,8 @@ import (
 	"bufio"
 	_ "embed"
 	"strings"
-	"unicode"
+
+	"github.com/gerwim/recarto/internal/terms"
 )
 
 //go:embed synonyms.txt
@@ -46,20 +47,6 @@ func appendUniqueStr(s []string, v string) []string {
 	return append(s, v)
 }
 
-// queryStopwords are natural-language function words that carry no signal for a
-// symbol search. A natural-language query ("how long to drive between two
-// locations") is mostly stopwords; dropping them keeps the FTS MATCH focused on
-// the content terms so bm25 is not diluted by ubiquitous tokens.
-var queryStopwords = map[string]bool{
-	"a": true, "an": true, "the": true, "of": true, "to": true, "in": true,
-	"into": true, "for": true, "and": true, "or": true, "on": true, "at": true,
-	"by": true, "with": true, "is": true, "are": true, "be": true, "as": true,
-	"how": true, "whether": true, "may": true, "can": true, "do": true, "does": true,
-	"that": true, "this": true, "from": true, "between": true, "two": true,
-	"it": true, "its": true, "their": true, "which": true, "what": true,
-	"when": true, "where": true, "who": true, "a's": true, "per": true,
-}
-
 // baseTerms turns a free-text query into the deduped lowercase term set used for
 // the PRIMARY FTS MATCH: it identifier-splits each word (camelCase + separators)
 // and drops stopwords, but does NOT add synonyms. Splitting mirrors how symbol
@@ -72,18 +59,18 @@ func baseTerms(q string) []string {
 	var out []string
 	add := func(w string) {
 		lw := strings.ToLower(strings.TrimSpace(w))
-		if lw == "" || seen[lw] || queryStopwords[lw] {
+		if lw == "" || seen[lw] || terms.IsStopword(lw) {
 			return
 		}
 		seen[lw] = true
 		out = append(out, lw)
 	}
-	fields := strings.FieldsFunc(q, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '_' || r == '-' || r == '.' || r == '/' || r == ','
+	fields := strings.FieldsFuncSeq(q, func(r rune) bool {
+		return terms.Separator(r) || r == ','
 	})
-	for _, f := range fields {
+	for f := range fields {
 		add(f)
-		for _, c := range splitCamel(f) {
+		for _, c := range terms.Camel(f) {
 			add(c)
 		}
 	}
@@ -107,7 +94,7 @@ func withSynonyms(terms []string) []string {
 		add(t)
 	}
 	for _, t := range terms {
-		for _, syn := range graphSynonyms[t] {
+		for _, syn := range codeAliases(t) {
 			add(syn)
 		}
 	}
@@ -127,7 +114,11 @@ func expandQueryTerms(q string) []string {
 // rarely matches every term against one symbol, so AND returned "(no matches)";
 // with OR, partial matches surface and bm25 ranks the fullest match first. An
 // empty term set yields a query that matches nothing.
-func orMatch(terms []string) string {
+func orMatch(terms []string) string { return joinMatch(terms, " OR ") }
+
+// joinMatch treats each term as literal text. Only the search pass
+// supplies the operator, never the incoming query.
+func joinMatch(terms []string, operator string) string {
 	if len(terms) == 0 {
 		return `""`
 	}
@@ -135,7 +126,7 @@ func orMatch(terms []string) string {
 	for i, t := range terms {
 		quoted[i] = `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
 	}
-	return strings.Join(quoted, " OR ")
+	return strings.Join(quoted, operator)
 }
 
 // minLen returns the terms whose length is at least n. The FTS5 trigram

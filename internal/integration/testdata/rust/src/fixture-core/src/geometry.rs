@@ -59,8 +59,26 @@ pub mod units { //# def module units
     pub struct Meters(pub f64); //# def struct units.Meters
 
     impl Meters { //# def impl units.Meters
+        pub fn raw_distance(&self) -> f64 { //# def method units.Meters.raw_distance
+            self.0
+        }
+
         pub fn to_km(&self) -> f64 { //# def method units.Meters.to_km
+            self.raw_distance() / 1000.0 //# ref raw_distance; call units.Meters.to_km -> units.Meters.raw_distance
+        }
+    }
+}
+
+pub mod calibrated { //# def module calibrated
+    pub struct Meters(pub f64); //# def struct calibrated.Meters
+
+    impl Meters { //# def impl calibrated.Meters
+        pub fn raw_distance(&self) -> f64 { //# def method calibrated.Meters.raw_distance
             self.0 / 1000.0
+        }
+
+        pub fn length_cm(&self) -> f64 { //# def method calibrated.Meters.length_cm
+            self.raw_distance() * 100.0 //# ref raw_distance; call calibrated.Meters.length_cm -> calibrated.Meters.raw_distance
         }
     }
 }

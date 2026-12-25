@@ -46,6 +46,7 @@ var (
 	RecentBugs      = add(sessionStart, "recent-bugs", "List recently recorded bugs")
 	RecentChanges   = add(sessionStart, "recent-changes", "Summarize code changes since your last session")
 
+	TaskContext   = add(whileWorking, "task-context", "Show matching code and notes for named symbols")
 	BugWarnings   = add(whileWorking, "bug-warnings", "Warn about known bugs in a file you read or edit")
 	Guidance      = add(whileWorking, "guidance", "Show a file's do-not-repeats, decisions and learnings")
 	Todos         = add(whileWorking, "todos", "Track open work as todos that resurface until done")

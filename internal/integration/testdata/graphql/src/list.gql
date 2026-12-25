@@ -1,0 +1,10 @@
+query ListReadings($max: Int) { ## def query ListReadings
+  readings(filter: { limit: $max }) { ## ref limit; ref readings
+    ...Details ## ref Details; link ListReadings -> Details
+  }
+}
+
+fragment Details on Reading { ## def fragment Details; ref Reading; link Details -> Reading
+  amount ## ref amount
+  unit ## ref unit
+}

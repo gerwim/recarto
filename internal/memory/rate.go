@@ -258,17 +258,6 @@ func sortedVotes(votes map[string]SessionVote) []SessionVote {
 	return out
 }
 
-func (e *Engine) loadVotes(ctx context.Context, recs []*Record) error {
-	for _, r := range recs {
-		m, err := loadVotesTx(ctx, e.st.DB, r.ID)
-		if err != nil {
-			return err
-		}
-		r.Votes = sortedVotes(m)
-	}
-	return nil
-}
-
 func loadVotesTx(ctx context.Context, c store.Conn, memoryID string) (map[string]SessionVote, error) {
 	rows, err := c.QueryContext(ctx,
 		`SELECT session_id, verdict, reason, at FROM memory_votes WHERE memory_id = ?`,
@@ -440,7 +429,7 @@ func (e *Engine) rateWithReplacementTx(ctx context.Context, c store.Conn, in Rat
 		SupersedesID: in.ID,
 	}
 	newID := ids.New()
-	repSearchText := BuildSearchText(nm.Title, nm.Body, nm.Refs)
+	repSearchText := nm.searchText()
 	set := shingleSet(nm.Body)
 	bands := bandHashes(minHashSignature(set))
 	sim := simHash64(set)
@@ -652,20 +641,5 @@ func (e *Engine) ListDisputed(ctx context.Context, branch string) ([]*Record, er
 		args = append(args, branch)
 	}
 	q += ` ORDER BY disputed_at DESC, id`
-	rows, err := e.st.DB.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return nil, err
-	}
-	if err := e.loadVotes(ctx, recs); err != nil {
-		return nil, err
-	}
-	return recs, nil
+	return e.readRecords(ctx, true, q, args...)
 }

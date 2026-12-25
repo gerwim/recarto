@@ -60,7 +60,8 @@ func TestQueryOutputsStableAcrossIndexOrder(t *testing.T) {
 		for _, r := range qres {
 			out = append(out, fmt.Sprintf("query %s %s:%d", r.QualifiedName, r.Path, r.Line))
 		}
-		chains, err := e.TraceCallPath(ctx, wt, "Helper", "callers", 3)
+		result, err := e.TraceCallPath(ctx, wt, "Helper", "callers", 3, 0)
+		chains := result.Chains
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +86,7 @@ func TestQueryOutputsStableAcrossIndexOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := e.IndexFile(ctx, wt, p, content, info.ModTime().UnixMilli(), info.Size()); err != nil {
+			if err := e.IndexFile(ctx, wt, p, content, info.ModTime().UnixNano(), info.Size()); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -45,23 +45,10 @@ func (e *Engine) CompleteTodo(ctx context.Context, id string) (bool, error) {
 // updated first — the open-work list for `recarto todo list` and a tier the
 // session-start baseline also draws on.
 func (e *Engine) ActiveTodos(ctx context.Context, branch string, limit int) ([]*Record, error) {
-	rows, err := e.st.DB.QueryContext(ctx,
-		selectMemoriesSQL+`
+	return e.readRecords(ctx, false, selectMemoriesSQL+`
 		  WHERE status='active' AND kind='todo'
 		    AND (branch IS NULL OR branch=?)
-		  ORDER BY updated_at DESC LIMIT ?`, branch, limit)
-	if err != nil {
-		return nil, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return nil, err
-	}
-	return recs, nil
+		  ORDER BY updated_at DESC,id LIMIT ?`, branch, limit)
 }
 
 // TodosForCode returns active kind=todo memories referencing any of the given

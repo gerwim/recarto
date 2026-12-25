@@ -1,0 +1,81 @@
+title	body	task
+Partial deployment	Only switch the public release pointer after every asset has been copied and verified. Keep the previous version reachable for a day.	People see broken images during a rollout. When can we put the new site live?
+Certificate reload	The reverse proxy watches the parent directory. Replace the PEMs via rename so the watcher sees both files together.	The gateway still presents the old TLS certificate after renewal. How should we publish the files?
+Compressed responses	Set Vary to Accept-Encoding for the HTML cache. A gzip copy must never be served to a client requesting identity.	A browser that doesn't understand compression got unreadable markup. What did we decide about caching variants?
+Unacknowledged jobs	The broker will redeliver outstanding messages on disconnect. Acknowledge only after the worker commits its changes.	If a consumer crashes halfway through a job, what makes the queue retry it?
+Playback position	Store progress by episode and profile, merging only writes from the latest viewing session.	A second person on the same account starts a show in the middle. What's the rule for resuming?
+Subtitle timing	Imported cue boundaries use milliseconds since the start of the media. Apply the track offset once when decoding.	The captions are out of sync. Where should we apply the timing correction?
+Transcoded previews	Thumbnail generation uses the first non-black keyframe in the proxy file. Do not seek in the source movie during listing.	Opening a gallery is slow because we extract a still from each original video. What was the cheaper approach?
+Draft publication	Editing a published article creates a private revision. The public route resolves the last approved revision until moderation finishes.	Why can't visitors see my changes to a blog post yet?
+Deleted attachments	A sweep may reclaim an object only after its last reference is removed and the retention window closes.	The same upload belongs to two pages. Can deleting one page remove the underlying file?
+Archive extraction	Resolve the destination for each incoming entry under the staging root and reject links that escape it.	What stops an imported zip from writing outside the temporary directory?
+Language selection	An explicit locale on the profile wins over the language advertised by the browser. Fall back to the workspace default.	How does the app decide whether a page should appear in French or English?
+Working hours	Expand recurring availability in the owner's time zone before converting each occurrence to UTC.	A weekly appointment moved by an hour after the clocks changed. How do we keep it at the same local time?
+Month boundaries	For a reporting period use an inclusive start and an exclusive start of the following period. Never subtract a millisecond.	Does a measurement at midnight on April first count towards March's report?
+Imported coordinates	Survey files provide northing before easting. Convert to longitude first before sending points to the map renderer.	Pins are in the wrong hemisphere after importing surveys. Which axis order do we expect?
+Offline directions	Cache route geometry and instructions together under a trip version. Evict both when a reroute is accepted.	How can a driver see old turns after choosing a different route with no signal?
+Unit conversions	Keep distances in metres in storage. Convert to the user's preferred unit only in the display layer.	Should the backend rewrite saved trip lengths when someone switches to miles?
+Shared calendars	Give a subscriber a distinct revocable feed URL per calendar. Revoking a subscription does not invalidate anyone else's link.	Can we stop one person syncing team events without disconnecting the others?
+Device pairing	The television displays a short code. Approval from a signed-in phone binds it to the waiting device session.	How do I log into the TV app without typing my password on the remote?
+Concurrent uploads	Chunks can arrive in any sequence. Compare the final received byte ranges to the declared file size before marking the transfer complete.	The last part arrived early. How can we tell when the whole upload has landed?
+Storage quotas	Reserve the declared length before starting a transfer and release abandoned reservations on expiry.	How do we prevent several simultaneous uploads from going over the space allowance?
+Image orientation	Apply EXIF rotation before cropping and strip the tag from derivative files.	Why is a photo taken on a phone sideways after we generate its square avatar?
+Text selection	Snap both ends of a highlight to grapheme boundaries, even when the editor reports UTF-16 offsets.	Selecting part of a word splits a family emoji. What should the editor do instead?
+Keyboard shortcuts	Ignore global hotkeys while the focus owner is editable or a composition is in progress.	Typing in Japanese triggers actions in the rest of the window. Which input state should stop those commands?
+Notification digest	Build the daily summary from unread events only and skip sending a message when there are none.	Someone read everything on the website. Should they still get the roundup email?
+Read receipts	Mark a thread seen only when it is visible in the foreground tab. Prefetching the conversation must not clear its badge.	Why did the unread count disappear even though I never opened that chat?
+Activity retention	The event stream keeps ninety days online. Older entries can only be accessed through the archive export.	How far back can I scroll through the audit history before needing a download?
+Anonymous metrics	Drop query strings and dynamic path segments before grouping endpoint timings. Never use a raw request URL as a label.	How should we avoid leaking account numbers into HTTP latency charts?
+Crash reporting	Only send diagnostic bundles after the user opts in. Keep a local copy for manual export when collection is disabled.	If automatic telemetry is off, can a user still share a failure report with support?
+Rate display	Round averages only after merging sums and sample counts. A missing interval is not a measurement of zero.	Our dashboard shows the wrong mean across sensors with different sampling frequencies. How do we combine the data?
+Sampling pressure	The exporter discards debug events first when its buffer is full. The request thread never waits for a drain.	Do application requests block if the log collector can't keep up?
+Database failover	After promoting a replica, close pooled connections to the old primary and resolve the writer address again.	Why are queries still reaching the read-only server after the database leader changed?
+Schema rollback	Keep the old column populated until the last consumer of the previous schema has been retired.	When is it safe to stop writing both versions of a field during a migration?
+Swift task ownership	The view model cancels its observation task on teardown. Capture self weakly until the next event arrives.	Why does closing an iOS screen leave its model alive?
+Gradle dependency locking	Update the lock file with the same build configuration used by CI. Commit it alongside changes to declared versions.	The Android build works locally but the dependency check fails on the runner. What else has to be updated?
+Rust feature flags	Build the shared crate with default features disabled for WebAssembly. Enable the filesystem adapter only for native hosts.	How do I stop the Rust browser target from pulling in the disk backend?
+JavaScript bundling	Keep modules with registration side effects in the package manifest's sideEffects list, even if they export nothing.	Why do our plugins vanish from the production bundle when tree shaking is enabled?
+Python event loop	The SDK client is bound to the async loop that constructed it. Create a fresh instance inside each test fixture.	What causes a future attached to a different loop when pytest runs the whole suite?
+Go range buffers	Clone scanner.Bytes before handing work to another goroutine. The scanner reuses its backing array on the next read.	Why do lines change underneath our concurrent Go parser?
+.NET tracked queries	Use a separate DbContext per concurrent operation. Await the active query before reusing a context.	Entity Framework complains about a second operation on the same instance. How should parallel reads be arranged?
+Ruby constant loading	Each file in the autoload path must define the constant implied by its directory and basename.	Rails can't find a class after I moved it under a namespace. How should I name the file?
+-	-	How are gift cards applied at checkout?
+-	-	Implement a chess puzzle hint button
+-	-	Do parents get a discount for school lunches?
+-	-	Add a random shuffle option to the matching game
+-	-	Where is the Terraform state bucket configured?
+-	-	Does the vendor ship spare printer cartridges?
+-	-	Build a command to scan paper forms using OCR
+-	-	What are the supported barcode formats for inventory labels?
+-	-	Why is a Bluetooth headset disconnected during a call?
+-	-	Can we use a fingerprint to unlock the safe?
+-	-	Prepare a CSV of overdue library books
+-	-	Who can create a purchase order above the spending limit?
+-	-	Add an approval workflow for employee leave
+-	-	What steps are required to issue a tax refund?
+-	-	How does the leaderboard resolve ties between players?
+-	-	Support exporting a 3D model for printing
+-	-	Where is the invite-only beta enrollment form?
+-	-	Why does the robot stop at the edge of the carpet?
+-	-	Can we use a custom typeface on the settings screen?
+-	-	Move authentication from LDAP to SAML
+?	?	Which certificate authority signs production TLS certificates?
+?	?	What font size should the subtitles use?
+?	?	Can I change my profile picture from the TV remote?
+?	?	How do we calculate the monthly cost of extra storage?
+?	?	How should the calendar import handle duplicate attendees?
+?	?	Who can approve a story for publication?
+?	?	Can I choose the colour of the notification badge?
+?	?	How do we make the editor available as a browser extension?
+?	?	What is the maximum duration of a video?
+?	?	Which cloud regions are available for the database?
+?	?	Can we redact the text of one chat message for legal reasons?
+?	?	What is the shortcut to start a screen recording?
+?	?	Can I filter the photo gallery by camera model?
+?	?	How does the event broker authenticate new consumers?
+?	?	What is the compression level of our archive exports?
+?	?	What URL do we use to register a crash reporting project?
+?	?	How many stops can I add to a new route?
+?	?	Can an article be translated into three languages?
+?	?	Which Android devices support the QR code scanner?
+?	?	Where do users choose their avatar's border colour?

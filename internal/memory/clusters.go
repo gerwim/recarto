@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-
-	"github.com/gerwim/recarto/internal/ledger"
 )
 
 // DefaultClusterMinSim is the default cosine similarity threshold for
@@ -66,22 +64,12 @@ func (e *Engine) DiscoverClusters(ctx context.Context, opts ClusterOptions) (Clu
 	}
 	semEnabled := e.emb != nil
 
-	rows, err := e.st.DB.QueryContext(ctx,
-		selectMemoriesSQL+` WHERE status = 'active' AND kind <> ? ORDER BY id ASC`,
-		string(KindFeedback))
-	if err != nil {
-		return ClusterReport{}, err
-	}
-	recs, err := scanMemories(rows)
-	rows.Close()
+	recs, err := e.readRecords(ctx, false, selectMemoriesSQL+` WHERE status='active' AND kind<>? ORDER BY id`, KindFeedback)
 	if err != nil {
 		return ClusterReport{}, err
 	}
 	if len(recs) < 2 {
 		return ClusterReport{SemanticEnabled: semEnabled}, nil
-	}
-	if err := e.loadRefs(ctx, recs); err != nil {
-		return ClusterReport{}, err
 	}
 
 	vecs, norms, err := e.loadClusterVectors(ctx, semEnabled)
@@ -107,7 +95,7 @@ func (e *Engine) loadClusterVectors(ctx context.Context, semEnabled bool) (map[s
 	if !semEnabled {
 		return nil, nil, nil
 	}
-	vecs, err := e.loadMemoryVectors(ctx, "", false)
+	vecs, err := e.loadMemoryVectors(ctx, "", vectorRequest{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,7 +204,7 @@ func buildCluster(kind Kind, branch string, comp []*Record, vecs map[string][]fl
 	members := make([]ClusterMember, len(comp))
 	totalTokens := 0
 	for i, r := range comp {
-		toks := ledger.EstimateTokens(r.Title + " " + r.Body)
+		toks := r.estimatedTokens()
 		totalTokens += toks
 		members[i] = ClusterMember{
 			ID:                 r.ID,

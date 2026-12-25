@@ -63,3 +63,25 @@ func TestQueryRejectsEmptySpec(t *testing.T) {
 		t.Fatalf("QuerySpec with a kind filter must be accepted: %v", err)
 	}
 }
+
+func TestQueryNameContainsUsesLiteralSubstrings(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"users.go": []byte("package users\nfunc load_user() {}\nfunc loadXuser() {}\nfunc loaduser() {}\n"),
+	})
+	for _, tc := range []struct {
+		filter, want string
+	}{
+		{"load_user", "load_user"}, {"_USER", "load_user"}, {"%", ""}, {"!", ""},
+	} {
+		hits, err := e.Query(t.Context(), wt, QuerySpec{NameLike: tc.filter})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" && len(hits) == 0 {
+			continue
+		}
+		if len(hits) != 1 || hits[0].Name != tc.want {
+			t.Errorf("name_contains %q = %+v, want %q", tc.filter, hits, tc.want)
+		}
+	}
+}

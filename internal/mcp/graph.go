@@ -22,16 +22,8 @@ func leafName(sym string) string {
 	return sym
 }
 
-// canonicalIdentifier removes the redundant short name from a list result. Across
-// every indexed language (go, csharp, typescript, tsx, javascript, rust, python) a symbol's name
-// is exactly the trailing segment of its qualified_name — verified over 124k nodes,
-// 100% — so emitting both duplicates the leaf on every row. qualified_name is the
-// precise, overload-safe form that get_code_snippet/trace_call_path/find_* already
-// accept, so we keep it and drop name whenever name is its leaf (leafName splits on
-// '.', the sole qualifier separator those languages use). When qualified_name is
-// empty (or, defensively, name is not its leaf) name is kept, so no row ever loses
-// its only identifier. This makes the JSON output match the CLI, which already shows
-// only the qualified name.
+// canonicalIdentifier omits a redundant name only when it can be recovered
+// from the qualified name. Keep both when a language uses a distinct leaf.
 func canonicalIdentifier(name, qualified string) (outName, outQualified string) {
 	// Drop name when it is fully derivable from qualified_name: either an exact copy
 	// (top-level funcs, and namespace nodes whose multi-segment name equals the
@@ -58,7 +50,7 @@ var freshWait = 3 * time.Second
 // the query — stale results beat no results.
 func ensureFresh(ctx context.Context, t *app.RepoContext) string {
 	f := t.Graph.EnsureFresh(ctx, t.Git.Worktree,
-		graph.NewSource(t.Git.Worktree), graph.WorktreeToken(t.Git.Worktree, ""), freshWait)
+		graph.NewSource(t.Git.Worktree), graph.WorktreeToken(ctx, t.Git.Worktree, ""), freshWait)
 	return freshnessHint(f)
 }
 
@@ -88,14 +80,17 @@ func joinHints(a, b string) string {
 // --- search_graph ---
 
 type SearchGraphInput struct {
-	Repo             string   `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Query            string   `json:"query" jsonschema:"the concept or symbol name, in plain words"`
-	CandidateSymbols []string `json:"candidate_symbols,omitempty" jsonschema:"3-8 identifier names you expect for the concept, in any form: PascalCase, snake_case, plain words or partial names"`
-	Kind             string   `json:"kind,omitempty" jsonschema:"restrict to a node kind (function, method, class, ...)"`
-	Language         string   `json:"language,omitempty" jsonschema:"restrict to a language (go, csharp, typescript, tsx, javascript, rust, python)"`
-	Limit            int      `json:"limit,omitempty" jsonschema:"max results"`
+	IncludeRefs      bool     `json:"include_refs,omitempty" jsonschema:"include versioned symbol refs"`
+	Repo             string   `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Query            string   `json:"query" jsonschema:"question, keywords or symbol"`
+	CandidateSymbols []string `json:"candidate_symbols,omitempty" jsonschema:"optional likely identifiers or fragments"`
+	Kind             string   `json:"kind,omitempty" jsonschema:"e.g. function, class"`
+	Language         string   `json:"language,omitempty"`
+	Limit            int      `json:"limit,omitempty"`
+	TokenBudget      int      `json:"token_budget,omitempty"`
 }
 type GraphSymbol struct {
+	Ref           string  `json:"ref,omitempty"`
 	Repo          string  `json:"repo,omitempty"`
 	Name          string  `json:"name,omitempty"`
 	QualifiedName string  `json:"qualified_name"`
@@ -104,17 +99,19 @@ type GraphSymbol struct {
 	Signature     string  `json:"signature,omitempty"`
 	Line          int     `json:"line"`
 	Score         float64 `json:"score,omitempty"`
+	Relation      string  `json:"relation,omitempty"`
+	Match         string  `json:"match,omitempty"`
 }
 type SearchGraphOutput struct {
 	Count   int           `json:"count"`
 	Results []GraphSymbol `json:"results"`
 	Hint    string        `json:"hint,omitempty"`
 	Notes   []string      `json:"notes,omitempty"`
+	PageInfo
 }
 
-// weakResultHint nudges the agent to use candidate_symbols when a concept query
-// found nothing and supplied none. No server-side model is involved.
-const weakResultHint = "No matches. Retry the recarto MCP tool `search_graph` with candidate_symbols set to the identifier names you'd expect for this concept (e.g. AddressLookup, Geocode) — any form works (PascalCase, interface-prefixed, snake_case, or plain words)."
+// A name supplied by the agent can bridge vocabulary the index lacks.
+const weakResultHint = "No strong match. Retry the recarto MCP tool `search_graph` with likely names in candidate_symbols."
 
 // Hints trace_call_path returns when its trace alone may mislead.
 const (
@@ -129,15 +126,51 @@ const (
 // ~15 trailing digits of float64 noise (0.05245901639344262 → 0.0525) on every hit.
 func roundScore(s float64) float64 { return math.Round(s*1e4) / 1e4 }
 
+func searchSymbol(r graph.SearchResult, includeRefs bool) GraphSymbol {
+	name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
+	s := GraphSymbol{Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path,
+		Signature: r.Signature, Line: r.Line, Score: roundScore(r.Score), Relation: r.Relation, Match: r.Match}
+	if includeRefs {
+		s.Ref = r.Ref()
+	}
+	return s
+}
+
 func searchGraph(ctx context.Context, a *app.App, in SearchGraphInput) (SearchGraphOutput, error) {
+	limit := rowLimit(in.Limit, graph.DefaultSearchLimit, in.TokenBudget)
+	// Probe one more result after ranking. An exactly full page can
+	// still be complete, including searches for a single definition.
+	in.Limit = limit + 1
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return SearchGraphOutput{}, err
 	}
+	var out SearchGraphOutput
 	if served {
-		return searchGraphServed(ctx, a, in)
+		out, err = searchGraphServed(ctx, a, in)
+	} else {
+		out, err = searchGraphIn(ctx, t, in, ensureFresh(ctx, t))
 	}
-	return searchGraphIn(ctx, t, in, ensureFresh(ctx, t))
+	if err != nil {
+		return out, err
+	}
+	if len(out.Results) > limit {
+		out.Results = out.Results[:limit]
+		out.Truncated = true
+		if served {
+			out.Hint = sharedCapHint(a)
+		}
+	}
+	out.Count = len(out.Results)
+	if out.Count == 0 && len(in.CandidateSymbols) == 0 {
+		hint := weakResultHint
+		if graph.ParseTask(in.Query).TypeQuestion() {
+			hint = "No direct type match with an indexed definition. Check find_implementations for unresolved bases."
+		}
+		out.Hint = joinHints(out.Hint, hint)
+	}
+	err = fitRows(&out, &out.PageInfo, &out.Results, &out.Count, in.TokenBudget)
+	return out, err
 }
 
 func searchGraphIn(ctx context.Context, t *app.RepoContext, in SearchGraphInput, fresh string) (SearchGraphOutput, error) {
@@ -145,39 +178,22 @@ func searchGraphIn(ctx context.Context, t *app.RepoContext, in SearchGraphInput,
 	if err != nil {
 		return SearchGraphOutput{}, err
 	}
-	out := SearchGraphOutput{Count: len(res), Results: make([]GraphSymbol, 0, len(res))}
+	out := SearchGraphOutput{Hint: fresh, Results: make([]GraphSymbol, 0, len(res))}
 	for _, r := range res {
-		name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-		out.Results = append(out.Results, GraphSymbol{
-			Name: name, QualifiedName: qual, Kind: r.Kind,
-			Path: r.Path, Signature: r.Signature, Line: r.Line, Score: roundScore(r.Score),
-		})
+		out.Results = append(out.Results, searchSymbol(r, in.IncludeRefs))
 	}
-	if out.Count == 0 && len(in.CandidateSymbols) == 0 {
-		out.Hint = weakResultHint
-	}
-	// A full page of ranked hits likely means more match beyond the cap. Results
-	// are relevance-ordered so the top page usually suffices, but flag it rather
-	// than imply exhaustiveness and name the levers that sharpen the ranking.
-	limit := in.Limit
-	if limit <= 0 {
-		limit = graph.DefaultSearchLimit
-	}
-	if out.Count >= limit {
-		out.Hint = fmt.Sprintf("Showing the top %d by relevance; more may match. Narrow with candidate_symbols, a kind, a language, or more specific query terms.", limit)
-	}
-	out.Hint = joinHints(fresh, out.Hint)
 	return out, nil
 }
 
 // --- trace_call_path ---
 
 type TraceCallPathInput struct {
-	Repo          string  `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Symbol        string  `json:"symbol" jsonschema:"the symbol to trace from (name or qualified name)"`
+	Repo          string  `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Symbol        string  `json:"symbol" jsonschema:"name, qualified name or ref"`
 	Direction     string  `json:"direction,omitempty" jsonschema:"callers or callees (default callees)"`
 	Depth         int     `json:"depth,omitempty" jsonschema:"max chain depth (default 3)"`
-	MinConfidence float64 `json:"min_confidence,omitempty" jsonschema:"confidence floor 0-1; default 0 shows confident hops, and low-confidence ones only when nothing better exists"`
+	MinConfidence float64 `json:"min_confidence,omitempty" jsonschema:"0-1. Default 0 keeps low confidence only as fallback"`
+	TokenBudget   int     `json:"token_budget,omitempty"`
 }
 
 // TraceHop is one annotated hop in a call chain. Resolution/Confidence/Receiver
@@ -186,7 +202,7 @@ type TraceHop struct {
 	Symbol     string `json:"symbol"`
 	Path       string `json:"path,omitempty"`
 	Line       int    `json:"line,omitempty"`
-	Resolution string `json:"resolution,omitempty"` // self|typed|static|iface|name
+	Resolution string `json:"resolution,omitempty"` // local|self|import|typed|static|iface|name|ctor
 	Confidence string `json:"confidence,omitempty"` // high|medium|low
 	Receiver   string `json:"receiver,omitempty"`   // receiver expr for an ambiguous hop
 	IsTest     bool   `json:"is_test,omitempty"`    // hop lives in test code
@@ -208,6 +224,7 @@ type TraceCallPathOutput struct {
 	// type's methods, not its declaration, so "who uses this type" is answered by
 	// find_implementations / find_references, not trace_call_path.
 	Hint string `json:"hint,omitempty"`
+	PageInfo
 }
 
 func traceCallPath(ctx context.Context, a *app.App, in TraceCallPathInput) (TraceCallPathOutput, error) {
@@ -215,10 +232,16 @@ func traceCallPath(ctx context.Context, a *app.App, in TraceCallPathInput) (Trac
 	if err != nil {
 		return TraceCallPathOutput{}, err
 	}
+	var out TraceCallPathOutput
 	if served {
-		return traceCallPathServed(ctx, a, in)
+		out, err = traceCallPathServed(ctx, a, in)
+	} else {
+		out, err = traceIn(ctx, t, in, ensureFresh(ctx, t))
 	}
-	return traceIn(ctx, t, in, ensureFresh(ctx, t))
+	if err == nil {
+		err = fitRows(&out, &out.PageInfo, &out.Chains, nil, in.TokenBudget)
+	}
+	return out, err
 }
 
 func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fresh string) (TraceCallPathOutput, error) {
@@ -226,18 +249,20 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 	if dir == "" {
 		dir = "callees"
 	}
-	chains, suggestions, err := t.Graph.TraceCallPathFiltered(ctx, t.Git.Worktree, in.Symbol, dir, in.Depth, in.MinConfidence)
+	trace, err := t.Graph.TraceCallPath(ctx, t.Git.Worktree, in.Symbol, dir, in.Depth, in.MinConfidence)
+	chains, suggestions := trace.Chains, trace.Suggestions
 	if err != nil {
 		return TraceCallPathOutput{}, err
 	}
 	out := TraceCallPathOutput{Chains: make([][]TraceHop, 0, len(chains)), Suggestions: suggestions}
+	out.Truncated = trace.Truncated
 	// A legend only helps when there are chains to read; an unknown-symbol miss
 	// returns empty chains + suggestions, where a legend is just noise.
 	if len(chains) > 0 {
 		if dir == "callers" {
-			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so the outer caller is first and " + leafName(in.Symbol) + " is last."
+			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so the outer caller is first and " + leafName(chains[0][0].Name) + " is last."
 		} else {
-			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so " + leafName(in.Symbol) + " is first and the deepest callee is last."
+			out.Legend = "each chain reads in the calls direction: entry n calls entry n+1, so " + leafName(chains[0][0].Name) + " is first and the deepest callee is last."
 		}
 	}
 	for _, ch := range chains {
@@ -246,7 +271,7 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 			hops[i] = TraceHop{
 				Symbol: n.Name, Path: n.Path, Line: n.Line,
 				Resolution: n.Resolution, Confidence: n.Confidence, Receiver: n.Receiver,
-				IsTest: graph.IsTestPath(n.Path),
+				IsTest: n.IsTest,
 			}
 		}
 		// Reverse callers chains so the structured order matches the legend's "calls"
@@ -280,7 +305,7 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 	// code", when the truth is usually a wrapper or sibling API the trace can't
 	// see (e.g. SearchContent vs SearchContentWithMeta). Say so and steer to
 	// find_references, which sees edges and text.
-	if dir == "callers" && out.Hint == "" {
+	if dir == "callers" && out.Hint == "" && len(chains) > 0 {
 		anyCaller, allTest := false, true
 		for _, hops := range out.Chains {
 			if len(hops) < 2 {
@@ -294,7 +319,7 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 			}
 		}
 		if anyCaller && allTest {
-			leaf := leafName(in.Symbol)
+			leaf := leafName(chains[0][0].Name)
 			out.Hint = fmt.Sprintf(testCallersHint, leaf, leaf)
 		}
 	}
@@ -305,9 +330,10 @@ func traceIn(ctx context.Context, t *app.RepoContext, in TraceCallPathInput, fre
 // --- get_architecture ---
 
 type GetArchitectureInput struct {
-	Repo  string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Scope string `json:"scope,omitempty" jsonschema:"only paths under this prefix"`
-	Limit int    `json:"limit,omitempty" jsonschema:"max modules and max dependencies (default 80)"`
+	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Scope       string `json:"scope,omitempty" jsonschema:"path prefix"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"per list (default 80)"`
+	TokenBudget int    `json:"token_budget,omitempty"`
 }
 type ArchModule struct {
 	Repo    string `json:"repo,omitempty"`
@@ -324,12 +350,12 @@ type ModuleDep struct {
 type GetArchitectureOutput struct {
 	Modules     []ArchModule  `json:"modules"`
 	Deps        []ModuleDep   `json:"deps,omitempty"`
-	ModuleCount int           `json:"module_count"`        // total modules before the limit cap
-	DepCount    int           `json:"dep_count"`           // total dependency edges before the limit cap
-	Truncated   bool          `json:"truncated,omitempty"` // true when the cap dropped lower-signal entries
-	Hint        string        `json:"hint,omitempty"`      // freshness status while a refresh is in flight
+	ModuleCount int           `json:"module_count"`   // total modules before the limit cap
+	DepCount    int           `json:"dep_count"`      // total dependency edges before the limit cap
+	Hint        string        `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Sections    []ArchSection `json:"sections,omitempty"`
 	Notes       []string      `json:"notes,omitempty"`
+	PageInfo
 }
 
 // budgetArchitecture delegates to graph.BudgetArchitecture so the CLI (`graph
@@ -344,9 +370,29 @@ func getArchitecture(ctx context.Context, a *app.App, in GetArchitectureInput) (
 	if err != nil {
 		return GetArchitectureOutput{}, err
 	}
+	var out GetArchitectureOutput
 	if served {
-		return getArchitectureServed(ctx, a, in)
+		out, err = getArchitectureServed(ctx, a, in)
+	} else {
+		out, err = architectureIn(ctx, t, in)
 	}
+	if err == nil {
+		err = out.fitArchitecture(in.TokenBudget)
+	}
+	return out, err
+}
+
+// Share the response between the most useful modules and dependencies.
+// If one list runs out, the rest of the budget goes to the other.
+func (out *GetArchitectureOutput) fitArchitecture(budget int) error {
+	mods, deps := out.Modules, out.Deps
+	return out.fit(out, budget, len(mods)+len(deps), func(n int) {
+		nm := min(len(mods), max((n+1)/2, n-len(deps)))
+		out.Modules, out.Deps = mods[:nm], deps[:n-nm]
+	})
+}
+
+func architectureIn(ctx context.Context, t *app.RepoContext, in GetArchitectureInput) (GetArchitectureOutput, error) {
 	fresh := ensureFresh(ctx, t)
 	arch, err := t.Graph.Architecture(ctx, t.Git.Worktree, in.Scope)
 	if err != nil {
@@ -355,7 +401,7 @@ func getArchitecture(ctx context.Context, a *app.App, in GetArchitectureInput) (
 	mods, deps, totalMods, totalDeps, truncated := budgetArchitecture(arch, in.Limit)
 	out := GetArchitectureOutput{
 		Modules:     make([]ArchModule, 0, len(mods)),
-		ModuleCount: totalMods, DepCount: totalDeps, Truncated: truncated,
+		ModuleCount: totalMods, DepCount: totalDeps, PageInfo: PageInfo{Truncated: truncated},
 		Hint: fresh,
 	}
 	for _, m := range mods {
@@ -370,14 +416,15 @@ func getArchitecture(ctx context.Context, a *app.App, in GetArchitectureInput) (
 // --- query_graph ---
 
 type QueryGraphInput struct {
-	Repo          string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Kind          string `json:"kind,omitempty" jsonschema:"node kind filter"`
-	NameContains  string `json:"name_contains,omitempty" jsonschema:"substring match on name/qualified_name"`
-	Path          string `json:"path,omitempty" jsonschema:"exact file path filter"`
-	Language      string `json:"language,omitempty" jsonschema:"language filter"`
-	EdgeKind      string `json:"edge_kind,omitempty" jsonschema:"require an edge of this kind (e.g. calls, imports)"`
-	EdgeDirection string `json:"edge_direction,omitempty" jsonschema:"out (node is source) or in (node is target)"`
-	Limit         int    `json:"limit,omitempty" jsonschema:"max results"`
+	Repo          string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Kind          string `json:"kind,omitempty"`
+	NameContains  string `json:"name_contains,omitempty" jsonschema:"matches name or qualified_name"`
+	Path          string `json:"path,omitempty" jsonschema:"exact file path"`
+	Language      string `json:"language,omitempty"`
+	EdgeKind      string `json:"edge_kind,omitempty" jsonschema:"e.g. calls, imports"`
+	EdgeDirection string `json:"edge_direction,omitempty" jsonschema:"out (source) or in (target)"`
+	Limit         int    `json:"limit,omitempty"`
+	TokenBudget   int    `json:"token_budget,omitempty"`
 }
 type QueryGraphOutput struct {
 	Count int           `json:"count"`
@@ -385,18 +432,26 @@ type QueryGraphOutput struct {
 	Hint  string        `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Repo  string        `json:"repo,omitempty"`
 	Notes []string      `json:"notes,omitempty"`
+	PageInfo
 }
 
 func queryGraph(ctx context.Context, a *app.App, in QueryGraphInput) (QueryGraphOutput, error) {
+	in.Limit = rowLimit(in.Limit, graph.DefaultListLimit, in.TokenBudget)
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return QueryGraphOutput{}, err
 	}
 	spec := querySpec(in)
+	var out QueryGraphOutput
 	if served {
-		return queryGraphServed(ctx, a, in, spec)
+		out, err = queryGraphServed(ctx, a, in, spec)
+	} else {
+		out, err = queryIn(ctx, t, spec, ensureFresh(ctx, t))
 	}
-	return queryIn(ctx, t, spec, ensureFresh(ctx, t))
+	if err == nil {
+		err = fitRows(&out, &out.PageInfo, &out.Nodes, &out.Count, in.TokenBudget)
+	}
+	return out, err
 }
 
 func querySpec(in QueryGraphInput) graph.QuerySpec {
@@ -408,11 +463,15 @@ func querySpec(in QueryGraphInput) graph.QuerySpec {
 }
 
 func queryIn(ctx context.Context, t *app.RepoContext, spec graph.QuerySpec, fresh string) (QueryGraphOutput, error) {
+	limit := spec.Limit
+	spec.Limit++
 	nodes, err := t.Graph.Query(ctx, t.Git.Worktree, spec)
 	if err != nil {
 		return QueryGraphOutput{}, err
 	}
-	return queryOut(nodes, fresh), nil
+	out := queryOut(nodes[:min(len(nodes), limit)], fresh)
+	out.Truncated = len(nodes) > limit
+	return out, nil
 }
 
 func queryOut(nodes []graph.QueryNode, fresh string) QueryGraphOutput {
@@ -429,21 +488,23 @@ func queryOut(nodes []graph.QueryNode, fresh string) QueryGraphOutput {
 // --- search_content ---
 
 type SearchContentInput struct {
-	Repo       string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Pattern    string `json:"pattern" jsonschema:"the text to find: a literal substring, or an RE2 regex with regex=true"`
-	Regex      bool   `json:"regex,omitempty" jsonschema:"treat pattern as a regular expression"`
-	IgnoreCase bool   `json:"ignore_case,omitempty" jsonschema:"case-insensitive match"`
-	PathGlob   string `json:"path_glob,omitempty" jsonschema:"only files matching this glob (e.g. src/**); a glob without a slash matches the file name"`
-	Language   string `json:"language,omitempty" jsonschema:"only indexed code in this language (go, csharp, typescript, tsx, javascript, rust, python); omit it to include config, docs and data files"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"max matches (default 50)"`
-	MaxPerFile int    `json:"max_per_file,omitempty" jsonschema:"max matches per file (default 5)"`
-	Offset     int    `json:"offset,omitempty" jsonschema:"skip the first N matches, to page with offset+limit"`
+	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Pattern     string `json:"pattern" jsonschema:"literal substring or RE2 with regex=true"`
+	Regex       bool   `json:"regex,omitempty"`
+	IgnoreCase  bool   `json:"ignore_case,omitempty"`
+	PathGlob    string `json:"path_glob,omitempty" jsonschema:"e.g. src/**. Without / matches basename"`
+	Language    string `json:"language,omitempty" jsonschema:"indexed code only if set"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"default 50"`
+	MaxPerFile  int    `json:"max_per_file,omitempty" jsonschema:"default 5"`
+	Offset      int    `json:"offset,omitempty" jsonschema:"matches to skip"`
+	TokenBudget int    `json:"token_budget,omitempty"`
 }
 type ContentMatch struct {
 	Repo   string `json:"repo,omitempty"`
 	Path   string `json:"path"`
 	Line   int    `json:"line"`
 	Text   string `json:"text"`
+	Scope  string `json:"scope,omitempty"`  // parent of a configuration key
 	Symbol string `json:"symbol,omitempty"` // enclosing definition's qualified name
 	Kind   string `json:"kind,omitempty"`   // enclosing definition's kind
 }
@@ -451,16 +512,27 @@ type SearchContentOutput struct {
 	Count   int            `json:"count"` // matches returned in this page
 	Total   int            `json:"total"` // every matching line, both caps ignored
 	Matches []ContentMatch `json:"matches"`
-	// Truncated reports that the page is partial (Total > Count): the agent must
-	// not treat these matches as the complete set. PerFileCapped flags that the
-	// per-file cap (max_per_file) withheld matches in at least one file.
-	Truncated     bool     `json:"truncated,omitempty"`
+	// PerFileCapped indicates that max_per_file withheld some matches.
 	PerFileCapped bool     `json:"per_file_capped,omitempty"`
 	Hint          string   `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Notes         []string `json:"notes,omitempty"`
+	PageInfo
 }
 
 func searchContent(ctx context.Context, a *app.App, in SearchContentInput) (SearchContentOutput, error) {
+	budget, err := tokenBudget(in.TokenBudget, defaultPageBudget)
+	if err != nil {
+		return SearchContentOutput{}, err
+	}
+	in.Limit = rowLimit(in.Limit, graph.DefaultContentLimit, budget)
+	out, err := searchContentPage(ctx, a, in)
+	if err == nil {
+		err = fitRows(&out, &out.PageInfo, &out.Matches, &out.Count, in.TokenBudget)
+	}
+	return out, err
+}
+
+func searchContentPage(ctx context.Context, a *app.App, in SearchContentInput) (SearchContentOutput, error) {
 	if in.Repo == "" && a.CodelessWithRepos() {
 		return searchContentServed(ctx, a, in)
 	}
@@ -477,8 +549,11 @@ func searchContent(ctx context.Context, a *app.App, in SearchContentInput) (Sear
 		return SearchContentOutput{}, err
 	}
 	out := SearchContentOutput{
-		Count: len(res), Total: meta.Total, Truncated: meta.Truncated, PerFileCapped: meta.PerFileCapped,
+		Count: len(res), Total: meta.Total, PageInfo: PageInfo{Truncated: meta.Truncated}, PerFileCapped: meta.PerFileCapped,
 		Matches: make([]ContentMatch, 0, len(res)), Hint: fresh,
+	}
+	if warning := meta.ReadWarning(); warning != "" {
+		out.Notes = append(out.Notes, warning)
 	}
 	for _, m := range res {
 		out.Matches = append(out.Matches, ContentMatch{
@@ -491,32 +566,35 @@ func searchContent(ctx context.Context, a *app.App, in SearchContentInput) (Sear
 // --- get_code_snippet ---
 
 type GetCodeSnippetInput struct {
-	Repo    string   `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	File    string   `json:"file,omitempty" jsonschema:"optional repo-relative path; without it the symbol is resolved across the repo"`
-	Symbol  string   `json:"symbol,omitempty" jsonschema:"a bare name, a qualified name or a Type.Method suffix, as search and trace results print it"`
-	Symbols []string `json:"symbols,omitempty" jsonschema:"up to 10 symbols, returned in order under snippets; extras are listed in skipped"`
+	Repo        string   `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	File        string   `json:"file,omitempty" jsonschema:"optional repo-relative path"`
+	Symbol      string   `json:"symbol,omitempty" jsonschema:"bare name, qualified name, Type.Method suffix or ref"`
+	Symbols     []string `json:"symbols,omitempty" jsonschema:"up to 10 symbols in order. Extras in skipped"`
+	TokenBudget int      `json:"token_budget,omitempty"`
+	Cursor      string   `json:"cursor,omitempty" jsonschema:"next_cursor from a single-symbol result"`
 }
 type SnippetCandidate struct {
+	Ref           string `json:"ref,omitempty"`
 	Path          string `json:"path"`
 	StartLine     int    `json:"start_line"`
 	Kind          string `json:"kind,omitempty"`
 	QualifiedName string `json:"qualified_name,omitempty"`
 }
 type GetCodeSnippetOutput struct {
+	PageInfo
+	NextCursor    string `json:"next_cursor,omitempty"`
+	usage         graph.SnippetUsage
 	Found         bool   `json:"found"`
 	Path          string `json:"path,omitempty"` // repo-relative file of the returned definition
 	StartLine     int    `json:"start_line,omitempty"`
 	EndLine       int    `json:"end_line,omitempty"`
 	QualifiedName string `json:"qualified_name,omitempty"`
 	Snippet       string `json:"snippet,omitempty"`
-	// Candidates is populated only when file was omitted and the bare name matched
-	// several definitions: Found is false, and the agent should re-query with a
-	// qualified_name (usually unique) or by supplying the file.
+	// Candidates disambiguate a name, even within a single file.
 	Candidates []SnippetCandidate `json:"candidates,omitempty"`
 	// Snippets holds the per-symbol results of a batch (`symbols`) call, in input
-	// order; the top-level fields above stay zero. Skipped lists symbols beyond
-	// the batch cap that were NOT fetched — re-call with them rather than
-	// assuming coverage.
+	// order; the top-level fields above stay zero. Skipped lists symbols outside
+	// the batch or token cap. Fetch those individually.
 	Snippets []BatchSnippet  `json:"snippets,omitempty"`
 	Skipped  []string        `json:"skipped,omitempty"`
 	Hint     string          `json:"hint,omitempty"` // freshness status while a refresh is in flight
@@ -526,6 +604,8 @@ type GetCodeSnippetOutput struct {
 	Notes    []string        `json:"notes,omitempty"`
 }
 type BatchSnippet struct {
+	usage         graph.SnippetUsage
+	Truncated     bool               `json:"truncated,omitempty"`
 	Repo          string             `json:"repo,omitempty"`
 	Symbol        string             `json:"symbol"` // as requested
 	Found         bool               `json:"found"`
@@ -568,45 +648,62 @@ type DeltaSection struct {
 // the token budget; overflow is reported in Skipped, never silently dropped.
 const maxBatchSnippets = 10
 
+func candidate(c graph.SnippetCandidate) SnippetCandidate {
+	return SnippetCandidate{Path: c.Path, StartLine: c.StartLine, Kind: c.Kind, QualifiedName: c.QualifiedName, Ref: c.Ref}
+}
+
 // snippetForSymbol is the single-symbol body shared by the scalar and batch
 // forms of getCodeSnippet. The freshness hint is the caller's concern: it is
 // per-call, not per-symbol, so getCodeSnippet sets it once on the envelope.
 func snippetForSymbol(ctx context.Context, t *app.RepoContext, file, symbol string) (GetCodeSnippetOutput, error) {
-	if file == "" {
-		r, cands, err := t.Graph.SnippetByName(ctx, t.Git.Worktree, symbol)
-		if err != nil {
-			return GetCodeSnippetOutput{}, err
-		}
-		out := GetCodeSnippetOutput{
-			Found: r.Found, Path: r.Path, StartLine: r.StartLine, EndLine: r.EndLine,
-			QualifiedName: r.QualifiedName, Snippet: r.Snippet,
-		}
-		for _, c := range cands {
-			out.Candidates = append(out.Candidates, SnippetCandidate{
-				Path: c.Path, StartLine: c.StartLine, Kind: c.Kind, QualifiedName: c.QualifiedName,
-			})
-		}
-		return out, nil
-	}
-	r, err := t.Graph.Snippet(ctx, t.Git.Worktree, file, symbol)
+	r, cands, err := t.Graph.ReadSnippet(ctx, t.Git.Worktree, file, symbol)
 	if err != nil {
 		return GetCodeSnippetOutput{}, err
 	}
-	return GetCodeSnippetOutput{
+	out := GetCodeSnippetOutput{
 		Found: r.Found, Path: r.Path, StartLine: r.StartLine, EndLine: r.EndLine,
-		QualifiedName: r.QualifiedName, Snippet: r.Snippet,
-	}, nil
+		QualifiedName: r.QualifiedName, Snippet: r.Snippet, PageInfo: PageInfo{Truncated: r.Truncated}, usage: r.Usage,
+	}
+	for _, c := range cands {
+		out.Candidates = append(out.Candidates, candidate(c))
+	}
+	return out, nil
 }
 
 func getCodeSnippet(ctx context.Context, a *app.App, in GetCodeSnippetInput) (GetCodeSnippetOutput, error) {
+	budget, err := tokenBudget(in.TokenBudget, defaultSnippetBudget)
+	if err != nil {
+		return GetCodeSnippetOutput{}, err
+	}
+	if in.Cursor != "" && len(in.Symbols) > 0 {
+		return GetCodeSnippetOutput{}, fmt.Errorf("cursor requires a single symbol")
+	}
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return GetCodeSnippetOutput{}, err
 	}
+	var out GetCodeSnippetOutput
 	if served {
-		return getCodeSnippetServed(ctx, a, in)
+		out, err = getCodeSnippetServed(ctx, a, in)
+	} else {
+		out, err = getCodeSnippetIn(ctx, t, in, ensureFresh(ctx, t))
 	}
-	return getCodeSnippetIn(ctx, t, in, ensureFresh(ctx, t))
+	if err != nil {
+		return GetCodeSnippetOutput{}, err
+	}
+	if err := out.fitSnippet(in, budget); err != nil {
+		return GetCodeSnippetOutput{}, err
+	}
+	used := []graph.SnippetUsage{out.usage}
+	out.usage = graph.SnippetUsage{}
+	for i := range out.Snippets {
+		used = append(used, out.Snippets[i].usage)
+		out.Snippets[i].usage = graph.SnippetUsage{}
+	}
+	if in.Cursor == "" {
+		graph.RecordSnippets(ctx, used...)
+	}
+	return out, nil
 }
 
 func getCodeSnippetIn(ctx context.Context, t *app.RepoContext, in GetCodeSnippetInput, fresh string) (GetCodeSnippetOutput, error) {
@@ -626,7 +723,7 @@ func getCodeSnippetIn(ctx context.Context, t *app.RepoContext, in GetCodeSnippet
 				Symbol: sym, Found: one.Found, Path: one.Path,
 				StartLine: one.StartLine, EndLine: one.EndLine,
 				QualifiedName: one.QualifiedName, Snippet: one.Snippet,
-				Candidates: one.Candidates,
+				Candidates: one.Candidates, Truncated: one.Truncated, usage: one.usage,
 			})
 		}
 		out.Hint = fresh
@@ -646,8 +743,10 @@ func getCodeSnippetIn(ctx context.Context, t *app.RepoContext, in GetCodeSnippet
 // --- get_file_outline ---
 
 type GetFileOutlineInput struct {
-	Repo string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	File string `json:"file" jsonschema:"repo-relative file path to outline"`
+	Offset      int    `json:"offset,omitempty"`
+	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	File        string `json:"file" jsonschema:"repo-relative path"`
+	TokenBudget int    `json:"token_budget,omitempty"`
 }
 type OutlineSym struct {
 	Name          string `json:"name,omitempty"`
@@ -665,6 +764,7 @@ type GetFileOutlineOutput struct {
 	Repo    string          `json:"repo,omitempty"`
 	Files   []FileCandidate `json:"files,omitempty"`
 	Notes   []string        `json:"notes,omitempty"`
+	PageInfo
 }
 
 // outlineMissHint distinguishes "file genuinely has no symbols" from the common
@@ -673,14 +773,25 @@ type GetFileOutlineOutput struct {
 const outlineMissHint = "No symbols. The file may be unindexed, or `file` may not match the indexed repo-relative path (pass a path relative to the repo root, e.g. src/Foo/Bar.cs — not an absolute path)."
 
 func getFileOutline(ctx context.Context, a *app.App, in GetFileOutlineInput) (GetFileOutlineOutput, error) {
+	if in.Offset < 0 {
+		return GetFileOutlineOutput{}, fmt.Errorf("offset must be non-negative")
+	}
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return GetFileOutlineOutput{}, err
 	}
+	var out GetFileOutlineOutput
 	if served {
-		return getFileOutlineServed(ctx, a, in)
+		out, err = getFileOutlineServed(ctx, a, in)
+	} else {
+		out, err = outlineIn(ctx, t, in.File, ensureFresh(ctx, t))
 	}
-	return outlineIn(ctx, t, in.File, ensureFresh(ctx, t))
+	if err == nil {
+		out.Symbols = out.Symbols[min(in.Offset, len(out.Symbols)):]
+		out.Count = len(out.Symbols)
+		err = fitRows(&out, &out.PageInfo, &out.Symbols, &out.Count, in.TokenBudget)
+	}
+	return out, err
 }
 
 func outlineIn(ctx context.Context, t *app.RepoContext, file, fresh string) (GetFileOutlineOutput, error) {
@@ -711,10 +822,11 @@ func outlineOut(syms []graph.OutlineSymbol, fresh string) GetFileOutlineOutput {
 // --- find_implementations ---
 
 type FindImplementationsInput struct {
-	Repo      string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Symbol    string `json:"symbol" jsonschema:"the type's bare or qualified name"`
-	Direction string `json:"direction,omitempty" jsonschema:"down (default) or up (supertypes)"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"max results (default 50)"`
+	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Symbol      string `json:"symbol" jsonschema:"type name, qualified suffix or ref"`
+	Direction   string `json:"direction,omitempty" jsonschema:"down (default) or up (supertypes)"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"default 50"`
+	TokenBudget int    `json:"token_budget,omitempty"`
 }
 type ImplSymbol struct {
 	Repo          string `json:"repo,omitempty"`
@@ -723,42 +835,54 @@ type ImplSymbol struct {
 	Kind          string `json:"kind,omitempty"`
 	Path          string `json:"path,omitempty"`
 	Line          int    `json:"line,omitempty"`
-	Relation      string `json:"relation"` // implements | extends
+	Relation      string `json:"relation"`        // implements | extends
+	Match         string `json:"match,omitempty"` // name for unresolved, methods or pointer_methods for Go
 }
 type FindImplementationsOutput struct {
 	Count   int          `json:"count"`
 	Results []ImplSymbol `json:"results"`
 	Hint    string       `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Notes   []string     `json:"notes,omitempty"`
+	PageInfo
+}
+
+func implementationSymbol(r graph.SearchResult, repo string) ImplSymbol {
+	name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
+	return ImplSymbol{
+		Repo: repo, Name: name, QualifiedName: qual, Kind: r.Kind,
+		Path: r.Path, Line: r.Line, Relation: r.Relation, Match: r.Match,
+	}
 }
 
 func findImplementations(ctx context.Context, a *app.App, in FindImplementationsInput) (FindImplementationsOutput, error) {
+	in.Limit = rowLimit(in.Limit, graph.DefaultListLimit, in.TokenBudget)
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return FindImplementationsOutput{}, err
 	}
+	var out FindImplementationsOutput
 	if served {
-		return findImplementationsServed(ctx, a, in)
+		out, err = findImplementationsServed(ctx, a, in)
+	} else {
+		out, err = implementationsIn(ctx, t, in, ensureFresh(ctx, t))
 	}
-	return implementationsIn(ctx, t, in, ensureFresh(ctx, t))
+	if err == nil {
+		err = fitRows(&out, &out.PageInfo, &out.Results, &out.Count, in.TokenBudget)
+	}
+	return out, err
 }
 
 func implementationsIn(ctx context.Context, t *app.RepoContext, in FindImplementationsInput, fresh string) (FindImplementationsOutput, error) {
-	dir := in.Direction
-	if dir == "" {
-		dir = "down"
-	}
-	rels, err := t.Graph.Implementations(ctx, t.Git.Worktree, in.Symbol, dir, in.Limit)
+	rels, err := t.Graph.Implementations(ctx, t.Git.Worktree, in.Symbol, in.Direction, in.Limit+1)
 	if err != nil {
 		return FindImplementationsOutput{}, err
 	}
+	more := len(rels) > in.Limit
+	rels = rels[:min(len(rels), in.Limit)]
 	out := FindImplementationsOutput{Count: len(rels), Results: make([]ImplSymbol, 0, len(rels)), Hint: fresh}
+	out.Truncated = more
 	for _, r := range rels {
-		name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-		out.Results = append(out.Results, ImplSymbol{
-			Name: name, QualifiedName: qual, Kind: r.Kind,
-			Path: r.Path, Line: r.Line, Relation: r.Relation,
-		})
+		out.Results = append(out.Results, implementationSymbol(r, ""))
 	}
 	return out, nil
 }
@@ -766,9 +890,10 @@ func implementationsIn(ctx context.Context, t *app.RepoContext, in FindImplement
 // --- find_annotated ---
 
 type FindAnnotatedInput struct {
-	Repo      string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Attribute string `json:"attribute" jsonschema:"the name as written at the use site; the C# Attribute suffix is optional"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"max results (default 50)"`
+	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Attribute   string `json:"attribute" jsonschema:"as used. C# Attribute suffix optional"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"default 50"`
+	TokenBudget int    `json:"token_budget,omitempty"`
 }
 type AnnotatedSym struct {
 	Repo          string `json:"repo,omitempty"`
@@ -784,25 +909,36 @@ type FindAnnotatedOutput struct {
 	Results []AnnotatedSym `json:"results"`
 	Hint    string         `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Notes   []string       `json:"notes,omitempty"`
+	PageInfo
 }
 
 func findAnnotated(ctx context.Context, a *app.App, in FindAnnotatedInput) (FindAnnotatedOutput, error) {
+	in.Limit = rowLimit(in.Limit, graph.DefaultListLimit, in.TokenBudget)
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return FindAnnotatedOutput{}, err
 	}
+	var out FindAnnotatedOutput
 	if served {
-		return findAnnotatedServed(ctx, a, in)
+		out, err = findAnnotatedServed(ctx, a, in)
+	} else {
+		out, err = annotatedIn(ctx, t, in, ensureFresh(ctx, t))
 	}
-	return annotatedIn(ctx, t, in, ensureFresh(ctx, t))
+	if err == nil {
+		err = fitRows(&out, &out.PageInfo, &out.Results, &out.Count, in.TokenBudget)
+	}
+	return out, err
 }
 
 func annotatedIn(ctx context.Context, t *app.RepoContext, in FindAnnotatedInput, fresh string) (FindAnnotatedOutput, error) {
-	rels, err := t.Graph.Annotated(ctx, t.Git.Worktree, in.Attribute, in.Limit)
+	rels, err := t.Graph.Annotated(ctx, t.Git.Worktree, in.Attribute, in.Limit+1)
 	if err != nil {
 		return FindAnnotatedOutput{}, err
 	}
+	more := len(rels) > in.Limit
+	rels = rels[:min(len(rels), in.Limit)]
 	out := FindAnnotatedOutput{Count: len(rels), Results: make([]AnnotatedSym, 0, len(rels)), Hint: fresh}
+	out.Truncated = more
 	for _, r := range rels {
 		name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
 		out.Results = append(out.Results, AnnotatedSym{
@@ -816,11 +952,13 @@ func annotatedIn(ctx context.Context, t *app.RepoContext, in FindAnnotatedInput,
 // --- find_references ---
 
 type FindReferencesInput struct {
-	Repo   string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Symbol string `json:"symbol" jsonschema:"bare, qualified or Type.Method form"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"max references (default 50)"`
+	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Symbol      string `json:"symbol" jsonschema:"bare, qualified or Type.Method form"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"default 50"`
+	TokenBudget int    `json:"token_budget,omitempty"`
 }
 type ReferenceOut struct {
+	Match  string `json:"match"`
 	Repo   string `json:"repo,omitempty"`
 	Path   string `json:"path"`
 	Line   int    `json:"line"`
@@ -830,28 +968,34 @@ type ReferenceOut struct {
 	IsTest bool   `json:"is_test,omitempty"` // reference lives in test code
 }
 type FindReferencesOutput struct {
-	// Resolved reports whether the symbol matched a graph node; false means every
-	// hit below is text-only (the symbol may be misspelled, or live outside the
-	// indexed languages).
+	// Resolved reports whether the symbol matched any definition. Individual
+	// uses can be unresolved name matches or text even when this is true.
 	Resolved   bool           `json:"resolved"`
 	Count      int            `json:"count"`
-	Truncated  bool           `json:"truncated,omitempty"`
 	References []ReferenceOut `json:"references"`
 	Hint       string         `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Repo       string         `json:"repo,omitempty"`
 	Repos      []string       `json:"repos,omitempty"`
 	Notes      []string       `json:"notes,omitempty"`
+	PageInfo
 }
 
 func findReferences(ctx context.Context, a *app.App, in FindReferencesInput) (FindReferencesOutput, error) {
+	in.Limit = rowLimit(in.Limit, graph.DefaultListLimit, in.TokenBudget)
 	t, served, err := graphTarget(a, in.Repo)
 	if err != nil {
 		return FindReferencesOutput{}, err
 	}
+	var out FindReferencesOutput
 	if served {
-		return findReferencesServed(ctx, a, in)
+		out, err = findReferencesServed(ctx, a, in)
+	} else {
+		out, err = referencesIn(ctx, t, in, ensureFresh(ctx, t))
 	}
-	return referencesIn(ctx, t, in, ensureFresh(ctx, t))
+	if err == nil {
+		err = fitRows(&out, &out.PageInfo, &out.References, &out.Count, in.TokenBudget)
+	}
+	return out, err
 }
 
 func referencesIn(ctx context.Context, t *app.RepoContext, in FindReferencesInput, fresh string) (FindReferencesOutput, error) {
@@ -860,13 +1004,13 @@ func referencesIn(ctx context.Context, t *app.RepoContext, in FindReferencesInpu
 		return FindReferencesOutput{}, err
 	}
 	out := FindReferencesOutput{
-		Resolved: meta.Resolved, Count: len(refs), Truncated: meta.Truncated,
+		Resolved: meta.Resolved, Count: len(refs), PageInfo: PageInfo{Truncated: meta.Truncated},
 		References: make([]ReferenceOut, 0, len(refs)), Hint: fresh,
 	}
 	for _, r := range refs {
 		out.References = append(out.References, ReferenceOut{
 			Path: r.Path, Line: r.Line, Kind: r.Kind,
-			From: r.From, Text: r.Text, IsTest: r.IsTest,
+			From: r.From, Text: r.Text, IsTest: r.IsTest, Match: r.Match,
 		})
 	}
 	return out, nil
@@ -875,8 +1019,9 @@ func referencesIn(ctx context.Context, t *app.RepoContext, in FindReferencesInpu
 // --- get_graph_delta ---
 
 type GetGraphDeltaInput struct {
-	Repo  string `json:"repo,omitempty" jsonschema:"a served repo's name or path; omit for the current one"`
-	Limit int    `json:"limit,omitempty" jsonschema:"max symbol changes to return (default 50)"`
+	Repo        string `json:"repo,omitempty" jsonschema:"served repo name or path"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"default 50"`
+	TokenBudget int    `json:"token_budget,omitempty"`
 }
 type GraphDeltaEntry struct {
 	Repo          string `json:"repo,omitempty"`
@@ -892,12 +1037,12 @@ type GetGraphDeltaOutput struct {
 	BaselineAt string            `json:"baseline_at,omitempty"`
 	Count      int               `json:"count"`
 	Total      int               `json:"total"`
-	Truncated  bool              `json:"truncated,omitempty"`
 	Deltas     []GraphDeltaEntry `json:"deltas"`
 	Note       string            `json:"note,omitempty"`
 	Hint       string            `json:"hint,omitempty"` // freshness status while a refresh is in flight
 	Sections   []DeltaSection    `json:"sections,omitempty"`
 	Notes      []string          `json:"notes,omitempty"`
+	PageInfo
 }
 
 func getGraphDelta(ctx context.Context, a *app.App, in GetGraphDeltaInput) (GetGraphDeltaOutput, error) {
@@ -905,10 +1050,16 @@ func getGraphDelta(ctx context.Context, a *app.App, in GetGraphDeltaInput) (GetG
 	if err != nil {
 		return GetGraphDeltaOutput{}, err
 	}
+	var out GetGraphDeltaOutput
 	if served {
-		return getGraphDeltaServed(ctx, a, in)
+		out, err = getGraphDeltaServed(ctx, a, in)
+	} else {
+		out, err = graphDeltaIn(ctx, a, t, in, ensureFresh(ctx, t))
 	}
-	return graphDeltaIn(ctx, a, t, in, ensureFresh(ctx, t))
+	if err == nil {
+		err = fitRows(&out, &out.PageInfo, &out.Deltas, &out.Count, in.TokenBudget)
+	}
+	return out, err
 }
 
 func graphDeltaIn(ctx context.Context, a *app.App, t *app.RepoContext, in GetGraphDeltaInput, fresh string) (GetGraphDeltaOutput, error) {
@@ -925,7 +1076,7 @@ func graphDeltaIn(ctx context.Context, a *app.App, t *app.RepoContext, in GetGra
 	deltas, total := r.Deltas, r.Total
 	out := GetGraphDeltaOutput{
 		BaselineAt: time.UnixMilli(r.Since).Format(time.RFC3339),
-		Count:      len(deltas), Total: total, Truncated: total > len(deltas),
+		Count:      len(deltas), Total: total, PageInfo: PageInfo{Truncated: total > len(deltas)},
 		Deltas: make([]GraphDeltaEntry, 0, len(deltas)), Hint: fresh,
 	}
 	for _, d := range deltas {

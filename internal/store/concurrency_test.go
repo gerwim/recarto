@@ -10,6 +10,7 @@ import (
 
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // buildBinary compiles the recarto binary into a temp dir and returns its path.
@@ -64,7 +65,7 @@ func TestConcurrentWritersAcrossProcessesAndGoroutines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	l := ledger.New(st)
 	ctx := context.Background()
 	for i := 0; i < goroutines; i++ {

@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 func TestOpenAppliesPragmas(t *testing.T) {
@@ -19,7 +22,7 @@ func TestOpenAppliesPragmas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	var journal string
 	if err := st.DB.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
@@ -58,7 +61,7 @@ func TestWriteTxBulkRestoresPragmas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1) // one conn: the post-tx PRAGMA check reuses it
 	ctx := context.Background()
 
@@ -149,7 +152,7 @@ func TestWriteTxBulkDiscardsConnOnFailedRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 	ctx := context.Background()
 
@@ -191,9 +194,13 @@ func TestWriteTxBulkCleansProfileOnSetupFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 	ctx := context.Background()
+	var before, after int
+	if err := st.DB.QueryRow("PRAGMA wal_autocheckpoint").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
 
 	orig := execApplyFKOff
 	execApplyFKOff = func(context.Context, *sql.Conn) error {
@@ -229,6 +236,12 @@ func TestWriteTxBulkCleansProfileOnSetupFailure(t *testing.T) {
 	if fk != 1 {
 		t.Fatalf("foreign_keys = %d after setup failure, want 1", fk)
 	}
+	if err := st.DB.QueryRow("PRAGMA wal_autocheckpoint").Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("wal_autocheckpoint = %d after setup failure, want %d", after, before)
+	}
 }
 
 // TestWriteTxBulkDiscardsConnOnFailedSetupRestore: when the profile setup fails AND the
@@ -242,7 +255,7 @@ func TestWriteTxBulkDiscardsConnOnFailedSetupRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 	ctx := context.Background()
 
@@ -282,7 +295,7 @@ func TestWriteTxBulkRestoresProfileOnCanceledContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	st.DB.SetMaxOpenConns(1)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -325,7 +338,7 @@ func TestWriteTxRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	// Hold the single WAL writer lock from an independent connection.
@@ -333,7 +346,7 @@ func TestWriteTxRetriesPastTransientBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Close()
+	defer storetest.Close(t, blocker)
 	bconn, err := blocker.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -374,7 +387,7 @@ func TestWriteTxCommitsAndRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	ctx := context.Background()
 
 	if _, err := st.DB.ExecContext(ctx, `CREATE TABLE t (n INTEGER)`); err != nil {
@@ -482,7 +495,7 @@ func TestOpenAutoRepairsAnUnopenableStore(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	smashHeader(t, path)
 
 	// Sanity: without repair this open fails.
@@ -496,7 +509,7 @@ func TestOpenAutoRepairsAnUnopenableStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open did not self-heal: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if err := st.WriteTx(context.Background(), func(c Conn) error {
 		_, err := c.ExecContext(context.Background(),
 			`INSERT INTO memories(id,kind,title,body,search_text,created_at,updated_at)
@@ -523,7 +536,7 @@ func TestOpenHonorsAutoRepairKillSwitch(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	smashHeader(t, path)
 
 	if _, err := Open(path); err == nil {
@@ -557,7 +570,7 @@ func TestOpenWithQuickCheckRepairsAStoreThatOpensCleanly(t *testing.T) {
 	if err := plain.DB.QueryRow(`SELECT count(*) FROM memories`).Scan(&n); err != nil {
 		t.Fatalf("memory reads should still work on this store: %v", err)
 	}
-	plain.Close()
+	storetest.Close(t, plain)
 	if q := quarantines(t, path); len(q) != 0 {
 		t.Fatalf("a plain open must not repair: %v", q)
 	}
@@ -566,7 +579,7 @@ func TestOpenWithQuickCheckRepairsAStoreThatOpensCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open with quick check: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 1 {
 		t.Fatalf("quick check did not repair the store (quarantines: %v)", q)
 	}
@@ -599,7 +612,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	if _, err := os.Stat(quickCheckStamp(path)); err != nil {
 		t.Fatalf("a passing quick check must leave a stamp: %v", err)
 	}
@@ -616,7 +629,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err := st.Checkpoint(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	smashPagesFrom(t, path, fi.Size())
 	assertCorrupt(t, path)
 
@@ -625,7 +638,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 0 {
 		t.Fatalf("the check ran despite a fresh stamp: %v", q)
 	}
@@ -639,7 +652,7 @@ func TestQuickCheckStampRateLimitsTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 1 {
 		t.Fatalf("an expired stamp must let the check run again (quarantines: %v)", q)
 	}
@@ -655,7 +668,7 @@ func TestQuickCheckIntervalZeroDisablesTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 	if q := quarantines(t, path); len(q) != 0 {
 		t.Fatalf("the check ran despite RECARTO_QUICKCHECK_INTERVAL=0: %v", q)
 	}
@@ -680,7 +693,7 @@ func TestWriteTxWrapsCorruptionWithGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("this store is supposed to open cleanly: %v", err)
 	}
-	defer st.Close()
+	defer storetest.Close(t, st)
 
 	ctx := context.Background()
 	err = st.WriteTx(ctx, func(c Conn) error {
@@ -708,7 +721,7 @@ func TestWriteTxWrapsCorruptionWithGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("next open did not heal the store: %v", err)
 	}
-	defer healed.Close()
+	defer storetest.Close(t, healed)
 	if err := healed.WriteTx(ctx, func(c Conn) error {
 		_, err := c.ExecContext(ctx, `UPDATE memories SET title = title || '!'`)
 		return err
@@ -939,4 +952,73 @@ func TestInterruptedQuickCheckIsRetriedAfterAnHour(t *testing.T) {
 	if n := count.Load(); n != 1 {
 		t.Errorf("checks = %d with a fresh stamp, want 1", n)
 	}
+}
+
+// These are filesystem paths, even when they contain SQLite URI delimiters.
+// The normal pool and both repair handles must open exactly the requested file.
+func TestStorePathEscaping(t *testing.T) {
+	root := t.TempDir()
+	names := []string{"C# one", "C# two", "literal%23name", "literal#name", "space + 日本語"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "question?mark")
+	}
+	for _, name := range names {
+		path := filepath.Join(root, name, "store.db")
+		st, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %q: %v", name, err)
+		}
+		_, err = st.DB.Exec(`INSERT INTO meta(key,value) VALUES ('path-test',?)`, name)
+		if err := errors.Join(err, st.Close()); err != nil {
+			t.Fatalf("write %q: %v", name, err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("missing store at requested path %q: %v", name, err)
+		}
+		for _, openDB := range []func(string) (*sql.DB, error){openRepairSource, openRepairTarget} {
+			db, err := openDB(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			err = db.QueryRow(`SELECT value FROM meta WHERE key='path-test'`).Scan(&got)
+			if err := errors.Join(err, db.Close()); err != nil || got != name {
+				t.Errorf("repair handle read %q, want %q (error %v)", got, name, err)
+			}
+		}
+	}
+}
+
+func TestPreflightAndServeShareTheFirstIntegrityCheck(t *testing.T) {
+	t.Setenv("RECARTO_QUICKCHECK_INTERVAL", "24h")
+	path := filepath.Join(t.TempDir(), "store.db")
+	ctx := t.Context()
+	prior := quickCheck
+	defer func() { quickCheck = prior }()
+	var calls int
+	quickCheck = func(ctx context.Context, db *sql.DB) error {
+		calls++
+		return prior(ctx, db)
+	}
+	check := func(option Option, want int) {
+		t.Helper()
+		st, err := Open(path, option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer storetest.Close(t, st)
+		if calls != want {
+			t.Errorf("%d checks, want %d", calls, want)
+		}
+		mustExec(t, st, `INSERT OR IGNORE INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at) VALUES('f','/wt','app.go','go','h',1,1,1)`)
+	}
+	check(BeforeFirstIndex(ctx), 1)
+	check(WithQuickCheck(ctx), 1)
+	// An incremental index must neither perform a full scan nor
+	// stamp the store when its scheduled server check is due.
+	if err := os.Remove(quickCheckStamp(path)); err != nil {
+		t.Fatal(err)
+	}
+	check(BeforeFirstIndex(ctx), 1)
+	check(WithQuickCheck(ctx), 2)
 }

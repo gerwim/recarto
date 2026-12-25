@@ -14,7 +14,7 @@ import (
 
 // initHint asks for a re-run of recarto init, the only writer of the agent
 // instructions: config cannot find every file init wrote.
-const initHint = "Re-run recarto init (same --agent and --scope) to update the agent instructions."
+const initHint = "Re-run recarto init with the same agent, scope and tool options to update the agent instructions."
 
 // hintInit runs change, then prints initHint if it changed the agent
 // instructions that the features in the file at path give.
@@ -36,6 +36,10 @@ func hintInit(out io.Writer, path string, change func() error) error {
 // Config is `recarto config`: the interactive feature list on a terminal,
 // else the plain list. list, enable, disable and path work anywhere.
 func Config(out io.Writer, args []string) error {
+	if len(args) > 0 && (isHelpToken(args[0]) || containsHelpToken(args[1:])) {
+		_, err := fmt.Fprintln(out, "usage: recarto config [list | path | enable <feature>... | disable <feature>...]")
+		return err
+	}
 	path, err := features.Path()
 	if err != nil {
 		return err
