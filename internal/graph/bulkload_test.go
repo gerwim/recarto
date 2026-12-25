@@ -77,6 +77,27 @@ func TestBulkFirstIndexKeepsIndexesOnPopulatedStore(t *testing.T) {
 	}
 }
 
+// Per-worktree index locks allow two first builds to overlap. A reader
+// can observe an empty database before a different worktree commits its
+// first batch. Finish that write before the waiting drop gets its turn.
+func TestBulkDropAfterConcurrentFirstWrite(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := t.Context()
+	var empty bool
+	if err := e.st.DB.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM files)").Scan(&empty); err != nil || !empty {
+		t.Fatalf("initial empty check = %v, err = %v", empty, err)
+	}
+	if err := e.Reconcile(ctx, "/other", crossFileCallSource()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.dropGraphSecondaryIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := secondaryIndexesOnGraphTables(t, e); len(got) != len(graphSecondaryIndexes) {
+		t.Fatalf("waiting bulk load left %d of %d indexes for the other worktree", len(got), len(graphSecondaryIndexes))
+	}
+}
+
 // TestBulkFirstIndexDropsIndexesOnEmptyStore guards the optimization itself: on
 // a truly empty store the bulk path must still drop the indexes up front (the
 // measured ~40% write win on a large first index).

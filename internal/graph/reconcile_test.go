@@ -95,6 +95,43 @@ type failedReadSource struct{ Source }
 
 func (failedReadSource) Read(string) ([]byte, error) { return nil, os.ErrPermission }
 
+type oneStatSource struct {
+	FileEntry
+	text string
+}
+
+func (s *oneStatSource) List() ([]FileEntry, error)  { return []FileEntry{s.FileEntry}, nil }
+func (s *oneStatSource) Read(string) ([]byte, error) { return []byte(s.text), nil }
+
+func TestReconcileChecksStatChangesIndependently(t *testing.T) {
+	e, ctx := newTestEngine(t), t.Context()
+	const wt = "/wt"
+	src := &oneStatSource{FileEntry: FileEntry{Path: "a.go", Mtime: 1, Size: 24}}
+	check := func(name string, st sourceStat) {
+		t.Helper()
+		src.stat = st
+		src.text = "package p\nfunc " + name + "(){}"
+		if int64(len(src.text)) != src.Size {
+			t.Fatal("expected same-size input")
+		}
+		if err := e.Reconcile(ctx, wt, src); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := e.HasSymbol(ctx, wt, src.Path, name); err != nil || !ok {
+			t.Fatalf("missing %s after stat changed to %+v: %v", name, st, err)
+		}
+		if err := e.Reconcile(ctx, wt, failedReadSource{src}); err != nil {
+			t.Fatalf("failed to record %+v after checking %s: %v", st, name, err)
+		}
+	}
+	check("First", sourceStat{})                     // Older store or portable source.
+	check("Other", sourceStat{inode: 11, ctime: 20}) // First listing with both fields.
+	check("Third", sourceStat{inode: 11, ctime: 21}) // In-place edit with restored mtime.
+	check("Final", sourceStat{inode: 12, ctime: 21}) // Replacement within one clock tick.
+	check("Final", sourceStat{inode: 12, ctime: 22}) // Metadata changed without a source edit.
+	check("First", sourceStat{})                     // Returning to a portable source.
+}
+
 func TestReconcileIfStaleForceChecksContent(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := t.Context()

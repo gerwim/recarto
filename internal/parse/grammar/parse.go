@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"time"
 	"unicode/utf8"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
@@ -69,7 +70,7 @@ func parseSource(id, path string, src []byte, ranges []sitter.Range) (*sitter.Tr
 	if (id == "c" || id == "cpp") && tree.RootNode().HasError() {
 		tree = recoverLoopMacro(tree, id, src, ranges)
 		if id == "cpp" {
-			tree = recoverTemplateMacro(tree, src, ranges)
+			tree = recoverCppMacros(tree, src, ranges, true)
 		}
 	}
 	if id == "kotlin" && tree.RootNode().HasError() {
@@ -99,7 +100,8 @@ func parseSource(id, path string, src []byte, ranges []sitter.Range) (*sitter.Tr
 			// methods. Keep an existing preference for C++ in that case.
 			preferred := preferTemplateHeader(tree, header, src)
 			original := header
-			header = recoverTemplateMacro(header, src, ranges)
+			// A damaged namespace alone must not change a C header's language.
+			header = recoverCppMacros(header, src, ranges, preferred)
 			if preferred || (header != original && preferTemplateHeader(tree, header, src)) {
 				// A later clean Objective-C parse still takes precedence.
 				tree.Close()
@@ -166,13 +168,18 @@ func ambiguousHeader(tree *sitter.Tree, src []byte) bool {
 
 var errParseLimit = errors.New("tree-sitter exceeded the parse limit")
 
+const (
+	minParseMicros uint64 = 1_000_000
+	maxParseMicros uint64 = 30_000_000
+)
+
 func parse(id string, src []byte, ranges []sitter.Range) (*sitter.Tree, error) {
 	// Error recovery can stop advancing after EOF without ever requesting
 	// more input. Bound native parser work separately from read retries.
 	// Allow one second plus about eight seconds per MiB, up to 30 seconds.
 	// go-tree-sitter v0.25 leaks the handle for a non-nil ParseOptions
 	// callback. Use its native timeout until the binding releases that handle.
-	budget := min(uint64(30_000_000), 1_000_000+8*uint64(len(src)))
+	budget := min(maxParseMicros, minParseMicros+8*uint64(len(src)))
 	return parseLimited(id, src, ranges, budget)
 }
 
@@ -236,13 +243,12 @@ func parseLimited(id string, src []byte, ranges []sitter.Range, budget uint64) (
 			return nil, fmt.Errorf("parse: set %s source ranges: %w", id, err)
 		}
 	}
-	p.SetTimeoutMicros(budget) //nolint:staticcheck // See binding lifetime above.
 	// The Go binding copies and retains each returned chunk in C until
 	// parsing finishes. A lexer seeking backwards can otherwise copy the
 	// whole remaining file on every read. Tree-sitter requests a new chunk
 	// at the codepoint's start if a UTF-8 sequence straddles the boundary.
 	input := sourceInput{src: src, furthest: -1}
-	tree := p.ParseWithOptions(input.read, nil, nil)
+	tree := parseInput(p, &input, budget)
 	if input.stalled {
 		// Never publish a truncated graph as a complete index.
 		if tree != nil {
@@ -254,6 +260,43 @@ func parseLimited(id string, src []byte, ranges []sitter.Range, budget uint64) (
 		return nil, fmt.Errorf("%w: time budget exhausted", errParseLimit)
 	}
 	return tree, nil
+}
+
+// Native timeouts use wall time. If the entire process received less
+// than half that much CPU time, the parser spent most of its time off
+// CPU. Resume the same parse with its remaining budget and read guards.
+// Fragment lookups retain their original deadline.
+func parseInput(p *sitter.Parser, input *sourceInput, budget uint64) *sitter.Tree {
+	var started time.Time
+	var cpu uint64
+	if budget >= minParseMicros && budget < maxParseMicros {
+		cpu, started = processMicros(), time.Now()
+	}
+	limit := budget
+	for attempt := 0; ; attempt++ {
+		p.SetTimeoutMicros(limit) //nolint:staticcheck // See binding lifetime above.
+		tree := p.ParseWithOptions(input.read, nil, nil)
+		if tree != nil || cpu == 0 || input.stalled || attempt == 4 {
+			return tree
+		}
+		limit = resumeMicros(budget, cpu, processMicros(), time.Since(started))
+		if limit == 0 {
+			return nil
+		}
+	}
+}
+
+// Other work in the process can only reduce the time available here.
+// Stop on clock errors, CPU exhaustion or the absolute wall limit.
+func resumeMicros(budget, before, after uint64, elapsed time.Duration) uint64 {
+	if before == 0 || after <= before || elapsed < time.Duration(budget)*time.Microsecond {
+		return 0
+	}
+	used, wall := after-before, uint64(elapsed.Microseconds())
+	if used >= budget || wall >= maxParseMicros || used >= wall/2 {
+		return 0
+	}
+	return min(budget-used, maxParseMicros-wall)
 }
 
 const (

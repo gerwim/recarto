@@ -99,8 +99,8 @@ func (s *writeStmts) refreshFile(ctx context.Context, c store.Conn, worktree str
 		}
 	}
 	// Updating source_rowid would also invalidate semantic documents.
-	q := `UPDATE files SET mtime=?,size=?,refresh_terms=0,reparse=0`
-	args := []any{pf.mtime, pf.size}
+	q := `UPDATE files SET mtime=?,size=?,inode=?,ctime_ns=?,refresh_terms=0,reparse=0`
+	args := []any{pf.mtime, pf.size, pf.stat.inode, pf.stat.ctime}
 	if pf.write&refreshGoMethods != 0 {
 		q += ",go_package=?"
 		args = append(args, pf.graph.module.goPackage)
@@ -197,7 +197,7 @@ func (s *writeStmts) refreshDocuments(ctx context.Context, pf parsedFile, kept m
 type parserRefresh int
 
 const (
-	declarationsRefresh parserRefresh = 1  // migrations 48, 66, 67 and 69–74
+	declarationsRefresh parserRefresh = 1  // migrations 48, 66, 67, 69–74 and 76
 	loopMacroRefresh    parserRefresh = 2  // migration 51
 	moduleRefresh       parserRefresh = 3  // migrations 54–56 and 65
 	goValueRefresh      parserRefresh = 4  // migration 57

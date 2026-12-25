@@ -62,17 +62,7 @@ func TestInitTaskOnlyByScope(t *testing.T) {
 					snapshot[rel] = string(text)
 				}
 				for _, rel := range hooks {
-					s := snapshot[rel]
-					want := 0
-					if single {
-						want = strings.Count(s, "--agent")
-						if strings.HasSuffix(rel, ".js") {
-							want = 1 // all events use the same spawn call
-						}
-					}
-					if got := strings.Count(s, "--task-only"); !strings.Contains(s, "--agent") || got != want {
-						t.Errorf("%s has %d task-only hook flags, want %d", rel, got, want)
-					}
+					checkTaskOnlyHookFlags(t, rel, snapshot[rel], single)
 				}
 				for _, rel := range docs {
 					s := snapshot[rel]
@@ -116,6 +106,24 @@ func TestInitTaskOnlyByScope(t *testing.T) {
 				t.Error("switching back did not restore full hooks, settings and instructions")
 			}
 		})
+	}
+}
+
+func checkTaskOnlyHookFlags(t *testing.T, path, text string, single bool) {
+	t.Helper()
+	agentFlags := strings.Count(text, "--agent")
+	if agentFlags == 0 {
+		t.Errorf("%s has no agent hooks", path)
+	}
+	want := 0
+	if single {
+		want = agentFlags
+		if strings.HasSuffix(path, ".js") {
+			want = 1 // All events use the same spawn call.
+		}
+	}
+	if got := strings.Count(text, "--task-only"); got != want {
+		t.Errorf("%s has %d task-only hook flags, want %d", path, got, want)
 	}
 }
 

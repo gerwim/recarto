@@ -14,9 +14,18 @@ import (
 // A variadic parameter contributes one position to the signature and
 // accepts zero or more arguments.
 type ParameterList struct {
-	Required int
-	Variadic bool
-	Items    []Parameter
+	Required  int
+	Variadic  bool
+	Items     []Parameter
+	countOnly int // an upper bound when individual parameters are unavailable
+}
+
+// Count includes known positions even when we have no names or types.
+func (p *ParameterList) Count() int {
+	if p.Items == nil {
+		return p.countOnly
+	}
+	return len(p.Items)
 }
 
 // Types[0] is the declared type. Each additional entry describes one

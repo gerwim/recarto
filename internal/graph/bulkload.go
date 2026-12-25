@@ -57,28 +57,28 @@ func (e *Engine) prepareBulkLoad(ctx context.Context, indexed, incoming int) err
 	if indexed != 0 || incoming <= bulkLoadMinFiles {
 		return nil
 	}
-	var empty bool
-	if err := e.st.DB.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM files)`).Scan(&empty); err != nil {
-		return err
-	}
-	if empty {
-		return e.dropGraphSecondaryIndexes(ctx)
-	}
-	return nil
+	return e.dropGraphSecondaryIndexes(ctx)
 }
 
-// dropGraphSecondaryIndexes removes the secondary indexes so the bulk write does
-// not pay per-row index maintenance. Safe only when no concurrent reader needs
-// them; used for a fresh first index.
+// Check under the same writer lock as the drop. Another worktree can
+// finish its first batch while this indexer waits for that lock.
 func (e *Engine) dropGraphSecondaryIndexes(ctx context.Context) error {
 	return e.st.WriteTx(ctx, func(c store.Conn) error {
-		for _, ix := range graphSecondaryIndexes {
-			if _, err := c.ExecContext(ctx, `DROP INDEX IF EXISTS `+ix.name); err != nil {
-				return err
-			}
+		var empty bool
+		if err := c.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM files)`).Scan(&empty); err != nil || !empty {
+			return err
 		}
-		return nil
+		return dropIndexes(ctx, c)
 	})
+}
+
+func dropIndexes(ctx context.Context, c store.Conn) error {
+	for _, ix := range graphSecondaryIndexes {
+		if _, err := c.ExecContext(ctx, `DROP INDEX IF EXISTS `+ix.name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // createIndexHook, when non-nil, observes each secondary index build as it

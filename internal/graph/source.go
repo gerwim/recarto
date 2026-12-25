@@ -13,6 +13,18 @@ type FileEntry struct {
 	Path  string // repo-relative, slash-separated
 	Mtime int64  // Unix nanoseconds
 	Size  int64
+	stat  sourceStat
+}
+
+// Editors can replace a file or restore its mtime without changing its
+// size. Keep the extra identity observed at listing time where available.
+// It is only a reason to check the contents, never proof they match.
+type sourceStat struct {
+	inode, ctime int64
+}
+
+func sourceEntry(rel string, info fs.FileInfo) FileEntry {
+	return FileEntry{Path: rel, Mtime: info.ModTime().UnixNano(), Size: info.Size(), stat: statOf(info)}
 }
 
 // Source enumerates and reads a worktree's supported source files. It is an
@@ -42,7 +54,7 @@ func (s FSSource) List() ([]FileEntry, error) {
 		if err != nil {
 			return false, err
 		}
-		out = append(out, FileEntry{Path: rel, Mtime: info.ModTime().UnixNano(), Size: info.Size()})
+		out = append(out, sourceEntry(rel, info))
 		return false, nil
 	})
 	return out, err

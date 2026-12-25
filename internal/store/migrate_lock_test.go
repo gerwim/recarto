@@ -159,3 +159,68 @@ func TestMigratePendingRetriesPastTransientBusy(t *testing.T) {
 		t.Fatalf("user_version = %d after migrate, want %d", v, schemaVersion)
 	}
 }
+
+// Two binaries saw the same pending migration. Run the newer one between
+// the older one's lock-free read and its acquisition of the writer lock.
+func TestMigratePendingPreservesNewerVersion(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := openPool(path, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, db)
+	older, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, older)
+	var version int
+	if err := older.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 0 {
+		t.Fatalf("initial version = %d, err = %v", version, err)
+	}
+
+	newer, err := openPool(path, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, newer)
+	steps := []migration{
+		{sql: "CREATE TABLE notes (id INTEGER PRIMARY KEY)"},
+		{sql: "ALTER TABLE notes ADD COLUMN body TEXT"},
+	}
+	if err := migrateOnce(ctx, newer, steps); err != nil {
+		t.Fatal(err)
+	}
+	if err := migratePending(ctx, older, steps[:1], true); err != nil {
+		t.Fatal(err)
+	}
+	if err := older.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		t.Fatalf("version after older opener = %d, want 2, err = %v", version, err)
+	}
+	if err := migrateOnce(ctx, newer, steps); err != nil {
+		t.Fatalf("reopened store replayed an applied migration: %v", err)
+	}
+}
+
+func TestMigrateInvalidVersion(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storetest.Close(t, db)
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA user_version = -1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err == nil {
+		t.Fatal("accepted a negative migration index")
+	}
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != -1 {
+		t.Fatalf("version after failed migration = %d, err = %v", version, err)
+	}
+	if _, err := db.Exec("BEGIN IMMEDIATE; ROLLBACK"); err != nil {
+		t.Fatalf("failed migration held the writer lock: %v", err)
+	}
+}

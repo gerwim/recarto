@@ -56,7 +56,10 @@ func (f *extraction) cDefinition(m *match, s *Symbol) *sitter.Node {
 		f.setName(s, name)
 		if s.Kind == "function" {
 			s.RecvType = scope
-			if scope != "" || insideClass(n) {
+			if f.Language == "cpp" {
+				s.Parameters = f.cppParameters(m.name)
+			}
+			if scope != "" || insideClass(n, f.Language == "cpp") {
 				s.Kind = "method"
 				if n.ChildByFieldName("type") == nil && name.Kind() == "identifier" {
 					s.Kind = "constructor"
@@ -105,15 +108,26 @@ func cppSpecialization(parent *sitter.Node) *sitter.Node {
 	return parent
 }
 
-func insideClass(n *sitter.Node) bool {
-	p := n.Parent()
-	for p != nil && p.Kind() == "template_declaration" {
-		p = p.Parent()
+func insideClass(n *sitter.Node, cpp bool) bool {
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		switch p.Kind() {
+		case "template_declaration":
+		case "preproc_if", "preproc_ifdef", "preproc_elif", "preproc_elifdef", "preproc_else":
+			// Each alternative remains in its enclosing C++ class.
+			if !cpp {
+				return false
+			}
+		default:
+			return p.Kind() == "field_declaration_list"
+		}
 	}
-	return p != nil && p.Kind() == "field_declaration_list"
+	return false
 }
 
 func (f *extraction) cReference(m *match, e *Edge) {
+	if f.Language == "cpp" && m.reference == "call" {
+		e.ArgCount = f.cppArity(m.node.ChildByFieldName("arguments"), false)
+	}
 	switch {
 	case m.reference == "import":
 		if m.name.Kind() == "system_lib_string" {

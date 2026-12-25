@@ -192,7 +192,7 @@ for the [affected files](docs/languages.md#indexing-and-upgrades). Run
 `RECARTO_SEMANTIC=fast` or `0` can finish building semantic records
 from the stored graph when the default mode is enabled again.
 
-Schemas 59 through 73 check C headers for C++ templates, refresh Go method
+Schemas 59 through 74 check C headers for C++ templates, refresh Go method
 calls, follow explicit JavaScript and TypeScript re-exports and qualified
 base types, and revisit ambiguous Rust calls on `self` and `Self`.
 They also check Python method order across multiple base classes and
@@ -210,6 +210,20 @@ Upgrading across both Kotlin changes takes one reparse per Kotlin file.
 Schema 73 preserves Ruby namespaces when resolving base classes and
 calls to `new`. Schema 74 reparses Java files to distinguish overloads
 called with arrays, array elements or array lengths.
+
+Schema 75 records the inode and status change time on Linux and macOS.
+On the first file listing after upgrading from an earlier version, Recarto
+reads the files to check stored hashes. Unchanged declarations keep
+their IDs. Allow extra time for large checkouts.
+
+Schema 76 reparses C++ files for namespaces hidden by macros, methods
+inside conditional blocks and calls with too many arguments for an
+overload.
+
+Schema 77 rechecks each Git checkout once, even when it looks clean.
+This repairs indexes that still contain an edit undone with `git restore`.
+Unchanged checkouts can skip the file walk again after that check.
+
 Stop existing MCP servers before switching versions, run
 `recarto index` in each checkout and restart the clients.
 
@@ -341,14 +355,16 @@ instructions. Use the same option for clients sharing a repository's
 catalogue, run the same `init` command without `--task-only` and restart
 the clients.
 
-The only available tool
-is `get_task_context`. Pass the original question as `task` with
+The only available tool is `get_task_context`. Pass the original question as `task` with
 `evidence="auto_v1"`. Use the returned file and line to check any gap.
 This keeps the same task inputs, response budget, repository scope and
 enabled memory lookups. The client cannot record or rate memories through
 this server. Existing indexing, sync and hook settings still apply.
 
 The option requires `graph-tools`. The regular command remains the default.
+In local trials with Qwen,
+one tool reduced prompt size but sometimes lost correct answers.
+Check that your agent uses the tool and can fill gaps with native file reads.
 
 ## Finding code by intent
 
@@ -544,9 +560,15 @@ task context favors locations for code questions. A ranked alternative
 alone cannot bring in unrelated memories. Named subjects, overview entries
 and selected passages can each have their own history. A note on the
 same topic may leave the requested detail unanswered. Read it with
-`get_memory` when you need the original wording. Compare the
-source coverage and follow-up costs
-with the earlier agent trials.
+`get_memory` when you need the original wording.
+
+If a page answers only part of the question, identify the missing
+fact before spending more tokens. For a method pair, check the other
+method in the same file. For a returned constant, look up its declaration.
+On the public agent tasks,
+increasing the initial budget from 550 to 1,000 added no answers.
+A targeted read sometimes
+found the missing code.md).
 
 ## Working within a token budget
 
@@ -929,8 +951,10 @@ Recarto repairs itself:
   shares that result. Foreground indexing also lets Git cache file timestamps
   unless you set `GIT_OPTIONAL_LOCKS=0`. Background indexing and individual
   queries leave Git's index alone.
-- **After replacing files with preserved timestamps.** An edit that keeps
-  both file size and modification time can escape the normal stat check.
+- **After replacing files with preserved timestamps.** On Linux and macOS
+  Recarto also checks the inode and status change time of files that Git
+  reports as dirty and of files seen during indexing. Changes can still
+  escape detection on a coarse filesystem or when Git omits a path.
   If a definition is missing or a snippet still says the file changed,
   run `recarto index --force` in the affected checkout. This reads all
   eligible files, reuses unchanged declarations and resolves links again.

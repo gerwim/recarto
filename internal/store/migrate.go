@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"fmt"
 	"time"
 )
@@ -10,6 +11,13 @@ import (
 // Use the same version for repair verification and PRAGMA user_version.
 // The array length is a constant. Tests pin the on-disk contract separately.
 const schemaVersion = len(migrations)
+
+// A fixed prefix for a brand new database. Append future migrations as
+// usual. They run on top of this schema as well as on existing stores.
+const freshVersion = 73
+
+//go:embed schema73.sql
+var freshSchema string
 
 // migration is one schema step. sql runs first; run, when set, then runs Go
 // code on the same connection, for a step SQL alone cannot express (see
@@ -1307,6 +1315,26 @@ UPDATE meta SET value='v73:' || value WHERE value<>'' AND key IN (
     SELECT 'graph_token:' || worktree FROM files WHERE language='java' AND reparse=0
 );
 UPDATE files SET reparse=1 WHERE language='java';`},
+	// v75: Preserve the file identity and metadata change time seen by
+	// the indexer. Keep completed clean Git tokens. The next listing on
+	// a system with these fields checks older rows against their hashes.
+	{run: func(ctx context.Context, c Conn) error {
+		return ensureColumns(ctx, c, []migrationColumn{
+			{"files", "inode", "INTEGER NOT NULL DEFAULT 0"},
+			{"files", "ctime_ns", "INTEGER NOT NULL DEFAULT 0"},
+		})
+	}},
+	// v76: Recover C++ namespaces and conditional methods. Both the
+	// declaration and the caller can supply a new argument count.
+	{sql: `
+UPDATE meta SET value='v75:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='cpp' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='cpp';`},
+	// v77: A post-edit hook could update declarations, leave the prior
+	// Git token in place, and miss a later undo. Keep completed graphs
+	// available but require a new listing before treating one as current.
+	{sql: `UPDATE meta SET value='v76:' || value WHERE key GLOB 'graph_token:*' AND value<>'';`},
 }
 
 type migrationColumn struct{ table, name, def string }
@@ -1373,10 +1401,9 @@ func Migrate(db *sql.DB) error {
 	// attempt, and this bounded backoff covers the case where even that is exceeded
 	// under a sustained concurrent write lock (e.g. a long graph reconcile). Without
 	// it a single contended BEGIN IMMEDIATE hard-failed with "database is locked",
-	// taking down MCP startup and doctor. An already-migrated store makes each
-	// attempt a cheap no-op apart from its lock acquisition.
+	// taking down MCP startup and doctor. A current store needs one version read.
 	for attempt := 0; ; attempt++ {
-		err := migrateOnce(ctx, db, migrations[:])
+		err := applySchema(ctx, db, migrations[:], true)
 		if err == nil || !IsBusy(err) || attempt >= maxWriteRetries {
 			return err
 		}
@@ -1384,7 +1411,7 @@ func Migrate(db *sql.DB) error {
 	}
 }
 
-func migrateOnce(ctx context.Context, db *sql.DB, list []migration) error {
+func applySchema(ctx context.Context, db *sql.DB, list []migration, fresh bool) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -1408,7 +1435,10 @@ func migrateOnce(ctx context.Context, db *sql.DB, list []migration) error {
 	if current >= len(list) {
 		return nil
 	}
+	return migratePending(ctx, conn, list, fresh)
+}
 
+func migratePending(ctx context.Context, conn *sql.Conn, list []migration, fresh bool) error {
 	// Slow path: a migration is pending. Take the IMMEDIATE write lock and
 	// re-read user_version under it — another process may have applied the
 	// migrations between our lock-free read and acquiring the lock, so the apply
@@ -1422,8 +1452,33 @@ func migrateOnce(ctx context.Context, db *sql.DB, list []migration) error {
 		return e
 	}
 
+	var current int
 	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
 		return rollback(err)
+	}
+	if current < 0 {
+		return rollback(fmt.Errorf("invalid schema version %d", current))
+	}
+	if current >= len(list) {
+		// A newer binary may have won the lock. Never lower its version
+		// stamp or its next open could replay completed migrations.
+		_, err := conn.ExecContext(ctx, "ROLLBACK")
+		return err
+	}
+	// Check emptiness only under the same lock as the version recheck.
+	// An unversioned database may already contain tables. In that case
+	// preserve the ordinary migration path, including any errors.
+	if fresh && current == 0 && len(list) >= freshVersion {
+		var empty bool
+		if err := conn.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)").Scan(&empty); err != nil {
+			return rollback(err)
+		}
+		if empty {
+			if _, err := conn.ExecContext(ctx, freshSchema); err != nil {
+				return rollback(fmt.Errorf("create schema %d: %w", freshVersion, err))
+			}
+			current = freshVersion
+		}
 	}
 	for i := current; i < len(list); i++ {
 		if err := list[i].apply(ctx, conn); err != nil {

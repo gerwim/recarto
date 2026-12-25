@@ -20,6 +20,7 @@ import (
 	"github.com/gerwim/recarto/internal/ledger"
 	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/store"
+	"github.com/gerwim/recarto/internal/store/storetest"
 )
 
 // TestRecallArms runs in a pinned worktree. Only questions cross the
@@ -34,7 +35,7 @@ func TestRecallArms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer storetest.Close(t, db)
 	st := &store.Store{DB: db}
 	e, err := New(st, ledger.New(st), clock.Real{})
 	if err != nil {

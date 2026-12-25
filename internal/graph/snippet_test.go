@@ -473,7 +473,7 @@ func TestQualifiedSuffixWithDottedDeclarationName(t *testing.T) {
 		}
 	}
 	// The same query must remain correct during a bulk rebuild.
-	if err := e.dropGraphSecondaryIndexes(t.Context()); err != nil {
+	if err := dropIndexes(t.Context(), e.st.DB); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := e.HasSymbol(t.Context(), wt, "", "Payments.Api"); err != nil || !ok {

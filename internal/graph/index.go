@@ -19,6 +19,11 @@ import (
 // files row. Unsupported extensions are skipped (no error). It runs in one short
 // WriteTx so a file's graph is replaced atomically and the lock is held briefly.
 func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byte, mtime, size int64) error {
+	return e.indexEntry(ctx, worktree, FileEntry{Path: path, Mtime: mtime, Size: size}, src)
+}
+
+func (e *Engine) indexEntry(ctx context.Context, worktree string, fe FileEntry, src []byte) error {
+	path := fe.Path
 	lang, ok := parse.LangForExt(path)
 	if !ok {
 		return nil
@@ -49,7 +54,7 @@ func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byt
 			return err
 		}
 		defer st.Close()
-		pf := parsedFile{path: path, lang: res.Language, graph: g, hash: hash, anchorHash: anchorHash, mtime: mtime, size: size}
+		pf := parsedFile{path: path, lang: res.Language, graph: g, hash: hash, anchorHash: anchorHash, mtime: fe.Mtime, size: fe.Size, stat: fe.stat}
 		ts := stamp{at: now, seen: now, now: now}
 		return st.writeFiles(ctx, c, worktree, []parsedFile{pf}, []stamp{ts})
 	}); err != nil {
@@ -68,12 +73,16 @@ func (e *Engine) IndexFile(ctx context.Context, worktree, path string, src []byt
 // While another process indexes the worktree, the method leaves the edit, with
 // the time it counts at, to that process.
 func (e *Engine) ReindexFileIncremental(ctx context.Context, worktree, path string, src []byte, mtime, size int64) error {
+	return e.reindexEntry(ctx, worktree, FileEntry{Path: path, Mtime: mtime, Size: size}, src)
+}
+
+func (e *Engine) reindexEntry(ctx context.Context, worktree string, fe FileEntry, src []byte) error {
 	release, ok, err := store.TryLockFile(e.indexLockPath(worktree))
 	if err != nil {
 		return err
 	}
 	if ok {
-		err = e.reindexFile(ctx, worktree, path, src, mtime, size)
+		err = e.reindexFile(ctx, worktree, fe, src)
 		release()
 	} else {
 		// Another process indexes the worktree. The hook must not wait, and
@@ -81,13 +90,14 @@ func (e *Engine) ReindexFileIncremental(ctx context.Context, worktree, path stri
 		// the edit: leave the edit to that process. Its record comes before
 		// the mark, so the pass the mark starts sees it. A record that fails
 		// still leaves the mark: the edit is indexed, as a version no record names.
-		err = errors.Join(e.recordEdit(worktree, path, src, mtime, size, e.clk.Now().UnixNano()), e.markDeferred(worktree))
+		err = errors.Join(e.recordEdit(worktree, fe.Path, src, fe.Mtime, fe.Size, e.clk.Now().UnixNano()), e.markDeferred(worktree))
 	}
 	return errors.Join(err, e.takeDeferred(ctx, worktree))
 }
 
 // reindexFile is ReindexFileIncremental's work under worktree's index lock.
-func (e *Engine) reindexFile(ctx context.Context, worktree, path string, src []byte, mtime, size int64) error {
+func (e *Engine) reindexFile(ctx context.Context, worktree string, fe FileEntry, src []byte) error {
+	path := fe.Path
 	if _, ok := parse.LangForExt(path); !ok {
 		return nil
 	}
@@ -105,7 +115,7 @@ func (e *Engine) reindexFile(ctx context.Context, worktree, path string, src []b
 	if err := e.markBeforeWrites(ctx, worktree, true, marked); err != nil {
 		return err
 	}
-	if err := e.IndexFile(ctx, worktree, path, src, mtime, size); err != nil {
+	if err := e.indexEntry(ctx, worktree, fe, src); err != nil {
 		return err
 	}
 	if err := e.resolveChanges(ctx, worktree, before, noopProgress{}); err != nil {
@@ -411,7 +421,7 @@ func buildFileGraph(path string, src []byte, res parse.Result) (fileGraph, error
 				}
 				g.nodes[i].parameters = string(data)
 			}
-			g.nodes[i].callParameters = callParameters{minArgs: s.Parameters.Required, paramCount: len(s.Parameters.Items), variadic: s.Parameters.Variadic}
+			g.nodes[i].callParameters = callParameters{minArgs: s.Parameters.Required, paramCount: s.Parameters.Count(), variadic: s.Parameters.Variadic}
 		}
 	}
 	for i, p := range spans.parent {
@@ -568,9 +578,9 @@ func (st *writeStmts) upsertFile(ctx context.Context, c store.Conn, worktree str
 	case errors.Is(err, sql.ErrNoRows):
 		fileID = st.nextID()
 		if _, err := c.ExecContext(ctx,
-			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,last_indexed_at,source_rowid,go_package)
-			 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			fileID, worktree, path, lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID, g.module.goPackage); err != nil {
+			`INSERT INTO files(id,worktree,path,language,content_hash,anchor_hash,mtime,size,inode,ctime_ns,last_indexed_at,source_rowid,go_package)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			fileID, worktree, path, lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, pf.stat.inode, pf.stat.ctime, ts.now, w.sourceID, g.module.goPackage); err != nil {
 			return err
 		}
 		// A first index normally journals nothing (fresh-clone flood guard), but
@@ -654,8 +664,8 @@ func (st *writeStmts) upsertFile(ctx context.Context, c store.Conn, worktree str
 			}
 		}
 		if _, err := c.ExecContext(ctx,
-			`UPDATE files SET refresh_terms=0,reparse=0,language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,last_indexed_at=?,source_rowid=?,go_package=? WHERE id=?`,
-			lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, ts.now, w.sourceID, g.module.goPackage, fileID); err != nil {
+			`UPDATE files SET refresh_terms=0,reparse=0,language=?,content_hash=?,anchor_hash=?,mtime=?,size=?,inode=?,ctime_ns=?,last_indexed_at=?,source_rowid=?,go_package=? WHERE id=?`,
+			lang, pf.hash, pf.anchorHash, pf.mtime, pf.size, pf.stat.inode, pf.stat.ctime, ts.now, w.sourceID, g.module.goPackage, fileID); err != nil {
 			return err
 		}
 	}

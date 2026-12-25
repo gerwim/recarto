@@ -441,7 +441,7 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 
 // ExpectedSchemaVersion pins the on-disk contract for both fresh stores
 // and upgrade tests in the external test package.
-const ExpectedSchemaVersion = 74
+const ExpectedSchemaVersion = 77
 
 func TestSchemaVersion(t *testing.T) {
 	if schemaVersion != ExpectedSchemaVersion {
@@ -1660,6 +1660,31 @@ func TestMigrationV74RefreshesOnlyJavaArrays(t *testing.T) {
 	})
 }
 
+func TestMigrationV75KeepsFileHashesAndTokens(t *testing.T) {
+	checkGraphMigration(t, 75, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('f','/lib','reader.go','go','original',42,17,1,1,0);
+ INSERT INTO meta VALUES ('graph_token:/lib','current');`, map[string]int{
+		`SELECT count(*) FROM files WHERE id='f' AND content_hash='original' AND mtime=42 AND size=17 AND inode=0 AND ctime_ns=0`: 1,
+		`SELECT count(*) FROM files WHERE id='f' AND refresh_terms=1 AND reparse=0`:                                               1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='current'`:                                              1,
+	})
+}
+
+func TestMigrationV76RefreshesOnlyCpp(t *testing.T) {
+	checkGraphMigration(t, 76, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('header','/lib','reader.h','cpp','h',1,1,1,0,0),
+ ('pending','/pending','main.cpp','cpp','h',1,1,1,1,6),
+ ('c','/other','reader.h','c','h',1,1,1,0,0);
+ INSERT INTO meta VALUES ('graph_token:/lib','current'),('graph_token:/pending','already'),('graph_token:/other','ok');`, map[string]int{
+		`SELECT count(*) FROM files WHERE language='cpp' AND reparse=1`:                  2,
+		`SELECT count(*) FROM files WHERE id='pending' AND refresh_terms=1`:              1,
+		`SELECT count(*) FROM files WHERE id='c' AND reparse=0`:                          1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v75:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/pending' AND value='already'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:        1,
+	})
+}
+
 func checkKotlinMigration(t *testing.T, version int, prefix string) {
 	t.Helper()
 	checkGraphMigration(t, version, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
@@ -1673,5 +1698,17 @@ func checkKotlinMigration(t *testing.T, version int, prefix string) {
 		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='` + prefix + `current'`: 1,
 		`SELECT count(*) FROM meta WHERE key='graph_token:/pending' AND value='already'`:           1,
 		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:                  1,
+	})
+}
+
+func TestMigrationV77RechecksCheckoutAfterUndo(t *testing.T) {
+	checkGraphMigration(t, 77, `INSERT INTO meta(key,value) VALUES
+ ('graph_token:/one','clean'),('graph_token:/two','other'),('graph_token:/none',''),
+ ('graph_tokenized','unrelated'),('graph_resolve_pending:/one','1');`, map[string]int{
+		`SELECT count(*) FROM meta WHERE key='graph_token:/one' AND value='v76:clean'`:   1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/two' AND value='v76:other'`:   1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/none' AND value=''`:           1,
+		`SELECT count(*) FROM meta WHERE key='graph_tokenized' AND value='unrelated'`:    1,
+		`SELECT count(*) FROM meta WHERE key='graph_resolve_pending:/one' AND value='1'`: 1,
 	})
 }

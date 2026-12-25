@@ -101,7 +101,7 @@ func indexable(root, rel string) (FileEntry, bool) {
 		// index could not read it either.
 		return FileEntry{}, false
 	}
-	return FileEntry{Path: rel, Mtime: info.ModTime().UnixNano(), Size: info.Size()}, true
+	return sourceEntry(rel, info), true
 }
 
 // fileAt returns the file at slash-separated rel under root, or nil when the
@@ -151,7 +151,22 @@ func hasGitDir(root string) bool {
 }
 
 func (s gitSource) List() ([]FileEntry, error) {
-	ctx := context.Background()
+	return s.list(context.Background())
+}
+
+// An edit can be both made and undone during a long index. In that case
+// two clean Git statuses can agree even if we parsed a temporary file.
+// Verify the paths and file stats observed by the parser as well. This
+// is only needed before publishing a new token, never on a cache hit.
+func (s gitSource) matches(ctx context.Context, token string, listed []FileEntry) bool {
+	if WorktreeToken(ctx, s.root, s.attempt) != token {
+		return false
+	}
+	current, err := s.list(ctx)
+	return err == nil && slices.Equal(listed, current)
+}
+
+func (s gitSource) list(ctx context.Context) ([]FileEntry, error) {
 	rels, err := lsFiles(ctx, s.root, s.attempt)
 	if err != nil {
 		// Inside git a failed listing proves nothing about the files; walking
@@ -206,7 +221,7 @@ func (e *Engine) ReindexEditedFile(ctx context.Context, worktree, path string) e
 		// The file may have vanished between the edit and the hook.
 		return nil
 	}
-	return e.ReindexFileIncremental(ctx, worktree, path, src, fe.Mtime, fe.Size)
+	return e.reindexEntry(ctx, worktree, fe, src)
 }
 
 // HasCode reports whether root holds a file an index of root would take in, listing in root's
@@ -343,7 +358,10 @@ func worktreeToken(ctx context.Context, root, attempt string, foreground bool) s
 		}
 		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(path)))
 		if err == nil {
-			fmt.Fprintf(h, "\x00%s\x00%d\x00%d", path, info.ModTime().UnixNano(), info.Size())
+			_, _ = fmt.Fprintf(h, "\x00%s\x00%d\x00%d", path, info.ModTime().UnixNano(), info.Size())
+			if stat := statOf(info); stat != (sourceStat{}) {
+				_, _ = fmt.Fprintf(h, "\x00%d\x00%d", stat.inode, stat.ctime)
+			}
 		} else if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return ""
 		}

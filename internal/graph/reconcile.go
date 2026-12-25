@@ -53,6 +53,7 @@ type parsedFile struct {
 	hash        string
 	anchorHash  string
 	mtime, size int64
+	stat        sourceStat
 	readFrom    int64 // when Read of the version began, Unix ns
 	readTo      int64 // when it returned, Unix ns
 	listed      listedVersion
@@ -111,6 +112,15 @@ func (e *Engine) setResolvePending(ctx context.Context, worktree string) error {
 
 func (e *Engine) clearResolvePending(ctx context.Context, worktree string) error {
 	return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
+		// A hook or a deferred pass can replace the graph without
+		// publishing a Git token. An undo can then restore the exact
+		// previous clean token. Retire that token atomically with the
+		// marker. A distinct revision keeps the resolved graph available
+		// to code maps without reusing an older architecture cache.
+		if _, err := c.ExecContext(ctx, `UPDATE meta SET value=? WHERE key=? AND value<>''`,
+			"changed:"+ids.New(), graphTokenKey+worktree); err != nil {
+			return err
+		}
 		_, err := c.ExecContext(ctx,
 			`DELETE FROM meta WHERE key=?`, resolvePendingKey(worktree))
 		return err
@@ -124,20 +134,21 @@ type indexedFile struct {
 	reparse       parserRefresh
 	hash          string
 	mtime, size   int64
+	stat          sourceStat
 }
 
 // indexedFiles returns worktree's indexed files by path.
 func (e *Engine) indexedFiles(ctx context.Context, worktree string) (map[string]indexedFile, error) {
 	have := map[string]indexedFile{}
 	rows, err := e.st.DB.QueryContext(ctx,
-		`SELECT path, content_hash, mtime, size, refresh_terms, reparse,source_rowid IS NULL FROM files WHERE worktree=?`, worktree)
+		`SELECT path, content_hash, mtime, size, inode, ctime_ns, refresh_terms, reparse,source_rowid IS NULL FROM files WHERE worktree=?`, worktree)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var p string
 		var r indexedFile
-		if err := rows.Scan(&p, &r.hash, &r.mtime, &r.size, &r.refreshTerms, &r.reparse, &r.missingSource); err != nil {
+		if err := rows.Scan(&p, &r.hash, &r.mtime, &r.size, &r.stat.inode, &r.stat.ctime, &r.refreshTerms, &r.reparse, &r.missingSource); err != nil {
 			return nil, errors.Join(err, rows.Close())
 		}
 		have[p] = r
@@ -157,7 +168,7 @@ type indexJob struct {
 // edit or an explicit forced run can reveal a change even when both
 // size and mtime match the last index.
 func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[string][]pendingEdit, force bool) (worklist []indexJob, seen map[string]bool) {
-	// A cheap mtime/size pre-check: the worklist is reported as the progress
+	// A cheap stat pre-check: the worklist is reported as the progress
 	// total, and reading + hashing happens in pass 2.
 	seen = map[string]bool{}
 	for _, fe := range entries {
@@ -169,7 +180,7 @@ func worklistOf(entries []FileEntry, have map[string]indexedFile, edits map[stri
 		seen[fe.Path] = true
 		prev, known := have[fe.Path]
 		verifyOnly := known && !prev.missingSource && prev.refreshTerms == 0 && prev.reparse == 0 &&
-			prev.mtime == fe.Mtime && prev.size == fe.Size && len(edits[fe.Path]) == 0
+			prev.mtime == fe.Mtime && prev.size == fe.Size && prev.stat == fe.stat && len(edits[fe.Path]) == 0
 		if !verifyOnly || force {
 			worklist = append(worklist, indexJob{FileEntry: fe, verifyOnly: verifyOnly})
 		}
@@ -268,7 +279,7 @@ func (e *Engine) Reconcile(ctx context.Context, worktree string, src Source, opt
 
 // publish records a completed locked index. Keep this after every required
 // phase succeeds and before the final checkpoint, including outside Git.
-func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, publish func() error, opts ...ReconcileOption) error {
+func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, publish func([]FileEntry) error, opts ...ReconcileOption) error {
 	var o reconcileOptions
 	o.resolve(opts)
 
@@ -373,7 +384,7 @@ func (e *Engine) reconcile(ctx context.Context, worktree string, src Source, pub
 		_ = e.embedWorktree(ctx, worktree)
 	}
 	if publish != nil {
-		if err := publish(); err != nil {
+		if err := publish(entries); err != nil {
 			return err
 		}
 	}
@@ -480,7 +491,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 			// pre-check skips it instead of re-hashing it (and counting it as
 			// dirty), and take in the records of the edits this version includes.
 			pf := parsedFile{
-				path: fe.Path, hash: hash, mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
+				path: fe.Path, hash: hash, mtime: fe.Mtime, size: fe.Size, stat: fe.stat, readFrom: from, readTo: to,
 				listed: listed,
 			}
 			if prev.missingSource {
@@ -523,7 +534,7 @@ func (e *Engine) indexWorklist(ctx context.Context, worktree string, src Source,
 		}
 		pf := parsedFile{
 			path: fe.Path, lang: res.Language, graph: g,
-			hash: hash, anchorHash: anchorHashFor(content, hash), mtime: fe.Mtime, size: fe.Size, readFrom: from, readTo: to,
+			hash: hash, anchorHash: anchorHashFor(content, hash), mtime: fe.Mtime, size: fe.Size, stat: fe.stat, readFrom: from, readTo: to,
 			listed: listed,
 		}
 		if unchanged {
@@ -724,13 +735,13 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 	}
 	if err := e.st.WriteTx(ctx, func(c store.Conn) error {
 		stmt, err := c.PrepareContext(ctx,
-			`UPDATE files SET mtime=?, size=?, refresh_terms=0, reparse=0 WHERE worktree=? AND path=?`)
+			`UPDATE files SET mtime=?, size=?, inode=?, ctime_ns=?, refresh_terms=0, reparse=0 WHERE worktree=? AND path=?`)
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
 		for _, pf := range touched {
-			if _, err := stmt.ExecContext(ctx, pf.mtime, pf.size, worktree, pf.path); err != nil {
+			if _, err := stmt.ExecContext(ctx, pf.mtime, pf.size, pf.stat.inode, pf.stat.ctime, worktree, pf.path); err != nil {
 				return err
 			}
 		}
@@ -746,12 +757,11 @@ func (e *Engine) touchFiles(ctx context.Context, worktree string, touched []pars
 // reconciles. On a successful reconcile it records the new token. This makes
 // query-time freshness cheap: an unchanged worktree skips the file walk entirely.
 //
-// The git token (see WorktreeToken) folds in the mtime+size of every dirty file,
-// making it exactly as precise as Reconcile's own mtime/size pre-check: even
-// another edit to an already-dirty file triggers a reconcile. A tool that
-// restores the timestamp and preserves size can still defeat the stat check.
-// Post-edit hooks bypass that shortcut for files they report. WithForce
-// bypasses it for every file.
+// The git token folds in the same file stats as Reconcile for every dirty
+// file. On Linux and macOS these include inode and status change time to
+// catch replacements that preserve mtime and size. A stat check can still
+// miss changes, e.g. on a coarse filesystem. Post-edit hooks bypass the
+// shortcut for files they report. WithForce bypasses it for every file.
 //
 // While another process indexes the worktree it waits for that process, then
 // re-checks freshness, so the work is done once. Before it returns it takes in
@@ -857,11 +867,16 @@ func (e *Engine) reconcileLocked(ctx context.Context, worktree string, src Sourc
 			return err
 		}
 	}
-	return e.reconcile(ctx, worktree, src, func() error {
+	return e.reconcile(ctx, worktree, src, func(listed []FileEntry) error {
 		if token == "" {
 			// Outside Git a partial first index also has file rows. A
 			// completed build mark lets the next session skip the wait.
 			return e.writeBuilt(ctx, worktree)
+		}
+		// The initial Git check can precede a wait for another indexer.
+		// Do not certify this graph if the checkout moved in the meantime.
+		if git, ok := src.(gitSource); ok && !git.matches(ctx, token, listed) {
+			return ctx.Err()
 		}
 		return e.st.WriteTxIndex(ctx, func(c store.Conn) error {
 			_, err := c.ExecContext(ctx,

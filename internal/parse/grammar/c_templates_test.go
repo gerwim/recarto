@@ -36,3 +36,33 @@ func TestRecoverTemplateLeavesCGuardIntact(t *testing.T) {
 		t.Errorf("guarded C++ template changed the header language to %q", lang)
 	}
 }
+
+func TestRecoveredNamespaceRequiresNamedBody(t *testing.T) {
+	for _, src := range []string{
+		"namespace write = api::write;",
+		"namespace { int count; }",
+		"namespace api { int count;",
+	} {
+		tree, err := parse("cpp", []byte(src), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recoveredNamespaceAt(tree, 0) {
+			t.Errorf("accepted %q", src)
+		}
+		tree.Close()
+	}
+}
+
+func TestNamespaceRecoveryKeepsMixedCHeader(t *testing.T) {
+	src := []byte("int count(void);\n#ifdef __cplusplus\nBEGIN_EXPORT\n" +
+		"namespace api { template<class T> void write(T value) {} }\n#endif\n")
+	tree, language, err := Parse("c", "mixed.h", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	if language != "c" {
+		t.Errorf("namespace inside a C++ guard selected %s", language)
+	}
+}

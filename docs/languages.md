@@ -81,14 +81,20 @@ Language filters stay exact even when a call crosses one of these boundaries.
   fewer syntax errors can win when it contains a complete template
   declaration outside a `__cplusplus` guard. The file's filter ID follows
   the selected grammar. A `.m` file is treated as Objective-C.
-- When a standalone uppercase macro hides a template, Recarto can retry
-  the damaged C++ parse with the marker blanked out. It checks that each
-  recovered template starts at the original position and that the total
-  extent of syntax errors shrinks. It does not expand macros or evaluate
-  which preprocessor branches the compiler selects.
+- When a standalone uppercase macro hides a template or a named namespace,
+  Recarto can retry the damaged C++ parse with the marker blanked out. It
+  checks the position of each recovered declaration and requires the total
+  extent of syntax errors to shrink. Namespace recovery runs only after
+  the file has been identified as C++. Conditional blocks inside a class
+  keep the class as the method owner. Recarto does not expand macros or
+  evaluate which preprocessor branches the compiler selects.
 - C++ class, struct and union specializations with bodies own their
   methods. `Filter<T*>` and `Filter<int>` both use the base name `Filter`.
   Check their signatures to tell the specializations apart.
+- For C++ calls with a known argument count, Recarto can rule out a
+  function with too few parameter slots. It leaves the minimum open
+  because another declaration may supply defaults. Variadic parameters,
+  pack expansions and damaged lists can leave the count unknown.
 - Java calls check argument counts, including varargs, record constructors
   and explicit receiver parameters. Lookup follows explicit type imports,
   a single generic upper bound and up to eight levels of inherited methods.
@@ -219,7 +225,7 @@ Schema 39 invalidates the derived code graph once, including worktrees with
 unchanged source files. The next index discovers newly supported files and
 rebuilds the graph. Memories, bugs and todos remain in the store.
 
-From schema 49 through 73, Recarto queues incremental refreshes on
+From schema 49 through 76, Recarto queues incremental refreshes on
 existing graphs. The next index builds compact semantic descriptions,
 updates numbered words, checks C and C++ loop macros, changes Rust test
 classification and refreshes module information for JavaScript, TypeScript,
@@ -250,13 +256,25 @@ An upgrade across both versions reparses each Kotlin file once.
 Schema 73 reparses Ruby files for qualified class names.
 Schema 74 refreshes Java calls with array arguments. Upgrading across
 schemas 66, 67 and 74 takes one reparse per Java file.
+Schema 75 records file identity and status change time on Linux and
+macOS. The first full file listing after upgrading checks older hashes
+and keeps existing declarations when the contents match.
+Schema 76 refreshes all files indexed as C++ for namespace and method
+ownership, parameter counts and argument counts.
+Schema 77 rechecks Git checkouts on the next index, including clean
+ones. This detects edits recorded by a hook and then undone outside
+the editor. It does not force a full reparse.
 The normal refresh preserves the graph change history
 and memories. Run `recarto index` in each checkout before an
 agent session to pay this cost up front.
 
 The parser accepts incomplete source during edits. It limits repeated
-reads and time spent in native error recovery. If it cannot recover within
-those limits, indexing reports the affected file and leaves the worktree
+reads and time spent in native error recovery. When several processes
+compete for CPU, an index on Linux, macOS or Windows can resume a timed
+out parse up to four times within a total 30-second limit. Each resume
+uses the remaining CPU budget and retains the read limits. Interactive
+fragment lookups keep their shorter deadline. If the parser cannot
+recover, indexing reports the affected file and leaves the worktree
 due for another pass. A later successful index restores the graph.
 
 The [fixture suite](../internal/integration/README.md) shows how to verify
