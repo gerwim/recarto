@@ -107,8 +107,14 @@ mod tests {
 
 func TestImplementationQuestionsPreferLibraryToExamples(t *testing.T) {
 	t.Setenv("RECARTO_SEMANTIC", "0")
-	for _, dir := range []string{"examples", "cmd/samples", "benchmarks"} {
-		sample := dir + "/compress.go"
+	for _, tc := range []struct{ dir, ask string }{
+		{"examples", "example"},
+		{"cmd/samples", "example"},
+		{"benchmarks", "example"},
+		{"src/Snippets/Docs", "snippet"},
+		{"crates/core/src/utils/testing", "testing helper"},
+	} {
+		sample := tc.dir + "/compress.go"
 		e, wt := indexedWorktree(t, map[string][]byte{
 			"compress.go": []byte("package codec\nfunc compressFrame() { encode() }"),
 			sample:        []byte("package main\n// CompressVideoFrame compresses a video frame.\nfunc CompressVideoFrame() { codec.Encode() }"),
@@ -117,12 +123,12 @@ func TestImplementationQuestionsPreferLibraryToExamples(t *testing.T) {
 		query := "Where does the codec compress a video frame?"
 		hits, err := e.Search(ctx, wt, query, "", "", 2)
 		if err != nil || len(hits) != 2 || hits[0].Path != "compress.go" || hits[1].Path != sample || hits[0].Score < hits[1].Score {
-			t.Fatalf("implementation: %v, %v", hits, err)
+			t.Fatalf("implementation (%s): %v, %v", tc.dir, hits, err)
 		}
-		for _, usage := range []string{"How do I compress a video frame?", "Where does the example compress a video frame?", "CompressVideoFrame"} {
+		for _, usage := range []string{"How do I compress a video frame?", "Where does the " + tc.ask + " compress a video frame?", "CompressVideoFrame"} {
 			hits, err := e.Search(ctx, wt, usage, "", "", 2)
 			if err != nil || len(hits) == 0 || hits[0].Path != sample {
-				t.Errorf("usage %s: %v, %v", usage, hits, err)
+				t.Errorf("usage %s (%s): %v, %v", usage, tc.dir, hits, err)
 			}
 		}
 		scoped, err := e.SearchInFiles(ctx, wt, query, []string{sample}, 2)

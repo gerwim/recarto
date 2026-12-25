@@ -30,7 +30,7 @@ type passagePool struct {
 func (p *passagePool) add(m taskMatch, origin retrieval.Origin) int {
 	p.matches = append(p.matches, m)
 	p.sources = append(p.sources, retrieval.Candidate{
-		Origin: origin, Name: m.hit.Name, QualifiedName: m.hit.QualifiedName,
+		Origin: origin, Name: m.hit.Name, QualifiedName: m.hit.QualifiedName, Path: m.hit.Path,
 	})
 	return len(p.sources) - 1
 }

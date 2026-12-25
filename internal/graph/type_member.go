@@ -250,7 +250,7 @@ SELECT n.id,n.name,n.qualified_name,n.kind,n.start_line,n.is_test,n.signature,n.
   LEFT JOIN node_fts_rows m ON m.node_id=n.id
   LEFT JOIN nodes_fts_stem t ON t.rowid=m.fts_rowid AND t.node_id=m.node_id
  WHERE o.id=? AND o.kind=? AND o.qualified_name=? AND f.worktree=? AND f.path=? AND f.content_hash=?
-   AND n.kind IN ('method','function','constructor')
+   AND n.kind IN ('method','function','constructor','property')
    AND (parent.src_node_id=o.id OR (
         n.kind='method' AND n.parent_name=o.name
         AND n.qualified_name=o.qualified_name || '.' || n.name

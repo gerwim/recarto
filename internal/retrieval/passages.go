@@ -24,6 +24,7 @@ type Candidate struct {
 	Origin        Origin
 	Name          string
 	QualifiedName string
+	Path          string
 	Definition    graph.SourceDefinition
 	FromLead      []Call // sites in the leading definition calling this candidate
 	ToLead        []Call // sites in this candidate calling the leading definition
@@ -173,10 +174,18 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 	}
 	// A single matching word in a fragment is a weak reason to commit
 	// to one operation. Let another independently supported implementation
-	// compete when neither a name nor a complete leading body fits.
+	// compete when neither a name nor a complete leading body fits, or
+	// when a complete operation strictly refines an oversized lead's name.
+	leadComplete := anchor == 0 && slices.ContainsFunc(groups[0].options, func(o option) bool { return o.complete })
 	weakLead := anchor == 0 && allowAlternatives && groups[0].name == 0 &&
 		!slices.ContainsFunc(groups[0].options, func(o option) bool {
 			return o.complete || o.coverage.count() >= 2
+		})
+	skipSecondary := len(groups) > 1 && subjects == 0 &&
+		!graph.IsSecondaryLibraryPath(groups[0].source.Path, q.task) &&
+		slices.ContainsFunc(groups, func(g alternatives) bool {
+			return !graph.IsSecondaryLibraryPath(g.source.Path, q.task) &&
+				slices.ContainsFunc(g.options, func(o option) bool { return !o.finalizer })
 		})
 	best := selection{preferRank: process}
 	delegation := len(candidates) == 2 && delegates(candidates[0].Definition)
@@ -184,15 +193,21 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 		if subjects > 0 && group.source.Origin != Subject {
 			continue
 		}
+		if skipSecondary && graph.IsSecondaryLibraryPath(group.source.Path, q.task) {
+			continue
+		}
 		// Inferred evidence can use spare capacity. It must not trade
 		// away a fitting named body for the call alone. Two explicitly
 		// requested subjects can still share space through excerpts.
 		protect := subjects == 1 && slices.ContainsFunc(group.options, func(o option) bool { return o.complete })
+		specificComplete := anchor == 0 && !leadComplete &&
+			(group.source.Origin == Operation || allowAlternatives && group.source.Origin == Alternative) &&
+			group.name&^groups[0].name != 0 && groups[0].name&^group.name == 0
 		competes := weakLead && group.source.Origin == Alternative
 		for _, primary := range group.options {
 			// A requested number can still establish that a lower match
 			// contains the decisive source.
-			if anchor >= 0 && i != anchor && !competes && !primary.finalizer && primary.coverage&q.numbers == 0 {
+			if anchor >= 0 && i != anchor && !competes && !(specificComplete && primary.complete) && !primary.finalizer && primary.coverage&q.numbers == 0 {
 				continue
 			}
 			if protect && !primary.complete {
@@ -286,7 +301,7 @@ func (q Query) Companion(candidates []Candidate, chosen []Passage) int {
 // Two additional words or a distinct literal can displace it.
 func (q Query) primaryScore(a option, group *alternatives) int {
 	words := a.coverage
-	if a.complete && (group.source.Origin == Ranked || group.source.Origin == Operation && a.Index == 0) {
+	if a.complete && (group.source.Origin == Ranked || group.source.Origin == Operation || group.source.Origin == Alternative) {
 		// A complete step can implement an action named only by the
 		// declaration. Count each distinct term in the union.
 		words |= group.name

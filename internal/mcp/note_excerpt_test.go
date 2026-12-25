@@ -128,4 +128,22 @@ func TestNoteExcerptPluralsAbbreviationsAndTestFooters(t *testing.T) {
 	if !strings.HasPrefix(gotCause, excerptMarker+"Root cause found during profiling:") {
 		t.Fatalf("expected Root cause found transition, got %q", gotCause)
 	}
+
+	// Oversized label preambles (> width/2 before ": ") trim to the actual diagnosis.
+	longHarness := "Root cause found by profiling each sub-step on the real store (" +
+		strings.Repeat("harness_detail_", 6) + "): strategies recomputed an identical prefix."
+	gotTrim := planTask(TaskContextInput{Task: "indexing call sites is slow"}, true).noteExcerpt(
+		"Indexing call sites is slow on large repositories. " + padding + "\n\n" + longHarness)
+	if !strings.Contains(gotTrim, "strategies recomputed an identical prefix") {
+		t.Fatalf("expected oversized label preamble to preserve diagnosis, got %q", gotTrim)
+	}
+
+	// Paragraph leading CHANGE:/Decision: precedes a trailing Rationale: restating the symptom.
+	bodyDecision := "Decision resolving feedback.\n\nCHANGE: explicit kind filters now apply to pinned items too. " +
+		strings.Repeat("Implementation detail. ", 8) +
+		"Rationale: asking for only learnings still returned guardrails."
+	gotDecision := planTask(TaskContextInput{Task: "asking for only learnings still returns guardrails"}, true).noteExcerpt(bodyDecision)
+	if !strings.HasPrefix(gotDecision, excerptMarker+"CHANGE: explicit kind filters") {
+		t.Fatalf("expected leading CHANGE: rule ahead of Rationale:, got %q", gotDecision)
+	}
 }

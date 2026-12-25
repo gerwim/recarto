@@ -91,6 +91,13 @@ func TestNeighborSelectionRetainsTopicsAndDocumentedActions(t *testing.T) {
 	page[2].behavior.doc = a | b | c
 	check(false) // Would drop the documented action.
 	page[2].behavior.doc = 0
+	extra.body = a | b
+	page[2].body = b
+	page[2].behavior.name, page[2].behavior.scope = 0, b
+	page[2].behavior.doc = c
+	check(false) // Gaining a body match must not drop unique documented topic c.
+	page[2].body, page[2].behavior.name, page[2].behavior.scope, page[2].behavior.doc = c, c, c, 0
+	extra.body |= c
 	extra.callers = 1 << 2
 	check(false) // Only link is to the operation being removed.
 	extra.callers, extra.callees, extra.result.form = 0, 1, parse.BodySimple

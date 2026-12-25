@@ -110,9 +110,12 @@ const (
 // field match from deeper in the index window compete for those slots,
 // even when no individual spelling put it in the full-text shortlist.
 func (r *conceptRanker) semanticShortlist(hits []conceptHit) []*conceptHit {
+	hideStubs := r.query.implementationQuestion() && slices.ContainsFunc(hits, func(h conceptHit) bool {
+		return r.query.intent.priority(h.result) == 0 && !typeDeclarationStub(h.result)
+	})
 	top := make([]*conceptHit, 0, len(hits))
 	for i := range hits {
-		if r.query.intent.priority(hits[i].result) == 0 {
+		if r.query.intent.priority(hits[i].result) == 0 && (!hideStubs || !typeDeclarationStub(hits[i].result)) {
 			top = append(top, &hits[i])
 		}
 	}

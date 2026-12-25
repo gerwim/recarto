@@ -33,6 +33,38 @@ func TestMissingScopeRecognizesSharedLanguageFamilies(t *testing.T) {
 	}
 }
 
+func TestProseLanguageAndAmbientStubsDoNotDisplaceImplementation(t *testing.T) {
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"types/index.d.ts": []byte(
+			"export interface Calendar {\n" +
+				"  /** Sets the month or year on a date without rollover. */\n" +
+				"  setMonth(month: number): Calendar;\n" +
+				"  /** Gets the month or year of a date. */\n" +
+				"  getMonth(): number;\n" +
+				"  /** Returns days in month for a date. */\n" +
+				"  daysInMonth(): number;\n" +
+				"}\n"),
+		"src/index.js": []byte(
+			"export class Calendar {\n" +
+				"  applyUnit(unit, value) {\n" +
+				"    // prevent month and year date rollover at the end of a long month\n" +
+				"    const clamped = Math.min(this.day, this.daysInMonth());\n" +
+				"    return clamped + value;\n" +
+				"  }\n" +
+				"  daysInMonth() { return 30; }\n" +
+				"}\n"),
+	})
+	hits, err := e.Search(t.Context(), wt,
+		"How does setting the month or year on a date at the end of a long month prevent native JavaScript date rollover?",
+		"", "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) == 0 || hits[0].Path != "src/index.js" {
+		t.Fatalf("expected executable implementation ahead of .d.ts stubs, got %+v", hits)
+	}
+}
+
 func TestMatchesSyntaxLiteralRequiresQuotedSyntax(t *testing.T) {
 	cases := []struct {
 		term, hit, miss string

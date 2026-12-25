@@ -207,6 +207,32 @@ func TestImplementationCanReachPastAFullPageOfNearTies(t *testing.T) {
 	}
 }
 
+func TestImplementationCanReachPastContractInterfacePage(t *testing.T) {
+	var lexical []*conceptHit
+	for i, name := range []string{"getTimeout", "setTimeout", "getMax", "setMax", "getIdle", "setIdle"} {
+		lexical = append(lexical, &conceptHit{result: SearchResult{
+			NodeID: "iface-" + name, Name: name, Kind: "method", Path: "ConfigMXBean.java",
+			fileHash: "v1", Score: 1 - .01*float64(i), form: parse.BodyUnknown,
+		}})
+	}
+	lexical = append(lexical,
+		&conceptHit{result: SearchResult{
+			NodeID: "impl-getTimeout", Name: "getTimeout", Kind: "method", Path: "Config.java",
+			fileHash: "v1", Score: .6, form: parse.BodySimple,
+		}},
+		&conceptHit{result: SearchResult{
+			NodeID: "impl-validate", Name: "validateNumerics", Kind: "method", Path: "Config.java",
+			fileHash: "v1", Score: .5, form: parse.BodyCompound,
+		}},
+	)
+	source := *lexical[len(lexical)-1]
+	order := sourceFusion{preserve: leadingDeclarations(lexical), offset: 2, weight: 1}
+	got := fuseSources(lexical, []conceptHit{source}, order)
+	if got[questionPage-1].result.Name != "validateNumerics" {
+		t.Fatalf("rank %d = %s, want validateNumerics", questionPage, got[questionPage-1].result.Name)
+	}
+}
+
 func TestCoverImplementationsKeepsMatchedExpression(t *testing.T) {
 	// One expression can make the requested decision itself, even when
 	// a longer method with the same name is ranked first.

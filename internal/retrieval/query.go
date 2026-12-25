@@ -17,6 +17,7 @@ import (
 // Query keeps the question separate from the names already resolved by
 // the caller. Repeating an exact name in every candidate isn't new support.
 type Query struct {
+	task      string
 	residual  []string
 	constants []string
 	phrases   terms.Phrases
@@ -27,7 +28,7 @@ type Query struct {
 // Interpret builds a bounded lexical view for source selection. A number
 // such as a status code can be the most discriminating part of a question.
 func Interpret(task string, resolved []string) Query {
-	var q Query
+	q := Query{task: task}
 	task = terms.Focus(task)
 	if len(resolved) == 0 {
 		task, q.explain = terms.Explanation(task)
@@ -68,10 +69,16 @@ func evidenceWords(text string, parts iter.Seq2[int, string]) iter.Seq2[string, 
 			numeric := unicode.IsNumber(first) && strings.IndexFunc(word, unicode.IsLetter) < 0
 			if numeric {
 				through = numberEnd(text, i+len(word))
-				before, _ := utf8.DecodeLastRuneInString(text[:i])
+				before, bw := utf8.DecodeLastRuneInString(text[:i])
 				after, _ := utf8.DecodeRuneInString(text[through:])
 				if unicode.IsLetter(before) || unicode.IsLetter(after) {
 					continue
+				}
+				if before == '-' && i > bw {
+					prev, _ := utf8.DecodeLastRuneInString(text[:i-bw])
+					if unicode.IsLetter(prev) {
+						continue
+					}
 				}
 				word = text[i:through]
 			}

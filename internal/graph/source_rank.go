@@ -284,6 +284,7 @@ type sourceFusion struct {
 // their ranks. Credit agreement only on the same definition and indexed
 // file version. A namesake or another overload cannot lend it support.
 func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion) []*conceptHit {
+	original := slices.Clone(lexical)
 	head := min(order.preserve, len(lexical))
 	declared := min(questionPage, len(lexical))
 	known := make(map[string]*conceptHit, len(lexical))
@@ -329,10 +330,11 @@ func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion)
 	slices.SortStableFunc(lexical[head:], compareConcepts)
 	// A full page of near ties can hide even the best verified body.
 	// Allow one place for an independently ranked declaration in a
-	// leading file if its fused score beats the last visible result.
+	// leading file (or the concrete file implementing a bodyless
+	// leading contract) if its fused score beats the last visible result.
 	if head >= questionPage && implementation != nil &&
 		implementation.result.Score > lexical[questionPage-1].result.Score &&
-		(implementation.result.Path == lexical[0].result.Path || implementation.result.Path == lexical[1].result.Path) {
+		leadingImplementationFile(implementation.result.Path, lexical, original) {
 		if at := slices.Index(lexical, implementation); at >= questionPage {
 			moveHit(lexical, at, questionPage-1)
 		}
@@ -341,6 +343,25 @@ func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion)
 		scoreByPosition(lexical)
 	}
 	return lexical
+}
+
+func leadingImplementationFile(path string, lexical, original []*conceptHit) bool {
+	if path == lexical[0].result.Path || len(lexical) > 1 && path == lexical[1].result.Path {
+		return true
+	}
+	limit := min(questionPage, len(original))
+	for _, lead := range original[:limit] {
+		if lead.priority != 0 || lead.result.form != 0 || !isOperationKind(lead.result.Kind) {
+			continue
+		}
+		for _, peer := range original {
+			if peer.priority == 0 && peer.result.Path == path && peer.result.form != 0 &&
+				peer.result.Kind == lead.result.Kind && peer.result.Name == lead.result.Name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // A single named term can leave a well-documented wrapper in front

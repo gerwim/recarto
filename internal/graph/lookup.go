@@ -94,9 +94,9 @@ func (e *Engine) taskDeclarations(ctx context.Context, worktree string, h TaskHi
 	hits, err := e.declarationMatches(ctx, worktree, nameLookup{
 		names: h.Names, files: h.Files, suffixes: true, kind: kind, lang: lang,
 	})
-	hits = h.anchors(h.Filter(hits))
+	hits = h.Filter(hits)
 	if err != nil || len(hits) == 0 || !slices.ContainsFunc(h.Names, hits[0].MatchesName) {
-		return hits, false, err
+		return h.anchors(hits), false, err
 	}
 	types := make(map[string]bool)
 	for _, hit := range hits {
@@ -107,6 +107,10 @@ func (e *Engine) taskDeclarations(ctx context.Context, worktree string, h TaskHi
 	hits = slices.DeleteFunc(hits, func(hit SearchResult) bool {
 		return !slices.ContainsFunc(h.Names, hit.MatchesName) || ownedByType(hit.Kind, hit.QualifiedName, types)
 	})
+	hits = h.anchors(hits)
+	if len(hits) == 0 {
+		return nil, false, nil
+	}
 	if h.Definition {
 		hits = h.preferDeclarations(hits)
 	}

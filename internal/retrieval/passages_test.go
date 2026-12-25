@@ -1016,3 +1016,60 @@ func TestSelectNestedBlocksOnlyWhenOuterStatementExceedsCapacity(t *testing.T) {
 		t.Fatalf("lifted bare return out of enclosing condition: %+v", got)
 	}
 }
+
+func TestHyphenatedStandardsDoNotCreateNumericConstraints(t *testing.T) {
+	q := Interpret("When serializing XML to UTF-16 or UTF-32, where does UTF-8 string writing rewind?", nil)
+	if q.HasNumber() {
+		t.Fatalf("hyphenated encoding created numeric constraint: %v (numbers=%b)", q.residual, q.numbers)
+	}
+}
+
+func TestSelectPrefersLibraryOverSecondarySnippetAndRefinedName(t *testing.T) {
+	q := Interpret("Where does the jittered exponential backoff formula short-circuit on overflow?", nil)
+	lib := body("if math.IsInf(power) { return maxDelay }")
+	lib.Name, lib.Path = "DecorrelatedJitterBackoff", "src/Core/RetryHelper.cs"
+	snippet := body("// retry policy exponential backoff jitter formula short circuit overflow\nuseJitter()")
+	snippet.Name, snippet.Path = "PatternSleeping", "src/Snippets/Docs/Retry.cs"
+	got := Select(q, []Candidate{lib, snippet}, 200, raw)
+	if len(got) != 1 || got[0].Index != 0 {
+		t.Fatalf("secondary snippet displaced library primary: %+v", got)
+	}
+
+	// An oversized lead matching only the generic verb lets a complete sibling
+	// whose name strictly refines the lead compete.
+	q4 := Interpret("How does IPv4 host parsing enforce upper bounds on segments?", nil)
+	lead6 := body("let segments = parse();\n" + strings.Repeat("// ipv6 work\n", 30))
+	lead6.Name, lead6.Origin = "parse_ipv6addr", Operation
+	lead6.Definition.Statements = []graph.StatementSpan{
+		{Start: 0, End: 23, Line: 7},
+		{Start: 24, End: len(lead6.Definition.Text), Line: 8},
+	}
+	v4 := body("if segments > 4 || upper > 255 { return ErrBounds }")
+	v4.Name, v4.Origin = "parse_ipv4addr", Alternative
+	v4.Definition.Statements = []graph.StatementSpan{{Start: 0, End: len(v4.Definition.Text), Line: 7}}
+	got4 := Select(q4, []Candidate{lead6, v4}, 120, raw)
+	if len(got4) != 1 || got4[0].Index != 1 || got4[0].Text != v4.Definition.Text {
+		t.Fatalf("expected complete refined operation, got %+v", got4)
+	}
+}
+
+func TestCompleteBodyIncludesInterStatementCommentEvidence(t *testing.T) {
+	q := Interpret("When does an HTTP 301 redirect rewrite POST to GET?", nil)
+	first := "if code == FOUND {\n  method = GET\n}"
+	comment := "# If POST gets 301, rewrite to GET.\n"
+	second := "if code == MOVED && method == POST {\n  method = GET\n}"
+	full := first + "\n" + comment + second
+	lead := body(full)
+	lead.Name = "redirect_method"
+	lead.Definition.Statements = []graph.StatementSpan{
+		{Start: 0, End: len(first), Line: 7, Control: true},
+		{Start: len(first) + 1 + len(comment), End: len(full), Line: 11, Control: true},
+	}
+	other := body("return code in (\n  # 301 redirect may change to GET\n  MOVED,\n)")
+	other.Name = "has_redirect"
+	other.Definition.Statements = []graph.StatementSpan{{Start: 0, End: len(other.Definition.Text), Line: 7}}
+	got := Select(q, []Candidate{lead, other}, 300, raw)
+	if len(got) != 1 || got[0].Index != 0 {
+		t.Fatalf("inter-statement comment in complete body was ignored: %+v", got)
+	}
+}

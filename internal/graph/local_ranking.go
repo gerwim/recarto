@@ -262,6 +262,9 @@ func (in *linkedOperation) canReplace(out *linkedOperation, pos int, kept pageTo
 	if out.coverage()&^covered != 0 {
 		return false
 	}
+	if out.behavior.doc&^(covered|kept.docs|in.behavior.doc) != 0 {
+		return false
+	}
 	if out.behavior.doc.count() >= 3 && out.behavior.doc&out.behavior.name&^in.behavior.name != 0 {
 		return false
 	}

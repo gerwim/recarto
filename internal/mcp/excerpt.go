@@ -111,6 +111,7 @@ func bestTerms(text, hint string, width int) (lo, hi int) {
 	qExact := make(map[string]int)
 	qStem := make(map[string]int)
 	qAbbrev := make(map[string]int)
+	qCompound := make(map[string]int)
 	for _, raw := range terms.CodeWords(focused) {
 		word := terms.Fold(terms.SingularAcronym(raw))
 		if len(word) < 2 || terms.IsPromptWord(word) {
@@ -118,6 +119,7 @@ func bestTerms(text, hint string, width int) (lo, hi int) {
 		}
 		stem := excerptStem(word)
 		abbr := excerptAbbrev(stem)
+		comp := excerptCompoundRoot(word)
 		if _, ok := qExact[word]; ok {
 			continue
 		}
@@ -134,6 +136,11 @@ func bestTerms(text, hint string, width int) (lo, hi int) {
 		qStem[stem] = slot
 		if abbr != "" {
 			qAbbrev[abbr] = slot
+		}
+		if comp != "" {
+			if _, exists := qCompound[comp]; !exists {
+				qCompound[comp] = slot
+			}
 		}
 		qWords = append(qWords, word)
 		if len(qWords) == maxTerms {
@@ -168,6 +175,15 @@ func bestTerms(text, hint string, width int) (lo, hi int) {
 				if abbr := excerptAbbrev(stem); abbr != "" {
 					slot, ok = qAbbrev[abbr]
 					weight = 0.90
+				}
+			}
+			if !ok {
+				if slot, ok = qCompound[stem]; ok {
+					weight = 0.88
+				} else if comp := excerptCompoundRoot(folded); comp != "" {
+					if slot, ok = qStem[comp]; ok {
+						weight = 0.88
+					}
 				}
 			}
 		}
@@ -239,6 +255,18 @@ func excerptStem(w string) string {
 		return strings.TrimSuffix(w, "s")
 	}
 	return w
+}
+
+func excerptCompoundRoot(w string) string {
+	if len(w) < 7 {
+		return ""
+	}
+	for _, p := range []string{"multi", "auto", "mono", "non", "pre", "sub"} {
+		if rest, ok := strings.CutPrefix(w, p); ok && len(rest) >= 5 {
+			return excerptStem(rest)
+		}
+	}
+	return ""
 }
 
 // Map common software prose nouns and their standard code abbreviations

@@ -97,7 +97,11 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, candi
 	}
 	topSet := windowSet{seen: make(map[windowFacts]int), maxVariants: 64}
 	executable, hasPhrase := m.collectWindows(index, c, spans, limit, candidates, false, true, &topSet, offer)
-	offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: executable, phrase: hasPhrase})
+	fullCoverage := executable
+	if executable != 0 {
+		fullCoverage |= m.match(def.Text[spans[0].Start:spans[len(spans)-1].End])
+	}
+	offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: fullCoverage, phrase: hasPhrase})
 	// A short implementation can use none of the question's words
 	// while its adjacent contract explains the exact behavior. Only
 	// include that comment together with the whole leading definition.

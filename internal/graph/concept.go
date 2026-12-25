@@ -172,6 +172,14 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 		traceSearch(ctx, "lexical", hits)
 		if err == nil && kind == "" && lang == "" {
 			missing, err = q.missingScope(ctx, c, worktree, hits)
+			if err == nil && !missing {
+				if refined, ok := q.withoutProseLanguage(ctx, c, worktree, hits); ok {
+					q = refined
+					traceSearch(ctx, "query", q)
+					hits, err = q.conceptHits(ctx, c, worktree, kind, lang, limit)
+					traceSearch(ctx, "lexical", hits)
+				}
+			}
 		}
 		if err != nil || missing || !behavior || len(hits) == 0 {
 			return err
@@ -250,6 +258,7 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 			return nil, err
 		}
 		q.preferOperation(ranked)
+		q.preferExecutableDefinitions(ranked)
 		q.preferLibrary(ranked)
 	}
 	if behavior {

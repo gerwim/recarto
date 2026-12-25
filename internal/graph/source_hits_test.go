@@ -171,6 +171,28 @@ func TestProductNameDoesNotForceUnrelatedConstant(t *testing.T) {
 	if len(hits) != 1 || hits[0].Kind != "function" {
 		t.Fatalf("anchors: %+v", hits)
 	}
+
+	// An unquoted class mention in a process question must collapse owned
+	// constructors under the class before filtering topic anchors, rather
+	// than stranding constructors as false explicit subjects.
+	e, wt := indexedWorktree(t, map[string][]byte{
+		"DbString.cs": []byte(
+			"namespace App {\n" +
+				"  public class DbString {\n" +
+				"    public const int DefaultLength = 4000;\n" +
+				"    public DbString() {}\n" +
+				"    public void AddParameter(int size) { if (size <= DefaultLength) {} }\n" +
+				"  }\n" +
+				"}\n"),
+	})
+	clues := ParseTask("With Length set to -1 on a variable length DbString, what parameter sizes are used?")
+	if !clues.topicName {
+		t.Fatalf("expected topicName for unquoted DbString, got %+v", clues)
+	}
+	decls, err := e.TaskSymbols(t.Context(), wt, clues, 5)
+	if err != nil || len(decls) != 0 {
+		t.Fatalf("owned constructor survived topic filtering: %+v %v", decls, err)
+	}
 }
 
 func TestSourceRankingDoesNotChangeAPIQuestions(t *testing.T) {

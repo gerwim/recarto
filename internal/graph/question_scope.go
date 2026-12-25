@@ -275,6 +275,47 @@ func languageFamily(name string) []string {
 	}
 }
 
+// Mixed-case language names like JavaScript and TypeScript split into
+// unrelated common words ("java"+"script", "type"+"script") that consume
+// concept slots and penalize balance. Once scope verification confirms the
+// worktree itself uses that language family and no retrieved declaration
+// literally names the language, drop the prose language mention from q.words.
+func (q conceptQuery) withoutProseLanguage(ctx context.Context, c store.Conn, wt string, hits []conceptHit) (conceptQuery, bool) {
+	if !q.openQuestion() || !q.hints.topicName || len(q.hints.Names) != 1 {
+		return q, false
+	}
+	name := strings.ToLower(q.hints.Names[0])
+	switch name {
+	case "javascript", "typescript":
+	default:
+		return q, false
+	}
+	for i := range hits {
+		h := &hits[i]
+		if strings.Contains(strings.ToLower(h.result.QualifiedName), name) ||
+			strings.Contains(strings.ToLower(h.location), name) {
+			return q, false
+		}
+	}
+	langs := languageFamily(name)
+	args := make([]any, 0, 1+len(langs))
+	args = append(args, wt)
+	for _, l := range langs {
+		args = append(args, l)
+	}
+	var hasLang bool
+	if err := c.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM files WHERE worktree=? AND language IN (`+placeholders(len(langs))+`))`, args...).Scan(&hasLang); err != nil || !hasLang {
+		return q, false
+	}
+	topic := parseConcept(WithoutSubjects(q.text, q.hints.Names))
+	if len(topic.words) < 3 || slices.Equal(q.words, topic.words) {
+		return q, false
+	}
+	q.words = topic.words
+	return q, true
+}
+
 func hasMultipleSentences(text string) bool {
 	trimmed := strings.TrimRight(strings.TrimSpace(text), ".?!")
 	for i, r := range trimmed {
