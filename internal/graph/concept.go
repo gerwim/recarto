@@ -246,7 +246,7 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 	if behavior {
 		coverBehavior(ranked[:min(questionWindow, len(ranked))])
 	} else if kind == "" && q.openQuestion() && len(ranked) > 0 {
-		if err := e.foldLocalOverloadDelegates(ctx, worktree, ranked); err != nil {
+		if err := e.foldLocalOverloadDelegates(ctx, worktree, ranked, q.hints.Names); err != nil {
 			return nil, err
 		}
 		ranked = dedupConceptNodeIDs(ranked)
@@ -256,6 +256,12 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 		ranked, err = e.expandConcept(ctx, worktree, lang, ranker, ranked, hits, eligible, mode)
 		if err != nil {
 			return nil, err
+		}
+		if !behavior && kind == "" && q.openQuestion() && len(ranked) > 0 {
+			if err := e.foldLocalOverloadDelegates(ctx, worktree, ranked, q.hints.Names); err != nil {
+				return nil, err
+			}
+			ranked = dedupConceptNodeIDs(ranked)
 		}
 		q.preferOperation(ranked)
 		q.preferExecutableDefinitions(ranked)

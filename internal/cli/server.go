@@ -23,6 +23,7 @@ import (
 // internal/syncserver for the request handling.
 func ServerCmd(ctx context.Context, out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	fs.SetOutput(out)
 	addr := fs.String("addr", ":8080", "listen address")
 	dataDir := fs.String("data-dir", "", "per-repo store directory (default: $RECARTO_SERVER_DATA, or an OS data dir)")
 	tlsCert := fs.String("tls-cert", "", "TLS certificate file (optional; omit to run plain HTTP behind a reverse proxy)")

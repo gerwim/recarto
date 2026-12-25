@@ -11,21 +11,46 @@ import (
 // todoListLimit caps `recarto todo list` output.
 const todoListLimit = 50
 
+func parseTodoArgs(w io.Writer, args []string) (sub string, rest []string, helped bool, err error) {
+	if len(args) == 0 {
+		return "", nil, false, fmt.Errorf("todo: subcommand required (list|done)")
+	}
+	if isHelpToken(args[0]) || containsHelpToken(args[1:]) {
+		_, err := fmt.Fprintln(w, "usage: recarto todo <list | done <id>>")
+		return "", nil, true, err
+	}
+	switch args[0] {
+	case "list":
+		if len(args) > 1 {
+			return "", nil, false, fmt.Errorf("usage: recarto todo list")
+		}
+		return "list", nil, false, nil
+	case "done":
+		if len(args) < 2 {
+			return "", nil, false, fmt.Errorf("todo done: id required")
+		}
+		return "done", args[1:], false, nil
+	default:
+		return "", nil, false, fmt.Errorf("todo: unknown subcommand %q (list|done)", args[0])
+	}
+}
+
 // Todo dispatches `todo list` and `todo done <id>`.
 //
 //	recarto todo list            # list active todos for the current branch
 //	recarto todo done <id>       # mark a todo done
 func Todo(ctx context.Context, a *app.App, w io.Writer, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("todo: subcommand required (list|done)")
+	sub, rest, helped, err := parseTodoArgs(w, args)
+	if helped || err != nil {
+		return err
 	}
-	switch args[0] {
+	switch sub {
 	case "list":
 		return todoList(ctx, a, w)
 	case "done":
-		return todoDone(ctx, a, w, args[1:])
+		return todoDone(ctx, a, w, rest)
 	default:
-		return fmt.Errorf("todo: unknown subcommand %q (list|done)", args[0])
+		return fmt.Errorf("todo: unknown subcommand %q (list|done)", sub)
 	}
 }
 

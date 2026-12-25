@@ -61,3 +61,81 @@ func TestRunInitNeedsNoStore(t *testing.T) {
 		t.Errorf("init did not write .mcp.json: %v", err)
 	}
 }
+
+func TestRunSubcommandHelpAndInvalidFlagsTouchNoStore(t *testing.T) {
+	cacheDir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("RECARTO_CACHE_DIR", cacheDir)
+	t.Setenv("HOME", home)
+	t.Setenv("RECARTO_CONFIG", filepath.Join(home, "config.toml"))
+	t.Chdir(t.TempDir())
+
+	helpCases := [][]string{
+		{"init", "--help"},
+		{"config", "--help"},
+		{"serve", "--help"},
+		{"hook", "--help"},
+		{"status", "--help"},
+		{"doctor", "--help"},
+		{"repair", "--help"},
+		{"remember", "--help"},
+		{"remember", "learning", "--help"},
+		{"forget", "--help"},
+		{"recall", "--help"},
+		{"bug", "--help"},
+		{"bug", "add", "--help"},
+		{"bug", "search", "--help"},
+		{"feedback", "--help"},
+		{"feedback", "list", "--help"},
+		{"feedback", "resolve", "abc", "--help"},
+		{"memory", "--help"},
+		{"memory", "show", "--help"},
+		{"memory", "rate", "--help"},
+		{"memory", "disputed", "--help"},
+		{"index", "--help"},
+		{"index", "-h"},
+		{"graph", "--help"},
+		{"compact", "--help"},
+		{"snapshot", "--help"},
+		{"todo", "--help"},
+		{"warm", "--help"},
+		{"sync", "--help"},
+		{"server", "--help"},
+		{"export", "--help"},
+		{"import", "--help"},
+	}
+	for _, args := range helpCases {
+		var out bytes.Buffer
+		if err := Run(args, &out); err != nil {
+			t.Errorf("Run(%v) returned error: %v", args, err)
+		}
+		if out.Len() == 0 {
+			t.Errorf("Run(%v) wrote no help output", args)
+		}
+	}
+
+	errCases := [][]string{
+		{"index", "--unknown"},
+		{"index", "extra"},
+		{"status", "--unknown"},
+		{"status", "extra"},
+		{"doctor", "--unknown"},
+		{"compact", "--min-sim=2"},
+		{"sync", "--unknown"},
+		{"warm", "--unknown"},
+	}
+	for _, args := range errCases {
+		var out bytes.Buffer
+		if err := Run(args, &out); err == nil {
+			t.Errorf("Run(%v) succeeded, want flag/arg error", args)
+		}
+	}
+
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("subcommand help/flag validation created cache entries: %v", entries)
+	}
+}

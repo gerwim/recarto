@@ -396,3 +396,21 @@ func TestEvidenceCleanupClauseBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestNestedSwitchArmsTrimTrailingNewlines(t *testing.T) {
+	src := "package opts\nfunc parseOpt(token string) int {\n\tswitch token {\n\tcase \"top\":\n" +
+		strings.Repeat("\t\t_ = token\n", 40) +
+		"\t\treturn 1\n\tdefault:\n\t\tif token == \"bottom\" {\n\t\t\treturn 2\n\t\t}\n\t\treturn 0\n\t}\n}\n"
+	d := SnippetCandidate{language: "go", Kind: "function", startByte: strings.Index(src, "func "), endByte: len(src) - 1}
+	got := fragmentSpans([]byte(src), d, 2)
+	if len(got) != 1 || len(got[0].Blocks) != 1 || len(got[0].Blocks[0].Spans) != 2 {
+		t.Fatalf("expected nested switch arms, got %+v", got)
+	}
+	body := src[d.startByte:d.endByte]
+	for i, arm := range got[0].Blocks[0].Spans {
+		text := body[arm.Start:arm.End]
+		if strings.HasSuffix(text, "\n") || strings.HasSuffix(text, "\r") {
+			t.Errorf("arm %d retained trailing newline: %q", i, text)
+		}
+	}
+}

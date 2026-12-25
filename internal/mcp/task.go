@@ -220,7 +220,7 @@ func (out *TaskContextOutput) addTaskSnippet(ctx context.Context, matches []task
 	if match.ambiguous || (match.source == fileOutline && len(matches) > 1) {
 		note := "Only the file matched. Name a definition to include its body."
 		if match.ambiguous {
-			note = tools.hint("Multiple definitions match. Pass a ref as symbol to the recarto MCP tool get_code_snippet.",
+			note = tools.coreHint("Multiple definitions match. Pass a ref as symbol to the recarto MCP tool get_code_snippet.",
 				"Multiple definitions match. Read the relevant file at the listed line.")
 		}
 		out.Truncated = true

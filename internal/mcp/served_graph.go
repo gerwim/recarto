@@ -60,7 +60,7 @@ func searchGraphServed(ctx context.Context, a *app.App, in SearchGraphInput) (Se
 	return out, nil
 }
 
-func appendInTurn(out []GraphSymbol, parts [][]GraphSymbol, limit int) []GraphSymbol {
+func appendInTurn[T any](out []T, parts [][]T, limit int) []T {
 	for round := 0; len(out) < limit; round++ {
 		start := len(out)
 		for _, part := range parts {
@@ -127,12 +127,16 @@ func queryGraphServed(ctx context.Context, a *app.App, in QueryGraphInput, spec 
 		return QueryGraphOutput{}, err
 	}
 	out := QueryGraphOutput{Nodes: []GraphSymbol{}, Notes: replyNotes(rs, nil, nil)}
+	mapped := make([][]GraphSymbol, len(parts))
 	for i, nodes := range parts {
+		rows := make([]GraphSymbol, 0, len(nodes))
 		for _, n := range nodes {
 			name, qual := canonicalIdentifier(n.Name, n.QualifiedName)
-			out.Nodes = append(out.Nodes, GraphSymbol{Repo: targets[i].label, Name: name, QualifiedName: qual, Kind: n.Kind, Path: n.Path, Signature: n.Signature, Line: n.Line})
+			rows = append(rows, GraphSymbol{Repo: targets[i].label, Name: name, QualifiedName: qual, Kind: n.Kind, Path: n.Path, Signature: n.Signature, Line: n.Line})
 		}
+		mapped[i] = rows
 	}
+	out.Nodes = appendInTurn(out.Nodes, mapped, in.Limit)
 	out.Count = len(out.Nodes)
 	out.Truncated = more
 	if more {
@@ -149,21 +153,33 @@ func findImplementationsServed(ctx context.Context, a *app.App, in FindImplement
 		return FindImplementationsOutput{}, err
 	}
 	limit := effectiveLimit(in.Limit, graph.DefaultListLimit)
-	parts, more, err := gather(rs, limit, func(_ int, s repoState, cap int) ([]graph.SearchResult, error) {
-		return s.rc.Graph.Implementations(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, cap)
-	})
-	if err != nil {
-		return FindImplementationsOutput{}, err
-	}
-	out := FindImplementationsOutput{Results: []ImplSymbol{}, Notes: replyNotes(rs, nil, nil)}
-	for i, rels := range parts {
+	resolved := make([][]ImplSymbol, len(rs))
+	nameOnly := make([][]ImplSymbol, len(rs))
+	totalAvail := 0
+	for i, s := range rs {
+		if s.empty {
+			continue
+		}
+		rels, err := s.rc.Graph.Implementations(ctx, s.rc.Git.Worktree, in.Symbol, in.Direction, limit+1)
+		if err != nil {
+			return FindImplementationsOutput{}, fmt.Errorf("%s: %w", s.label, err)
+		}
+		totalAvail += len(rels)
 		for _, r := range rels {
-			out.Results = append(out.Results, implementationSymbol(r, rs[i].label))
+			sym := implementationSymbol(r, s.label)
+			if r.NameOnly() {
+				nameOnly[i] = append(nameOnly[i], sym)
+			} else {
+				resolved[i] = append(resolved[i], sym)
+			}
 		}
 	}
+	out := FindImplementationsOutput{Results: []ImplSymbol{}, Notes: replyNotes(rs, nil, nil)}
+	out.Results = appendInTurn(out.Results, resolved, limit)
+	out.Results = appendInTurn(out.Results, nameOnly, limit)
 	out.Count = len(out.Results)
-	out.Truncated = more
-	if more {
+	out.Truncated = totalAvail > out.Count
+	if out.Truncated {
 		out.Hint = sharedCapHint(a)
 	}
 	return out, nil
@@ -182,12 +198,16 @@ func findAnnotatedServed(ctx context.Context, a *app.App, in FindAnnotatedInput)
 		return FindAnnotatedOutput{}, err
 	}
 	out := FindAnnotatedOutput{Results: []AnnotatedSym{}, Notes: replyNotes(rs, nil, nil)}
+	mapped := make([][]AnnotatedSym, len(parts))
 	for i, rels := range parts {
+		rows := make([]AnnotatedSym, 0, len(rels))
 		for _, r := range rels {
 			name, qual := canonicalIdentifier(r.Name, r.QualifiedName)
-			out.Results = append(out.Results, AnnotatedSym{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path, Line: r.Line, Attribute: r.Attribute})
+			rows = append(rows, AnnotatedSym{Repo: rs[i].label, Name: name, QualifiedName: qual, Kind: r.Kind, Path: r.Path, Line: r.Line, Attribute: r.Attribute})
 		}
+		mapped[i] = rows
 	}
+	out.Results = appendInTurn(out.Results, mapped, limit)
 	out.Count = len(out.Results)
 	out.Truncated = more
 	if more {
@@ -305,12 +325,16 @@ func getGraphDeltaServed(ctx context.Context, a *app.App, in GetGraphDeltaInput)
 	}
 	shares := shareCap(avail, cap)
 	out := GetGraphDeltaOutput{Deltas: []GraphDeltaEntry{}, Sections: sections, Notes: replyNotes(rs, nil, nil)}
+	mapped := make([][]GraphDeltaEntry, len(parts))
 	for i, deltas := range parts {
+		rows := make([]GraphDeltaEntry, 0, min(len(deltas), shares[i]))
 		for _, d := range deltas[:min(len(deltas), shares[i])] {
-			out.Deltas = append(out.Deltas, GraphDeltaEntry{Repo: rs[i].label, Path: d.Path, QualifiedName: d.QualifiedName, Kind: d.Kind, Change: d.Change})
+			rows = append(rows, GraphDeltaEntry{Repo: rs[i].label, Path: d.Path, QualifiedName: d.QualifiedName, Kind: d.Kind, Change: d.Change})
 		}
+		mapped[i] = rows
 		out.Total += sections[i].Total
 	}
+	out.Deltas = appendInTurn(out.Deltas, mapped, cap)
 	out.Count = len(out.Deltas)
 	out.Truncated = out.Total > out.Count
 	if out.Truncated {
@@ -367,11 +391,15 @@ func traceCallPathServed(ctx context.Context, a *app.App, in TraceCallPathInput)
 		}
 		shares := shareCap(avail, graph.TraceSuggestions)
 		out := TraceCallPathOutput{Chains: [][]TraceHop{}, RepoSuggestions: []RepoSuggestion{}, Hint: noSymbolHint(in.Symbol, servedLabels(rs)), Notes: replyNotes(rs, nil, nil)}
+		mapped := make([][]RepoSuggestion, len(parts))
 		for i, suggestions := range parts {
+			rows := make([]RepoSuggestion, 0, min(len(suggestions), shares[i]))
 			for _, name := range suggestions[:min(len(suggestions), shares[i])] {
-				out.RepoSuggestions = append(out.RepoSuggestions, RepoSuggestion{Repo: rs[i].label, Symbol: name})
+				rows = append(rows, RepoSuggestion{Repo: rs[i].label, Symbol: name})
 			}
+			mapped[i] = rows
 		}
+		out.RepoSuggestions = appendInTurn(out.RepoSuggestions, mapped, graph.TraceSuggestions)
 		return out, nil
 	}
 }
@@ -422,12 +450,16 @@ func findReferencesServed(ctx context.Context, a *app.App, in FindReferencesInpu
 		shares := shareCap(avail, limit)
 		out := FindReferencesOutput{References: []ReferenceOut{}, Notes: replyNotes(rs, nil, nil)}
 		truncated := false
+		mapped := make([][]ReferenceOut, len(parts))
 		for i, refs := range parts {
 			truncated = truncated || metas[i].Truncated
+			rows := make([]ReferenceOut, 0, min(len(refs), shares[i]))
 			for _, r := range refs[:min(len(refs), shares[i])] {
-				out.References = append(out.References, ReferenceOut{Repo: rs[i].label, Path: r.Path, Line: r.Line, Kind: r.Kind, From: r.From, Text: r.Text, IsTest: r.IsTest, Match: r.Match})
+				rows = append(rows, ReferenceOut{Repo: rs[i].label, Path: r.Path, Line: r.Line, Kind: r.Kind, From: r.From, Text: r.Text, IsTest: r.IsTest, Match: r.Match})
 			}
+			mapped[i] = rows
 		}
+		out.References = appendInTurn(out.References, mapped, limit)
 		out.Count, out.Resolved = len(out.References), false
 		out.Truncated = truncated || sumInts(avail) > out.Count
 		if out.Truncated {

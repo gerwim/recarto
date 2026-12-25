@@ -96,15 +96,16 @@ func formatSessionContext(header, reposLine string, results []memory.RecallResul
 	var b strings.Builder
 	memories := f.On(features.SessionMemories)
 	memoryTools := f.On(features.MemoryTools)
+	fullMemoryTools := memoryTools && f.On(fullCatalogue)
 	if memories {
 		b.WriteString(header)
 	}
-	mem, emitted := formatMemories(results, bugs, repoBudget, memoryTools)
+	mem, emitted := formatMemories(results, bugs, repoBudget, fullMemoryTools)
 	b.WriteString(mem)
 	if len(results) == 0 && len(bugs) == 0 && memories {
 		b.WriteString("(no prior memories yet)\n")
 	}
-	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, memoryTools)
+	ws, wsEmitted := formatWorkspaceMemories(wsName, wsResults, wsBudget, fullMemoryTools)
 	b.WriteString(ws)
 	emitted = append(emitted, wsEmitted...)
 
@@ -132,7 +133,7 @@ func formatSessionContext(header, reposLine string, results []memory.RecallResul
 		}
 	}
 
-	if tier := formatDeltaTier(deltas, deltaTotal, deltaBaselineMs, f.On(features.GraphTools)); tier != "" {
+	if tier := formatDeltaTier(deltas, deltaTotal, deltaBaselineMs, f.On(features.GraphTools) && f.On(fullCatalogue)); tier != "" {
 		b.WriteString(tier)
 	}
 

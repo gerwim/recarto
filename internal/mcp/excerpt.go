@@ -47,7 +47,10 @@ func taskPreviewAt(text, fragment string) string {
 // moving the start. Keep a prefix for very small budgets.
 func fitMemory(text, hint string, maxBytes int, fits func(string) bool) string {
 	prefix := fitText(text, maxBytes, fits)
-	if snippet := passage(text, hint, len(prefix)); len(snippet) < len(text) {
+	if len(prefix) == 0 {
+		return ""
+	}
+	if snippet := recallPassage(text, hint, len(prefix)); len(snippet) < len(text) && !strings.HasPrefix(text, snippet) {
 		if fitted := fitText(snippet, maxBytes, func(part string) bool { return fits(excerptMarker + part) }); fitted != "" {
 			return excerptMarker + fitted
 		}

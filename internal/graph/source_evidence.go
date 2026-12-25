@@ -306,9 +306,10 @@ func statementListSpans(body *sitter.Node, src []byte, d SnippetCandidate, first
 		}
 		previous = stmt
 		followsGuard := terminal && (len(spans) > 0 && spans[len(spans)-1].Control || depth > 0 && hadControl)
+		startAbs, endAbs := trimSpanEnd(src, int(child.StartByte()), int(child.EndByte()))
 		span := StatementSpan{
 			Input: input, FinallyStart: finally,
-			Start: int(child.StartByte()) - d.startByte, End: int(child.EndByte()) - d.startByte,
+			Start: startAbs - d.startByte, End: endAbs - d.startByte,
 			Line: int(child.StartPosition().Row) + firstLine, Control: control, FollowsGuard: followsGuard,
 		}
 		if depth < maxNestedStatementDepth {
@@ -323,6 +324,26 @@ func statementListSpans(body *sitter.Node, src []byte, d SnippetCandidate, first
 		spans[last].FollowsGuard = true
 	}
 	return spans
+}
+
+func trimSpanEnd(src []byte, start, end int) (int, int) {
+	if start < 0 || end > len(src) || start >= end {
+		return start, end
+	}
+	for {
+		i := end
+		for i > start && (src[i-1] == ' ' || src[i-1] == '\t') {
+			i--
+		}
+		if i > start && (src[i-1] == '\n' || src[i-1] == '\r') {
+			end = i - 1
+			for end > start && (src[end-1] == '\n' || src[end-1] == '\r') {
+				end--
+			}
+			continue
+		}
+		return start, end
+	}
 }
 
 func nestedStatementGroups(stmt *sitter.Node, src []byte, d SnippetCandidate, firstLine, depth int) []StatementGroup {
@@ -340,7 +361,8 @@ func nestedStatementGroups(stmt *sitter.Node, src []byte, d SnippetCandidate, fi
 		}
 		var arms []StatementSpan
 		for _, arm := range b.Arms {
-			start, end := int(arm.StartByte)-d.startByte, int(arm.EndByte)-d.startByte
+			startAbs, endAbs := trimSpanEnd(src, int(arm.StartByte), int(arm.EndByte))
+			start, end := startAbs-d.startByte, endAbs-d.startByte
 			if start < 0 || end > d.endByte-d.startByte || start >= end {
 				continue
 			}

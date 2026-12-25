@@ -317,7 +317,7 @@ func hintSymbols(ctx context.Context, a *app.App, repos []*app.RepoContext, name
 // size leaves of hintMax, and claims each printed bug in scope's ledger.
 func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoContext, listed []hintHit, size int) (string, error) {
 	header := "\nKnown bugs in this code"
-	if toolFeatures(ctx, a).On(features.MemoryTools) {
+	if f := toolFeatures(ctx, a); f.On(features.MemoryTools) && f.On(fullCatalogue) {
 		header += " (recarto MCP tool `search_bugs` for detail)"
 	}
 	header += ":"

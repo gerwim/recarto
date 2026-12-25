@@ -64,9 +64,32 @@ func TestSharedStoreIncludesTaskOnlyServers(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer release()
-		if ServerRunning("r") || SharedStore("r") != (i == 1) || SharedStore("other") {
+		if ServerRunning("r") || CoreServerRunning("r") || SharedStore("r") != (i == 1) || SharedStore("other") {
 			t.Fatalf("unexpected visibility with %d task-only servers", i+1)
 		}
+	}
+}
+
+func TestCoreServerRunningAndSharedStore(t *testing.T) {
+	t.Setenv("RECARTO_CACHE_DIR", t.TempDir())
+	relCore, err := MarkCoreServing("r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ServerRunning("r") || !CoreServerRunning("r") || SharedStore("r") {
+		t.Fatal("core server must satisfy CoreServerRunning without full ServerRunning")
+	}
+	relTask, err := MarkTaskServing("r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !SharedStore("r") {
+		t.Fatal("core + task servers share the store")
+	}
+	relTask()
+	relCore()
+	if CoreServerRunning("r") || SharedStore("r") {
+		t.Fatal("released marks still reported running")
 	}
 }
 

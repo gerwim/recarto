@@ -28,7 +28,7 @@ func Repair(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("repair", flag.ContinueOnError)
 	fs.SetOutput(out)
 	path := fs.String("path", "", "store.db to repair (default: this repo's store)")
-	if err := fs.Parse(args); err != nil {
+	if helped, err := parseFlags(fs, args); helped || err != nil {
 		return err
 	}
 

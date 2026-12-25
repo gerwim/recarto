@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gerwim/recarto/internal/parse"
 	"github.com/gerwim/recarto/internal/terms"
@@ -157,6 +158,9 @@ func mentionedSymbols(text string) (names, files []string) {
 		}
 		call := end < len(text) && text[end] == '('
 		quoted := start > 0 && end < len(text) && text[start-1] == '`' && text[end] == '`'
+		if !quoted && !call && isFlagValue(text, start) {
+			continue
+		}
 		// Check call and Rust path syntax before treating a final
 		// segment like "go" or "rs" as a source extension.
 		word := strings.ReplaceAll(raw, "::", ".")
@@ -165,6 +169,8 @@ func mentionedSymbols(text string) (names, files []string) {
 			if !path.IsAbs(file) && file != ".." && !strings.HasPrefix(file, "../") && !slices.Contains(files, file) {
 				files = append(files, file)
 			}
+		} else if !quoted && !call && word == raw && isNonCodeFilename(raw) {
+			continue
 		} else if terms.IdentifierChain(word) &&
 			(quoted || call || strings.ContainsAny(word, "_.") || mixedCase(word)) && !slices.Contains(names, word) {
 			names = append(names, word)
@@ -183,6 +189,77 @@ func mixedCase(word string) bool {
 			return true
 		}
 		lower = lower || unicode.IsLower(r)
+	}
+	return false
+}
+
+// isFlagValue reports whether text[start:] immediately follows the '=' of a
+// CLI option token such as --output=file.txt or -o=file.txt, rather than a
+// code assignment like x=Foo.Bar or x-y=Foo.Bar.
+func isFlagValue(text string, start int) bool {
+	if start < 3 || text[start-1] != '=' {
+		return false
+	}
+	j := start - 1
+	for j > 0 {
+		r, width := utf8.DecodeLastRuneInString(text[:j])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
+			j -= width
+			continue
+		}
+		break
+	}
+	flagToken := text[j : start-1]
+	name := strings.TrimLeft(flagToken, "-")
+	dashes := len(flagToken) - len(name)
+	if dashes < 1 || dashes > 2 || name == "" {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(name)
+	if !unicode.IsLetter(first) {
+		return false
+	}
+	if j == 0 {
+		return true
+	}
+	prev, _ := utf8.DecodeLastRuneInString(text[:j])
+	return unicode.IsSpace(prev) || prev == '(' || prev == '[' || prev == '"' || prev == '\'' || prev == '`'
+}
+
+// isNonCodeFilename reports whether a bare dotted token is an unindexed
+// document, manifest, data, image or archive filename (such as file.txt,
+// README.md, config.yaml or Cargo.toml) rather than a qualified symbol.
+// Extensions that double as common method names (.zip, .lock, .log, .json)
+// are excluded except for well-known manifest basenames.
+func isNonCodeFilename(raw string) bool {
+	if strings.Contains(raw, "/") {
+		return false
+	}
+	switch strings.ToLower(raw) {
+	case "package.json", "tsconfig.json", "jsconfig.json", "composer.json",
+		"global.json", "appsettings.json", "deno.json",
+		"go.mod", "go.sum",
+		"cargo.lock", "gemfile.lock", "poetry.lock", "yarn.lock", "uv.lock":
+		return true
+	}
+	dot := strings.LastIndexByte(raw, '.')
+	if dot <= 0 || dot == len(raw)-1 {
+		return false
+	}
+	ext := raw[dot+1:]
+	for _, r := range ext {
+		if unicode.IsUpper(r) {
+			return false
+		}
+	}
+	switch ext {
+	case "txt", "md", "markdown", "rst", "adoc",
+		"csv", "tsv",
+		"yaml", "yml", "toml", "ini", "cfg", "conf", "properties",
+		"csproj", "fsproj", "vbproj", "sln", "props", "targets", "gradle",
+		"pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
+		"tar", "gz", "tgz", "bz2", "xz", "wasm", "exe", "dll", "dylib":
+		return true
 	}
 	return false
 }

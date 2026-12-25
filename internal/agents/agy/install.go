@@ -13,18 +13,20 @@ import (
 var goos = runtime.GOOS // indirected for cross-platform unit tests
 
 type coreTool struct {
-	name    string
-	feature *features.Feature
+	name     string
+	feature  *features.Feature
+	coreOnly bool
 }
 
 var coreTools = []coreTool{
-	{"recall_memory", features.MemoryTools},
-	{"record_memory", features.MemoryTools},
-	{"record_bug", features.MemoryTools},
-	{"get_task_context", features.GraphTools},
-	{"search_graph", features.GraphTools},
-	{"search_content", features.GraphTools},
-	{"get_code_snippet", features.GraphTools},
+	{"recall_memory", features.MemoryTools, false},
+	{"get_memory", features.MemoryTools, true},
+	{"record_memory", features.MemoryTools, false},
+	{"record_bug", features.MemoryTools, false},
+	{"get_task_context", features.GraphTools, false},
+	{"search_graph", features.GraphTools, false},
+	{"search_content", features.GraphTools, false},
+	{"get_code_snippet", features.GraphTools, false},
 }
 
 // Install configures Recarto for Antigravity CLI at the given scope. It is
@@ -94,7 +96,7 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set, p agents
 			"args":    p.ServeArgs(),
 		}
 		servers["recarto"] = rec
-		syncCoreTools(rec, f, p.TaskOnly)
+		syncCoreTools(rec, f, p.Core, p.TaskOnly)
 		return true
 	}
 
@@ -107,7 +109,7 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set, p agents
 		rec["args"] = p.ServeArgs()
 		changed = true
 	}
-	if syncCoreTools(rec, f, p.TaskOnly) {
+	if syncCoreTools(rec, f, p.Core, p.TaskOnly) {
 		changed = true
 	}
 	return changed
@@ -115,7 +117,7 @@ func ensureMCPServer(doc map[string]any, binary string, f features.Set, p agents
 
 // syncCoreTools updates rec["tools"] for the core tools according to f,
 // preserving any custom user entries or extra per-tool keys.
-func syncCoreTools(rec map[string]any, f features.Set, taskOnly bool) bool {
+func syncCoreTools(rec map[string]any, f features.Set, core, taskOnly bool) bool {
 	rawTools, hasTools := rec["tools"]
 	tools, ok := rawTools.(map[string]any)
 	hadWrongType := hasTools && !ok
@@ -125,7 +127,7 @@ func syncCoreTools(rec map[string]any, f features.Set, taskOnly bool) bool {
 
 	changed := hadWrongType
 	for _, ct := range coreTools {
-		if f.On(ct.feature) && (!taskOnly || ct.name == "get_task_context") {
+		if f.On(ct.feature) && (!taskOnly || ct.name == "get_task_context") && (!ct.coreOnly || core) {
 			entry, ok := tools[ct.name].(map[string]any)
 			if !ok {
 				tools[ct.name] = map[string]any{"eager": true}

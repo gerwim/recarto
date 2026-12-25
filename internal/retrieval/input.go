@@ -1,8 +1,6 @@
 package retrieval
 
 import (
-	"strings"
-
 	"github.com/gerwim/recarto/internal/graph"
 )
 
@@ -39,7 +37,7 @@ func (q Query) WithInput(p Passage, d graph.SourceDefinition) Passage {
 			next := d.Text[s.Start:s.End]
 			if m.match(next)&^m.match(p.Text) != 0 {
 				p.Text = d.Text[start:s.End]
-				p.EndLine = p.StartLine + strings.Count(p.Text, "\n")
+				p.EndLine = EndLine(p.StartLine, p.Text)
 				return p
 			}
 		}

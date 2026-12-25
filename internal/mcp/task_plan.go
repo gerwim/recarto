@@ -46,15 +46,20 @@ func planTask(in TaskContextInput, passages bool) taskRequest {
 	}
 	// Fold before splitting so an identifier such as FixOrder doesn't
 	// switch the requested field. Keep the existing default for bugs.
-	for _, word := range terms.Words(strings.ToLower(request.Text)) {
+	r.history, r.cause, r.fix = hintFocus(request.Text)
+	return r
+}
+
+func hintFocus(text string) (history, cause, fix bool) {
+	for _, word := range terms.Words(strings.ToLower(text)) {
 		switch word {
 		case "decision", "decisions", "recorded", "history", "memory", "memories", "rationale":
-			r.history = true
+			history = true
 		case "why", "cause", "caused", "diagnosis":
-			r.cause = true
+			cause = true
 		case "fix", "fixed", "repair", "solution":
-			r.fix = true
+			fix = true
 		}
 	}
-	return r
+	return
 }

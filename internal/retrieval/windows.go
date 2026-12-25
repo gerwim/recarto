@@ -63,6 +63,14 @@ type windowSet struct {
 	maxVariants int
 }
 
+// EndLine returns the inclusive 1-based end line of text starting at startLine,
+// ignoring a single trailing line terminator.
+func EndLine(startLine int, text string) int {
+	text = strings.TrimSuffix(text, "\n")
+	text = strings.TrimSuffix(text, "\r")
+	return startLine + strings.Count(text, "\n")
+}
+
 func (m matcher) options(index int, c Candidate, name coverage, limit int, candidates []Candidate) []option {
 	def := c.Definition
 	if def.Text == "" {
@@ -73,7 +81,7 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, candi
 		if len(text) > limit || (excerpt && o.coverage == 0) {
 			return
 		}
-		o.Passage = Passage{Index: index, StartByte: def.StartByte + offset, Text: text, StartLine: line, EndLine: line + strings.Count(text, "\n"), Excerpt: excerpt}
+		o.Passage = Passage{Index: index, StartByte: def.StartByte + offset, Text: text, StartLine: line, EndLine: EndLine(line, text), Excerpt: excerpt}
 		out = append(out, o)
 	}
 	spans := def.Statements

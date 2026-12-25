@@ -233,6 +233,29 @@ func TestImplementationCanReachPastContractInterfacePage(t *testing.T) {
 	}
 }
 
+func TestImplementationCanReachPastOverloadSignaturePageForSameFileWorker(t *testing.T) {
+	var lexical []*conceptHit
+	for i := range 5 {
+		form := parse.BodyUnknown
+		if i == 4 {
+			form = parse.BodySimple
+		}
+		lexical = append(lexical, &conceptHit{result: SearchResult{
+			NodeID: "sig-" + string(rune('a'+i)), Name: "truncate", Kind: "function",
+			Path: "truncate.ts", fileHash: "v1", Score: 1 - .01*float64(i), form: form,
+		}})
+	}
+	worker := conceptHit{result: SearchResult{
+		NodeID: "worker", Name: "truncateImplementation", Kind: "function",
+		Path: "truncate.ts", fileHash: "v1", form: parse.BodyCompound,
+	}}
+	order := sourceFusion{preserve: leadingDeclarations(lexical), offset: 2, weight: 1}
+	got := fuseSources(lexical, []conceptHit{worker}, order)
+	if got[questionPage-1].result.Name != "truncateImplementation" {
+		t.Fatalf("rank %d = %s, want truncateImplementation", questionPage, got[questionPage-1].result.Name)
+	}
+}
+
 func TestCoverImplementationsKeepsMatchedExpression(t *testing.T) {
 	// One expression can make the requested decision itself, even when
 	// a longer method with the same name is ranked first.

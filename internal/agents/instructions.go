@@ -75,14 +75,45 @@ func WriteInstructionsBlock(path string, s features.Set) error {
 	return writeInstructions(path, Instructions(s))
 }
 
+// CoreInstructions returns compact guidance for `recarto serve --core`, naming
+// only the 8 core MCP tools enabled by s.
+func CoreInstructions(s features.Set) string {
+	var b strings.Builder
+	b.WriteString("# Recarto\n\nThis repo uses **Recarto** for memory that persists across sessions")
+	if s.On(features.GraphTools) {
+		b.WriteString(" and a code graph")
+	}
+	b.WriteString(".")
+	if !s.On(features.MemoryTools) && !s.On(features.GraphTools) {
+		return b.String()
+	}
+	b.WriteString("\n\nUse the `recarto` MCP server on demand. Skip redundant lookups.\n")
+	if s.On(features.GraphTools) {
+		b.WriteString("\n- Start with `get_task_context` for code and settings")
+		if s.On(features.MemoryTools) {
+			b.WriteString(", plus memories and bugs")
+		}
+		b.WriteString(". Pass the original question as `task` with `evidence=\"auto_v1\"`. Use `include_snippet=true` for one body or `evidence=\"passages_v1\"` for related steps. Optional API hints go in `candidate_symbols`.")
+		b.WriteString("\n- Map features with `overview=true`. Fill gaps with `get_code_snippet`, `search_graph` for symbols, and `search_content` for text.")
+	}
+	if s.On(features.MemoryTools) {
+		b.WriteString("\n- Find history via `recall_memory` and check details with `get_memory`. Save lessons with `record_memory` and fixes with `record_bug`. Anchor each bug, decision or do-not-repeat to files or symbols so it returns when code is read or edited.")
+		b.WriteString("\n- Record a `preference` only when a clear correction or explicit style or workflow choice applies to future tasks.")
+	}
+	return b.String()
+}
+
 // WriteInstructions installs only guidance supported by the selected server.
 func (p Paths) WriteInstructions(path string, s features.Set) error {
-	if !p.TaskOnly {
-		return WriteInstructionsBlock(path, s)
+	if p.TaskOnly {
+		return writeInstructions(path, "# Recarto\n\nFor missing repository facts, use the `recarto` MCP server's "+
+			"`get_task_context`. Pass the original question as `task` with `evidence=\"auto_v1\"`. "+
+			"Read or search files only for gaps. Verify claims against the returned evidence.")
 	}
-	return writeInstructions(path, "# Recarto\n\nFor missing repository facts, use the `recarto` MCP server's "+
-		"`get_task_context`. Pass the original question as `task` with `evidence=\"auto_v1\"`. "+
-		"Read or search files only for gaps. Verify claims against the returned evidence.")
+	if p.Core {
+		return writeInstructions(path, CoreInstructions(s))
+	}
+	return WriteInstructionsBlock(path, s)
 }
 
 func writeInstructions(path, text string) error {

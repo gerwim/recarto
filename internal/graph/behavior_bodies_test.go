@@ -38,6 +38,44 @@ export function shippingPrice(a: number, b: number) {
 	}
 }
 
+func TestDocumentedOverloadSignatureFoldsThroughForwardingFacadeOntoWorker(t *testing.T) {
+	const code = `/**
+ * Shortens input text to at most n characters and appends an ellipsis suffix.
+ */
+export function truncate(data: string, n: number): string;
+export function truncate(n: number): (data: string) => string;
+export function truncate(...args: readonly unknown[]): unknown {
+  return args.length === 1 ? (data: string) => truncateImplementation(data, args[0] as number) : truncateImplementation(args[0] as string, args[1] as number);
+}
+
+function truncateImplementation(data: string, n: number): string {
+  const ellipsis = "...";
+  if (data.length <= n) {
+    return data;
+  }
+  if (n <= ellipsis.length) {
+    return ellipsis.slice(0, n);
+  }
+  return data.slice(0, n - ellipsis.length) + ellipsis;
+}
+`
+	e, wt := indexedWorktree(t, map[string][]byte{"truncate.ts": []byte(code)})
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	rs, err := e.Search(t.Context(), wt, "Why does shortening text to a limit smaller than the ellipsis suffix return a slice of the suffix?", "", "", 5)
+	if err != nil || len(rs) == 0 || rs[0].Name != "truncateImplementation" {
+		t.Fatalf("expected documented overload signature to fold through 1-statement facade onto truncateImplementation, got %+v, %v", rs, err)
+	}
+	for _, q := range []string{
+		"Where is truncate defined?",
+		"Where is `truncate` defined for shortening text with an ellipsis suffix?",
+	} {
+		named, err := e.Search(t.Context(), wt, q, "", "", 5)
+		if err != nil || len(named) == 0 || named[0].Name != "truncate" {
+			t.Fatalf("%q: explicitly named symbol should preserve truncate, got %+v, %v", q, named, err)
+		}
+	}
+}
+
 func TestBehaviorOverloadsKeepTheirScopeAndEdges(t *testing.T) {
 	method := func(id, lang string, form parse.BodyForm, scope topicWords) conceptHit {
 		r := SearchResult{NodeID: id, Language: lang, Path: id, Name: "submit", QualifiedName: "Queue.submit", Kind: "method", form: form}

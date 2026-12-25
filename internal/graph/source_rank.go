@@ -293,6 +293,7 @@ func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion)
 		h.result.Score = 1 / (order.offset + float64(i))
 	}
 	var implementation *conceptHit
+	hasOverloadPage := head >= questionPage && pageHasSignatureOrDuplicate(lexical[:head])
 	for i := range source {
 		h := &source[i]
 		boost := order.weight / (order.offset + float64(i))
@@ -312,6 +313,11 @@ func fuseSources(lexical []*conceptHit, source []conceptHit, order sourceFusion)
 		h.result.Score = boost
 		known[key] = h
 		lexical = append(lexical, h)
+		if implementation == nil && hasOverloadPage && i < 2 && h.priority == 0 &&
+			h.result.form != 0 && h.result.Path == original[0].result.Path &&
+			h.result.fileHash == original[0].result.fileHash {
+			implementation = lexical[len(lexical)-1]
+		}
 	}
 	if head > 0 && order.lexical != nil {
 		best := order.lexical.leadImplementation(lexical[:declared])
@@ -360,6 +366,21 @@ func leadingImplementationFile(path string, lexical, original []*conceptHit) boo
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func pageHasSignatureOrDuplicate(hits []*conceptHit) bool {
+	seen := make(map[string]bool, len(hits))
+	for _, h := range hits {
+		if h.result.form == 0 {
+			return true
+		}
+		key := symbolKey(h.result)
+		if seen[key] {
+			return true
+		}
+		seen[key] = true
 	}
 	return false
 }

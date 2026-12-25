@@ -16,14 +16,24 @@ import (
 	"github.com/gerwim/recarto/internal/features"
 )
 
+func parseDoctorFlags(w io.Writer, args []string) (quick, helped bool, err error) {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(w)
+	q := fs.Bool("quick", false, "run the quick check instead of the full integrity check")
+	helped, err = parseFlags(fs, args)
+	if helped || err != nil {
+		return false, helped, err
+	}
+	return *q, false, nil
+}
+
 // Doctor runs health checks: store reachable, WAL enabled, integrity ok, a schema
 // version applied, and git identity resolved. It returns an error if any fail so
 // the process exits non-zero. --quick runs the quick check instead of the full
 // integrity check.
 func Doctor(ctx context.Context, a *app.App, w io.Writer, args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	quick := fs.Bool("quick", false, "run the quick check instead of the full integrity check")
-	if helped, err := parseFlags(fs, args); helped || err != nil {
+	quick, helped, err := parseDoctorFlags(w, args)
+	if helped || err != nil {
 		return err
 	}
 	allOK := true
@@ -52,7 +62,7 @@ func Doctor(ctx context.Context, a *app.App, w io.Writer, args []string) error {
 	}
 	name, pragma := "integrity", `PRAGMA integrity_check`
 	notice := "checking store integrity (%s): this can take minutes on a large store; --quick runs a faster check\n"
-	if *quick {
+	if quick {
 		name, pragma = "quick_check", `PRAGMA quick_check`
 		notice = "running the quick check on the store (%s): this can take minutes on a large store\n"
 	}

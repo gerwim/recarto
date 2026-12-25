@@ -71,9 +71,9 @@ func (r taskRequest) settingContext(ctx context.Context, a *app.App, repos []rep
 		return TaskContextOutput{}, false, nil
 	}
 	if !found || out.Truncated {
-		hint := r.tools.hint("No verified setting. Try search_content.", "No verified setting. Check the files.")
+		hint := r.tools.coreHint("No verified setting. Try search_content.", "No verified setting. Check the files.")
 		if out.Truncated {
-			hint = r.tools.hint("Partial settings. Use search_content for a wider search.", "Partial settings. Search the files.")
+			hint = r.tools.coreHint("Partial settings. Use search_content for a wider search.", "Partial settings. Search the files.")
 		}
 		if !appendWithin(&out.Notes, hint, &out, &out.BudgetUsed, budget) {
 			out.Truncated = true

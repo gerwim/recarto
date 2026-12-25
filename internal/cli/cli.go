@@ -119,6 +119,9 @@ func Run(args []string, out io.Writer) (rerr error) {
 	if !ok {
 		return fmt.Errorf("unknown command %q (try: init config licenses serve hook status doctor remember forget recall bug feedback memory index graph compact snapshot todo sync warm server export import repair)", cmd)
 	}
+	if handled, err := checkAppCommandArgs(cmd, out, rest); handled {
+		return err
+	}
 
 	if cmd == "warm" {
 		limit := warmRunLimit(rest)
@@ -136,6 +139,41 @@ func Run(args []string, out io.Writer) (rerr error) {
 	return run(context.Background(), a, out, rest)
 }
 
+// checkAppCommandArgs handles -h/--help and flag validation for appCommands
+// before app.Open creates or opens a SQLite store.
+func checkAppCommandArgs(cmd string, out io.Writer, rest []string) (handled bool, err error) {
+	var helped bool
+	switch cmd {
+	case "status":
+		helped, err = parseStatusFlags(out, rest)
+	case "doctor":
+		_, helped, err = parseDoctorFlags(out, rest)
+	case "remember":
+		_, helped, err = parseRememberFlags(out, rest)
+	case "forget":
+		_, _, helped, err = parseForgetArgs(out, rest)
+	case "recall":
+		_, helped, err = parseRecallFlags(out, rest)
+	case "bug":
+		helped, err = checkBugArgs(out, rest)
+	case "memory":
+		helped, err = checkMemoryArgs(out, rest)
+	case "index":
+		_, helped, err = parseIndexFlags(out, rest)
+	case "compact":
+		_, helped, err = parseCompactFlags(out, rest)
+	case "snapshot":
+		_, helped, err = parseSnapshotArgs(out, rest)
+	case "todo":
+		_, _, helped, err = parseTodoArgs(out, rest)
+	case "sync":
+		_, _, _, helped, err = parseSyncFlags(out, rest)
+	case "warm":
+		_, helped, err = parseWarmFlags(out, rest)
+	}
+	return helped || err != nil, err
+}
+
 // binaryPath returns the absolute path of the running recarto binary (so hooks
 // and .mcp.json invoke the exact binary), falling back to the bare name.
 func binaryPath() string {
@@ -147,11 +185,11 @@ func binaryPath() string {
 
 func usage(w io.Writer) error {
 	_, err := io.WriteString(w, `recarto <command>
-  init              configure agents (--agent claude,opencode,copilot,agy  --scope user|repo  --task-only)
+  init              configure agents (--agent claude,opencode,copilot,agy  --scope user|repo  --core|--task-only)
   config            turn features on or off: interactive in a terminal (or list|enable|disable|path)
   licenses          print Recarto's licence and the third-party notices
-  serve             run the MCP server over stdio (--task-only for get_task_context alone)
-  hook <event>      run an agent hook (session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation) [--agent] [--cmd] [--task-only]
+  serve             run the MCP server over stdio (--core for 8 core tools; --task-only for get_task_context alone)
+  hook <event>      run an agent hook (session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation) [--agent] [--cmd] [--core|--task-only]
   status            repo id, branch, store size, indexed worktrees, memory counts, ledger
   doctor            health checks (db, WAL, integrity, git) (--quick: faster integrity check)
   repair            rebuild a corrupt store, salvaging memories (--path <store.db>)

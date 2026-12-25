@@ -172,11 +172,11 @@ func (index behaviorIndex) sameSymbolDelegate(b *behaviorEvidence, byID map[stri
 }
 
 // Open non-explanation questions ("Why ...", "Where ...", "What ...") do not
-// build a behaviorIndex, yet a documented public overload can still forward
-// directly to a private worker overload in the same file. Fold verified
-// unique non-recursive same-file delegates before source rank fusion so
-// declaration and body rankings agree on the executable NodeID.
-func (e *Engine) foldLocalOverloadDelegates(ctx context.Context, wt string, ranked []*conceptHit) error {
+// build a behaviorIndex, yet a documented public overload or single-statement
+// forwarding facade can still forward directly to a private worker in the same
+// file. Fold verified unique non-recursive same-file delegates before source
+// rank fusion so declaration and body rankings agree on the executable NodeID.
+func (e *Engine) foldLocalOverloadDelegates(ctx context.Context, wt string, ranked []*conceptHit, mentioned []string) error {
 	top := ranked[:min(len(ranked), 2*questionWindow)]
 	ids := make([][2]string, 0, len(top))
 	posByID := make(map[string]int, len(top))
@@ -195,65 +195,155 @@ func (e *Engine) foldLocalOverloadDelegates(ctx context.Context, wt string, rank
 		return err
 	}
 	type replacement struct {
+		srcName   string
 		hit       conceptHit
 		ambiguous bool
 	}
-	found := make(map[string]replacement)
+	bodies := make(map[string]replacement)
+	delegates := make(map[string]replacement)
 	err = e.st.ReadTx(ctx, func(c store.Conn) error {
+		// Step 1: Resolve bodyless overload/forward signatures (body_form=0) to
+		// their unique executable definition (body_form<>0) in the same file.
+		err := store.ReadRows(ctx, c, `
+WITH sigs AS MATERIALIZED (
+  SELECT n.id,n.file_id,n.name,n.qualified_name,n.kind,f.language,f.path,f.content_hash
+    FROM json_each(?) j
+    CROSS JOIN nodes n ON n.id=json_extract(j.value,'$[0]') AND n.is_test=0 AND n.body_form=0
+    CROSS JOIN files f ON f.id=n.file_id AND f.worktree=? AND f.content_hash=json_extract(j.value,'$[1]')
+)
+SELECT s.id,s.name,b.id,b.name,b.qualified_name,b.kind,s.language,s.path,b.start_line,b.start_byte,b.end_byte,
+       s.content_hash,b.signature,b.body_form
+  FROM sigs s
+  CROSS JOIN nodes b INDEXED BY idx_nodes_file
+    ON b.file_id=s.file_id AND b.is_test=0 AND b.body_form<>0
+   AND b.name=s.name AND b.qualified_name=s.qualified_name AND b.kind=s.kind`,
+			func(rows *sql.Rows) error {
+				for rows.Next() {
+					var srcID, srcName string
+					var h conceptHit
+					r := &h.result
+					if err := rows.Scan(&srcID, &srcName, &r.NodeID, &r.Name, &r.QualifiedName, &r.Kind, &r.Language, &r.Path,
+						&r.Line, &h.start, &h.end, &r.fileHash, &r.Signature, &r.form); err != nil {
+						return err
+					}
+					if prev, ok := bodies[srcID]; ok {
+						if prev.hit.result.NodeID != r.NodeID {
+							prev.ambiguous = true
+							bodies[srcID] = prev
+						}
+						continue
+					}
+					bodies[srcID] = replacement{srcName: srcName, hit: h}
+				}
+				return nil
+			}, string(data), wt)
+		if err != nil {
+			return err
+		}
+
+		// Step 2: Fold executable definitions (including those resolved from
+		// Step 1) onto a unique non-recursive same-file worker delegate.
+		execIDs := make([][2]string, 0, len(ids))
+		seenExec := make(map[string]bool, len(ids))
+		for _, pair := range ids {
+			execID := pair[0]
+			if rep, ok := bodies[execID]; ok {
+				if rep.ambiguous {
+					continue
+				}
+				execID = rep.hit.result.NodeID
+			}
+			if !seenExec[execID] {
+				seenExec[execID] = true
+				execIDs = append(execIDs, [2]string{execID, pair[1]})
+			}
+		}
+		execData, err := json.Marshal(execIDs)
+		if err != nil {
+			return err
+		}
 		return store.ReadRows(ctx, c, `
 WITH seed AS MATERIALIZED (
-  SELECT n.id,n.file_id,n.name,n.qualified_name,n.kind,f.language,f.path,f.content_hash
+  SELECT n.id,n.file_id,n.name,n.qualified_name,n.kind,n.body_form,f.language,f.path,f.content_hash
     FROM json_each(?) j
     CROSS JOIN nodes n ON n.id=json_extract(j.value,'$[0]') AND n.is_test=0 AND n.body_form<>0
     CROSS JOIN files f ON f.id=n.file_id AND f.worktree=? AND f.content_hash=json_extract(j.value,'$[1]')
 )
-SELECT s.id,t.id,t.name,t.qualified_name,t.kind,s.language,s.path,t.start_line,t.start_byte,t.end_byte,
+SELECT s.id,s.name,t.id,t.name,t.qualified_name,t.kind,s.language,s.path,t.start_line,t.start_byte,t.end_byte,
        s.content_hash,t.signature,t.body_form
   FROM seed s
   CROSS JOIN edges e INDEXED BY idx_edges_file ON e.file_id=s.file_id AND e.kind='calls' AND e.src_node_id=s.id
   CROSS JOIN edge_candidates w ON w.edge_id=e.id AND w.dst_node_id=e.dst_node_id
   CROSS JOIN nodes t ON t.id=e.dst_node_id AND t.file_id=s.file_id AND t.is_test=0 AND t.body_form<>0
- WHERE e.dst_node_id<>s.id AND w.confidence>=0.4
-   AND t.name=s.name AND t.qualified_name=s.qualified_name AND t.kind=s.kind
+ WHERE e.dst_node_id<>s.id AND w.confidence>=0.4 AND t.kind=s.kind
+   AND (
+     (t.name=s.name AND t.qualified_name=s.qualified_name)
+     OR (
+       s.body_form=1 AND t.body_form=2 AND length(s.name)>=3
+       AND instr(lower(t.name), lower(s.name))>0
+       AND NOT EXISTS (
+         SELECT 1 FROM edges o INDEXED BY idx_edges_file
+          WHERE o.file_id=s.file_id AND o.kind='calls' AND o.src_node_id=s.id
+            AND (o.dst_node_id IS NULL OR o.dst_node_id<>t.id)
+       )
+     )
+   )
    AND NOT EXISTS (SELECT 1 FROM edge_candidates a WHERE a.edge_id=e.id AND a.dst_node_id<>w.dst_node_id AND a.confidence>=0.4)
    AND NOT EXISTS (SELECT 1 FROM edges back INDEXED BY idx_edges_file
                      JOIN edge_candidates bw ON bw.edge_id=back.id AND bw.dst_node_id=back.dst_node_id
                     WHERE back.file_id=s.file_id AND back.kind='calls' AND back.src_node_id=t.id AND back.dst_node_id=s.id AND bw.confidence>=0.4)`,
 			func(rows *sql.Rows) error {
 				for rows.Next() {
-					var srcID string
+					var srcID, srcName string
 					var h conceptHit
 					r := &h.result
-					if err := rows.Scan(&srcID, &r.NodeID, &r.Name, &r.QualifiedName, &r.Kind, &r.Language, &r.Path,
+					if err := rows.Scan(&srcID, &srcName, &r.NodeID, &r.Name, &r.QualifiedName, &r.Kind, &r.Language, &r.Path,
 						&r.Line, &h.start, &h.end, &r.fileHash, &r.Signature, &r.form); err != nil {
 						return err
 					}
-					if prev, ok := found[srcID]; ok {
+					if prev, ok := delegates[srcID]; ok {
 						if prev.hit.result.NodeID != r.NodeID {
 							prev.ambiguous = true
-							found[srcID] = prev
+							delegates[srcID] = prev
 						}
 						continue
 					}
-					found[srcID] = replacement{hit: h}
+					delegates[srcID] = replacement{srcName: srcName, hit: h}
 				}
 				return nil
-			}, string(data), wt)
+			}, string(execData), wt)
 	})
 	if err != nil {
 		return err
 	}
-	for srcID, rep := range found {
-		if rep.ambiguous {
+	for _, pair := range ids {
+		origID := pair[0]
+		h := top[posByID[origID]]
+		chosen, hasChosen := conceptHit{}, false
+		execID := origID
+		if rep, ok := bodies[origID]; ok {
+			if rep.ambiguous {
+				continue
+			}
+			chosen, hasChosen = rep.hit, true
+			execID = rep.hit.result.NodeID
+		}
+		if del, ok := delegates[execID]; ok && !del.ambiguous {
+			allowCrossName := del.hit.result.Name == h.result.Name || !slices.ContainsFunc(mentioned, func(m string) bool {
+				return m == h.result.Name || m == h.result.QualifiedName
+			})
+			if allowCrossName {
+				chosen, hasChosen = del.hit, true
+			}
+		}
+		if !hasChosen {
 			continue
 		}
-		h := top[posByID[srcID]]
-		target := rep.hit
-		target.result.Score = h.result.Score
-		target.priority = h.priority
-		target.location = h.location
-		target.documentation = h.documentation
-		*h = target
+		chosen.result.Score = h.result.Score
+		chosen.priority = h.priority
+		chosen.location = h.location
+		chosen.documentation = h.documentation
+		*h = chosen
 	}
 	return nil
 }

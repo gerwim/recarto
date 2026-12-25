@@ -90,6 +90,7 @@ const feedbackKindErr = "kind %q goes to the recarto MCP tool `report_recarto_is
 
 // conflictNote asks the agent to settle a new memory against similar ones.
 const conflictNote = "Review these existing memories — if your new memory supersedes or contradicts one, call the recarto MCP tool forget_memory(old_id) (or re-record with supersedes_id). If they genuinely coexist, no action needed."
+const coreConflictNote = "Review these existing memories — if your new memory supersedes or contradicts one, re-record with supersedes_id via the recarto MCP tool record_memory. If they genuinely coexist, no action needed."
 
 func resolveSupersedesIDs(ctx context.Context, a *app.App, in RecordMemoryInput, targetRepo *app.RepoContext, routed bool) ([]string, error) {
 	seenRaw := make(map[string]bool, 1+len(in.SupersedesIDs))
@@ -182,6 +183,13 @@ func validateRecordInput(a *app.App, in RecordMemoryInput) (memory.Kind, error) 
 }
 
 func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+	return AllTools.recordMemory(ctx, a, in)
+}
+
+func (tools Catalogue) recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (RecordMemoryOutput, error) {
+	if memory.Kind(in.Kind) == memory.KindFeedback && tools != AllTools {
+		return RecordMemoryOutput{}, fmt.Errorf("kind %q is not stored in record_memory", in.Kind)
+	}
 	kind, err := validateRecordInput(a, in)
 	if err != nil {
 		return RecordMemoryOutput{}, err
@@ -270,7 +278,11 @@ func recordMemory(ctx context.Context, a *app.App, in RecordMemoryInput) (Record
 		})
 	}
 	if len(out.ConflictCandidates) > 0 {
-		out.Note = conflictNote
+		if tools == CoreTools {
+			out.Note = coreConflictNote
+		} else {
+			out.Note = conflictNote
+		}
 	}
 	return out, nil
 }

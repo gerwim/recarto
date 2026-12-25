@@ -20,6 +20,7 @@ import (
 // not the reverse.
 func Import(ctx context.Context, w io.Writer, args []string) error {
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	fs.SetOutput(w)
 	url := fs.String("url", "", "sync server URL (default: $RECARTO_SYNC_URL)")
 	key := fs.String("key", "", "sync server key (default: $RECARTO_SYNC_KEY)")
 	if helped, err := parseFlags(fs, args); helped || err != nil {

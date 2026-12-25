@@ -64,5 +64,5 @@ func (q Query) dispatch(lead alternatives, capacity int) (Passage, bool) {
 	beg, end := d.Statements[first], d.Statements[last]
 	text := d.Text[beg.Start:end.End]
 	return Passage{Text: text, StartByte: d.StartByte + beg.Start, StartLine: beg.Line,
-		EndLine: beg.Line + strings.Count(text, "\n"), Excerpt: true}, true
+		EndLine: EndLine(beg.Line, text), Excerpt: true}, true
 }

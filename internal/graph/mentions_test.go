@@ -139,3 +139,37 @@ func TestExplicitDefinitionsKeepKindsAndPathsBeforeLimit(t *testing.T) {
 		t.Errorf("unresolved names should use ordinary ranking: %+v, %v", got, err)
 	}
 }
+
+func TestParseTaskSkipsCLIFlagValuesAndNonCodeFilenames(t *testing.T) {
+	for _, query := range []string{
+		"Passing --output=file.txt splits at the equals sign when --output is registered, yet -o=file.txt leaves the token unsplit. Where does argument preprocessing split on equals?",
+		"When invoked with `--config=app.go` or (--target=MyWorker), how does CLI flag parsing validate registered options?",
+		"How does workspace discovery merge settings from package.json, Cargo.toml, config.yaml and notes.txt?",
+		"Why does exporting report.csv or README.md strip trailing blank lines?",
+	} {
+		h := ParseTask(query)
+		if len(h.Names) != 0 || len(h.Files) != 0 || !h.AllowsSuggestions(query) {
+			t.Errorf("ParseTask(%q) = %+v, AllowsSuggestions=%v; want no extracted names/files and suggestions allowed",
+				query, h, h.AllowsSuggestions(query))
+		}
+	}
+
+	// Real qualified identifiers, assignments, method names that share archive/log/json
+	// spellings, and explicit backtick-quoted subjects must remain intact.
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"How does Iterator.zip handle unequal lengths?", "Iterator.zip"},
+		{"Why does mu.lock block during shutdown?", "mu.lock"},
+		{"Where do we wrap console.log or resp.json()?", "console.log"},
+		{"When x=Foo.Bar or x-y=Pool.Drain runs, what resets the cursor?", "Foo.Bar"},
+		{"In the ASP.NET Core validator, how are addresses checked?", "ASP.NET"},
+		{"Make `file.txt` match the fixture table.", "file.txt"},
+	} {
+		h := ParseTask(tc.query)
+		if len(h.Names) == 0 || h.Names[0] != tc.want {
+			t.Errorf("ParseTask(%q).Names = %v, want leading %q", tc.query, h.Names, tc.want)
+		}
+	}
+}

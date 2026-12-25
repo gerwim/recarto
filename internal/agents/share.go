@@ -482,7 +482,7 @@ func sharedBlock(ctx, skip context.Context, a *app.App, now int64, scope string,
 			hasBugs = true
 		}
 	}
-	tools := f.On(features.MemoryTools) && anyServed
+	tools := f.On(features.MemoryTools) && f.On(fullCatalogue) && anyServed
 	framing := sharedFraming(a, f, covered, empty && !hasBugs, codeMap)
 	res := share(sessionBudget(), ws, srcs, framing, resumed, tools)
 	chosen := append(slices.Clone(res.pins), res.lines...)
@@ -571,7 +571,7 @@ func shareSources(ctx, skip context.Context, a *app.App, now int64, resumed bool
 				bugs, _ := c.Engine.RecentBugs(ctx, c.Git.Branch, -1)
 				bugSteps(src, bugs)
 			}
-			changeSteps(src, buildDeltaTier(r.Deltas, r.Total, r.Since, fr.On(features.GraphTools)))
+			changeSteps(src, buildDeltaTier(r.Deltas, r.Total, r.Since, fr.On(features.GraphTools) && fr.On(fullCatalogue)))
 		}
 		srcs[i] = src
 	}

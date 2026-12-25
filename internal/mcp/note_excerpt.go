@@ -12,21 +12,45 @@ func (r taskRequest) noteExcerpt(text string) string {
 	if len(text) <= previewBytes || r.literal != "" {
 		return taskExcerpt(text, r.in.Task)
 	}
-	const width = previewBytes - len(excerptMarker)
+	snippet, ok := r.notePassage(text, previewBytes)
+	if !ok {
+		return taskPreview(text)
+	}
+	return taskPreviewAt(text, snippet)
+}
+
+func recallPassage(text, hint string, width int) string {
+	if len(text) <= width || hint == "" || width < 32 {
+		return text
+	}
+	_, cause, fix := hintFocus(hint)
+	req := taskRequest{in: TaskContextInput{Task: hint}, cause: cause, fix: fix}
+	snippet, ok := req.notePassage(text, width)
+	if !ok {
+		return text
+	}
+	return snippet
+}
+
+func (r taskRequest) notePassage(text string, outerWidth int) (string, bool) {
+	width := outerWidth - len(excerptMarker)
+	if width <= 0 {
+		return text, false
+	}
 	lo, hi := bestTerms(text, r.in.Task, width*2/3)
 	if hi == 0 {
-		return taskPreview(text)
+		return text, false
 	}
 	if answer := r.answerAfter(text, lo, hi); answer != "" {
 		if strings.HasPrefix(strings.ToLower(answer), "rationale:") {
 			if lead := r.paragraphDecisionBeforeRationale(text, len(text)-len(answer), max(hi, len(text)-len(answer)+12)); lead != "" {
-				return taskPreviewAt(text, lead)
+				return lead, true
 			}
 		}
-		return taskPreviewAt(text, r.focusLongAnswer(answer, width))
+		return r.focusLongAnswer(answer, width), true
 	}
 	if lead := r.paragraphDecisionBeforeRationale(text, lo, hi); lead != "" {
-		return taskPreviewAt(text, lead)
+		return lead, true
 	}
 	match := matchingPassage(text, width, lo, hi)
 	if strings.HasPrefix(match, "- ") || strings.HasPrefix(match, "* ") {
@@ -34,7 +58,7 @@ func (r taskRequest) noteExcerpt(text string) string {
 	} else if foundLead.MatchString(match) {
 		match = trimFoundLabelPreamble(match, true)
 	}
-	return taskPreviewAt(text, match)
+	return match, true
 }
 
 // A list's introductory sentence can reverse the meaning of its items.

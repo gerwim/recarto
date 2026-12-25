@@ -28,6 +28,7 @@ type Paths struct {
 	Scope    Scope
 	Dir      string
 	Home     string
+	Core     bool // install the compact 8-tool core MCP server and its matching guidance
 	TaskOnly bool // install the one-tool MCP server and its matching guidance
 }
 
@@ -35,6 +36,9 @@ type Paths struct {
 func (p Paths) ServeArgs() []any {
 	if p.TaskOnly {
 		return []any{"serve", "--task-only"}
+	}
+	if p.Core {
+		return []any{"serve", "--core"}
 	}
 	return []any{"serve"}
 }
@@ -45,6 +49,8 @@ func (p Paths) HookFlags(agent string) []string {
 	flags := []string{"--agent", agent}
 	if p.TaskOnly {
 		flags = append(flags, "--task-only")
+	} else if p.Core {
+		flags = append(flags, "--core")
 	}
 	return flags
 }

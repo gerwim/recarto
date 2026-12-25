@@ -142,3 +142,47 @@ func TestInitTaskOnlyBlockedBeforeWrites(t *testing.T) {
 		t.Errorf("unexpected install: %v %v", files, err)
 	}
 }
+
+func TestInitCoreByScopeAndMutualExclusion(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("RECARTO_CONFIG", filepath.Join(home, "config.toml"))
+
+	if err := Init(io.Discard, root, "recarto", []string{"--agent", "agy", "--core", "--task-only"}); err == nil {
+		t.Fatal("expected error when combining --core and --task-only")
+	}
+
+	args := []string{"--agent", "claude,opencode,agy,copilot", "--scope", "repo", "--core"}
+	var out bytes.Buffer
+	if err := Init(&out, root, "recarto", args); err != nil {
+		t.Fatal(err)
+	}
+	docs, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(docs)
+	for _, want := range []string{"get_task_context", "get_code_snippet", "search_content", "search_graph", "recall_memory", "get_memory", "record_memory", "record_bug"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("core AGENTS.md missing %s:\n%s", want, s)
+		}
+	}
+	for _, banned := range []string{"trace_call_path", "rate_memory", "forget_memory", "get_file_outline", "report_recarto_issue"} {
+		if strings.Contains(s, banned) {
+			t.Errorf("core AGENTS.md still mentions %s:\n%s", banned, s)
+		}
+	}
+	oc, err := agents.ReadJSONObject(filepath.Join(root, "opencode.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCmd := oc["mcp"].(map[string]any)["recarto"].(map[string]any)["command"]
+	if !reflect.DeepEqual(gotCmd, []any{"recarto", "serve", "--core"}) {
+		t.Errorf("opencode command = %v", gotCmd)
+	}
+	plug, err := os.ReadFile(filepath.Join(root, ".opencode", "plugins", "recarto.js"))
+	if err != nil || !strings.Contains(string(plug), "--core") {
+		t.Errorf("opencode plugin missing --core flag: %v", err)
+	}
+}

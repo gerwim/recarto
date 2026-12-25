@@ -83,3 +83,30 @@ func TestIndexReturnsOutputError(t *testing.T) {
 		t.Errorf("index to closed pipe returned %v, want io.ErrClosedPipe", err)
 	}
 }
+
+func TestIndexHelpAndBadFlagsDoNotIndex(t *testing.T) {
+	a := newTestApp(t, "main")
+	wt := t.TempDir()
+	a.Git.Worktree = wt
+	writeRepoFile(t, wt, "a.go", "package p\nfunc A(){}\n")
+
+	var out bytes.Buffer
+	if err := Index(t.Context(), a, &out, []string{"--help"}); err != nil {
+		t.Fatalf("Index --help error: %v", err)
+	}
+	if !bytes.Contains(out.Bytes(), []byte("force")) {
+		t.Errorf("Index --help output = %q, want --force documented", out.String())
+	}
+	for _, bad := range [][]string{{"--bogus"}, {"extra"}} {
+		if err := Index(t.Context(), a, io.Discard, bad); err == nil {
+			t.Errorf("Index(%v) succeeded, want error", bad)
+		}
+	}
+	var files int
+	if err := a.Store.DB.QueryRow(`SELECT COUNT(*) FROM files WHERE worktree=?`, wt).Scan(&files); err != nil {
+		t.Fatal(err)
+	}
+	if files != 0 {
+		t.Fatalf("Index --help / bad flags indexed %d files, want 0", files)
+	}
+}

@@ -232,6 +232,12 @@ const (
 const blockMetric = "session_block"
 
 type taskOnlyHook struct{}
+type coreHook struct{}
+
+// fullCatalogue is an internal synthetic feature flag on by default and turned
+// off under WithCoreHooks / withoutTools so hooks omit non-core tool pointers
+// (rate_memory, search_bugs, get_file_outline, get_graph_delta, report_recarto_issue).
+var fullCatalogue = &features.Feature{}
 
 // WithTaskOnlyHooks marks hooks from a client with only get_task_context.
 // Keep the normal facts and prompt hints, but omit full-catalogue pointers
@@ -240,12 +246,35 @@ func WithTaskOnlyHooks(ctx context.Context) context.Context {
 	return context.WithValue(ctx, taskOnlyHook{}, true)
 }
 
+// WithCoreHooks marks hooks from a client configured with `recarto serve --core`.
+// Keep pointers to core tools while omitting tools outside the core catalogue.
+func WithCoreHooks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, coreHook{}, true)
+}
+
 // toolFeatures limits pointers to tools available to this hook's client.
 func toolFeatures(ctx context.Context, a *app.App) features.Set {
-	if ctx.Value(taskOnlyHook{}) == nil && app.ServerRunning(a.Git.RepoID) {
+	if ctx.Value(taskOnlyHook{}) != nil {
+		return withoutTools(a.Features)
+	}
+	if ctx.Value(coreHook{}) != nil {
+		if app.CoreServerRunning(a.Git.RepoID) {
+			return coreOnlyTools(a.Features)
+		}
+		return withoutTools(a.Features)
+	}
+	if app.ServerRunning(a.Git.RepoID) {
 		return a.Features
 	}
 	return withoutTools(a.Features)
+}
+
+func coreOnlyTools(f features.Set) features.Set {
+	out := features.Set{}
+	maps.Copy(out, f)
+	out[features.IssueReports] = false
+	out[fullCatalogue] = false
+	return out
 }
 
 // withoutTools returns f with the features that point at MCP tools off.
@@ -255,6 +284,7 @@ func withoutTools(f features.Set) features.Set {
 	out[features.MemoryTools] = false
 	out[features.GraphTools] = false
 	out[features.IssueReports] = false
+	out[fullCatalogue] = false
 	return out
 }
 
@@ -488,7 +518,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		wsName = a.Workspace.Name
 	}
 	if resumed {
-		return resumeContext(ctx, skip, a, rc, scope, results, s.header, wsName, wsResults, repoBudget, wsBudget, f.On(features.MemoryTools))
+		return resumeContext(ctx, skip, a, rc, scope, results, s.header, wsName, wsResults, repoBudget, wsBudget, f.On(features.MemoryTools) && f.On(fullCatalogue))
 	}
 	// Orientation map + recent bugs are best-effort tiers; failure omits the tier.
 	var bugs []*memory.Record
@@ -785,8 +815,9 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 	}
 	// A read starting past line 1 asked for a range, whatever the host reported.
 	ranged := ev.ReadRanged || first > 1
+	tf := toolFeatures(ctx, a)
 	if scope != "" && tokens >= int64(largeReadThreshold()) &&
-		a.Features.On(features.LargeReads) && toolFeatures(ctx, a).On(features.GraphTools) {
+		a.Features.On(features.LargeReads) && tf.On(features.GraphTools) {
 		// The Get only skips work once the session's nudge is given; Claim decides.
 		nudged, err := a.Ledger.Get(ctx, scope, "large_read_nudged")
 		if err != nil {
@@ -802,7 +833,11 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 				}
 				if won {
 					_ = a.Ledger.Incr(ctx, "lifetime", "large_reads_nudged", 1)
-					msgs = append(msgs, fmt.Sprintf(largeReadNudge, rel, tokens, len(syms)))
+					tmpl := largeReadNudge
+					if !tf.On(fullCatalogue) {
+						tmpl = coreLargeReadNudge
+					}
+					msgs = append(msgs, fmt.Sprintf(tmpl, rel, tokens, len(syms)))
 				}
 			}
 		}
@@ -818,14 +853,16 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 // target that scope's conversation has not seen yet, marking them seen. It matches
 // stored refs by path, so the file need not exist on disk.
 func anchoredNotes(ctx context.Context, a *app.App, scope string, target *app.RepoContext, rel string) []string {
-	memoryTools := toolFeatures(ctx, a).On(features.MemoryTools)
+	f := toolFeatures(ctx, a)
+	memoryTools := f.On(features.MemoryTools)
+	fullMemoryTools := memoryTools && f.On(fullCatalogue)
 	// Hooks are advisory: if the graph cannot be read, fall back to file-only matching.
 	syms, _ := target.Graph.FileSymbolNames(ctx, target.Git.Worktree, rel)
 	files := []string{rel}
 	caveatsFor := func(recs []*memory.Record) map[string]string {
 		out := make(map[string]string, len(recs))
 		for _, r := range recs {
-			if c := anchoredCaveat(ctx, target.Engine, target.Git.Worktree, r, memoryTools); c != "" {
+			if c := anchoredCaveat(ctx, target.Engine, target.Git.Worktree, r, fullMemoryTools); c != "" {
 				out[r.ID] = c
 			}
 		}
@@ -904,6 +941,10 @@ const shellSearchNudge = "Recarto: next time, search with the recarto MCP tools 
 // cheaper views of an indexed file.
 const largeReadNudge = "Recarto: %s is large (~%d tokens read, %d symbols indexed). " +
 	"For large indexed files, use the recarto MCP tools `get_file_outline` for the structure or `get_code_snippet` to read one symbol, " +
+	"instead of reading the whole file."
+
+const coreLargeReadNudge = "Recarto: %s is large (~%d tokens read, %d symbols indexed). " +
+	"For large indexed files, use the recarto MCP tool `get_code_snippet` to read one symbol, " +
 	"instead of reading the whole file."
 
 // handleShell answers a shell tool call RunHook read as searches and file

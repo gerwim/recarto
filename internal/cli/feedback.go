@@ -17,12 +17,10 @@ import (
 // feedback store directly (no git/app resolution) so it works from anywhere,
 // including outside a git repo.
 func Feedback(ctx context.Context, w io.Writer, args []string) (rerr error) {
-	b, err := feedback.Open(clock.Real{})
-	if err != nil {
+	if len(args) > 0 && isHelpToken(args[0]) {
+		_, err := fmt.Fprintln(w, "usage: recarto feedback [list [--all] | show <id> | resolve <id> [--note \"...\"]]")
 		return err
 	}
-	defer func() { rerr = errors.Join(rerr, b.Close()) }()
-
 	sub := "list"
 	rest := args
 	if len(args) > 0 {
@@ -31,25 +29,59 @@ func Feedback(ctx context.Context, w io.Writer, args []string) (rerr error) {
 	}
 	switch sub {
 	case "list":
-		return feedbackList(ctx, b, w, rest)
+		fs := flag.NewFlagSet("feedback list", flag.ContinueOnError)
+		fs.SetOutput(w)
+		all := fs.Bool("all", false, "include resolved reports")
+		if helped, err := parseFlags(fs, rest); err != nil || helped {
+			return err
+		}
+		b, err := feedback.Open(clock.Real{})
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, b.Close()) }()
+		return feedbackListAll(ctx, b, w, *all)
 	case "show":
+		if len(rest) == 0 {
+			return fmt.Errorf("feedback show: id required")
+		}
+		if isHelpToken(rest[0]) {
+			_, err := fmt.Fprintln(w, "usage: recarto feedback show <id>")
+			return err
+		}
+		b, err := feedback.Open(clock.Real{})
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, b.Close()) }()
 		return feedbackShow(ctx, b, w, rest)
 	case "resolve":
-		return feedbackResolve(ctx, b, w, rest)
+		if len(rest) == 0 {
+			return fmt.Errorf("feedback resolve: id required")
+		}
+		if isHelpToken(rest[0]) {
+			_, err := fmt.Fprintln(w, "usage: recarto feedback resolve <id> [--note \"...\"]")
+			return err
+		}
+		fs := flag.NewFlagSet("feedback resolve", flag.ContinueOnError)
+		fs.SetOutput(w)
+		note := fs.String("note", "", "resolution note")
+		if helped, err := parseFlags(fs, rest[1:]); err != nil || helped {
+			return err
+		}
+		b, err := feedback.Open(clock.Real{})
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, b.Close()) }()
+		return feedbackResolveNote(ctx, b, w, rest[0], *note)
 	default:
 		return fmt.Errorf("feedback: unknown subcommand %q (list|show|resolve)", sub)
 	}
 }
 
-func feedbackList(ctx context.Context, b *feedback.Bundle, w io.Writer, args []string) error {
-	fs := flag.NewFlagSet("feedback list", flag.ContinueOnError)
-	fs.SetOutput(w)
-	all := fs.Bool("all", false, "include resolved reports")
-	if helped, err := parseFlags(fs, args); err != nil || helped {
-		return err
-	}
-
-	recs, err := b.Engine.List(ctx, memory.ListFilter{Kind: memory.KindFeedback, IncludeResolved: *all})
+func feedbackListAll(ctx context.Context, b *feedback.Bundle, w io.Writer, all bool) error {
+	recs, err := b.Engine.List(ctx, memory.ListFilter{Kind: memory.KindFeedback, IncludeResolved: all})
 	if err != nil {
 		return err
 	}
@@ -106,18 +138,8 @@ func feedbackShow(ctx context.Context, b *feedback.Bundle, w io.Writer, args []s
 	return nil
 }
 
-func feedbackResolve(ctx context.Context, b *feedback.Bundle, w io.Writer, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("feedback resolve: id required")
-	}
-	id := args[0]
-	fs := flag.NewFlagSet("feedback resolve", flag.ContinueOnError)
-	fs.SetOutput(w)
-	note := fs.String("note", "", "resolution note")
-	if helped, err := parseFlags(fs, args[1:]); err != nil || helped {
-		return err
-	}
-	ok, err := b.Engine.ResolveFeedback(ctx, id, *note)
+func feedbackResolveNote(ctx context.Context, b *feedback.Bundle, w io.Writer, id, note string) error {
+	ok, err := b.Engine.ResolveFeedback(ctx, id, note)
 	if err != nil {
 		return err
 	}

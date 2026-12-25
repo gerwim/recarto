@@ -57,11 +57,13 @@ memory recall also uses
 (about 22 MiB, Apache-2.0) to rerank up to 24 candidates per store.
 Both models ship in the binary. Searches need no service, API key or download.
 
-The first question about a note takes longer because Recarto computes
-and saves a contextual vector in SQLite. MiniLM reads the title and the
-start of the body, up to 128 WordPiece tokens including the two boundary
-markers. BM25 and reference matching still cover the whole note. Session
-start and lexical hooks skip the extra pass.
+Recarto computes and saves contextual MiniLM vectors in SQLite when a note
+is recorded (or on the first question about an imported note). Short notes
+use one 128-token WordPiece window over the title and start of the body;
+longer notes store up to six overlapping title-prefixed windows so details
+later in the body are covered without extra query-time transformer passes.
+BM25 and reference matching still cover the whole note. Session start and
+lexical hooks skip the extra pass.
 
 - Set `RECARTO_SEMANTIC=fast` to use only the lightweight model.
 - Set `RECARTO_SEMANTIC=0` to disable local embeddings.
@@ -74,7 +76,7 @@ shortlist. It scores contenders, text matches and any remaining notes using
 the original vectors. The revision check and reads share a SQLite snapshot
 so edits from other processes invalidate the cache. Restarting a server
 reuses embeddings saved in SQLite. Query vectors live for one request.
-Code search separately caches up to 256 encoded symbol descriptions.
+Code search separately caches up to 2,048 encoded symbol descriptions.
 
 ## Install
 
@@ -255,7 +257,7 @@ whether to install at **repo** scope (this project) or **user** scope (global).
 Flags:
 
 ```
-recarto init [--agent claude,opencode,copilot,agy] [--scope user|repo] [--task-only]
+recarto init [--agent claude,opencode,copilot,agy] [--scope user|repo] [--core | --task-only]
 ```
 
 What each agent gets:
@@ -289,7 +291,8 @@ native `mcp.servers` map — then it goes there. Auto-detection also finds OpenC
 For **Antigravity CLI (`agy`)**, `recarto init` marks the enabled subset of
 `get_task_context`, `search_graph`, `search_content`, `get_code_snippet`,
 `recall_memory`, `record_memory` and `record_bug` as eager. Other tools load on
-demand. With `--task-only` only `get_task_context` is eager.
+demand. With `--core` the eight core tools (`get_memory` included) are eager and
+no extra tools are registered; with `--task-only` only `get_task_context` is eager.
 `--agent antigravity` aliases `agy`. User installs write
 `~/.gemini/AGENTS.md` and leave `~/.gemini/GEMINI.md` untouched. The CLI has no
 hook for `/compact`, `/clear` or `-r` resume. Its Stop hook has no human-only
@@ -336,35 +339,42 @@ recarto compact           prune/decay memory + drop the graph of dead and unused
 recarto warm              index this worktree and the served repos, drop dead and unused worktrees' graphs (session start runs it in the background)
 recarto repair            rebuild a corrupt store, salvaging memories (--path <store.db>)
 recarto serve             run the MCP server over stdio (used by the agents)
+recarto serve --core      offer the 8 core code and memory tools to cut schema tokens
 recarto serve --task-only offer just get_task_context for clients with native file tools
 ```
 
 ### A smaller MCP tool list
 
-For a client that already knows how to read and search files, install a
-smaller catalogue and restart the client. For example, to configure three
-clients in this checkout, run
+Recarto offers two reduced MCP tool catalogues alongside the full default:
+
+- **`--core` (8 tools — recommended for clients that load every tool schema up front, such as OpenCode and Copilot CLI):** keeps code navigation and read/write memory (`get_task_context`, `get_code_snippet`, `search_content`, `search_graph`, `recall_memory`, `get_memory`, `record_memory`, `record_bug`) while cutting MCP input-schema tokens by ~57% (`4,028 → 1,743` `o200k_base` tokens; `10,032 → 4,365` wire tokens). Requires `graph-tools` or `memory-tools` (recording requires `memory-write`, as usual).
+- **`--task-only` (1 tool — read-only):** exposes only `get_task_context` for clients that rely on native file tools and do not need to record or inspect memories through MCP. Requires `graph-tools`.
+
+For example, to install the 8-tool core catalogue across your clients in this checkout, run:
+
+```sh
+recarto init --agent claude,opencode,copilot,agy --scope repo --core
+```
+
+Or for the single-tool read-only profile:
 
 ```sh
 recarto init --agent claude,opencode,agy --scope repo --task-only
 ```
 
-This registers `recarto serve --task-only` and shortens the managed
-instructions. Use the same option for clients sharing a repository's
-`AGENTS.md`. Repeat it when re-running `init`. To restore the regular
-catalogue, run the same `init` command without `--task-only` and restart
-the clients.
+`recarto init` writes the matching `recarto serve` flag (`--core` or `--task-only`),
+pass-through hook flags (so hooks never point at unregistered tools) and shortened
+managed instructions. Use the same option for clients sharing a repository's
+`AGENTS.md`, and repeat it when re-running `init`. To restore the full catalogue,
+run the same `init` command without `--core` or `--task-only` and restart the clients.
 
-The only available tool is `get_task_context`. Pass the original question as `task` with
-`evidence="auto_v1"`. Use the returned file and line to check any gap.
-This keeps the same task inputs, response budget, repository scope and
-enabled memory lookups. The client cannot record or rate memories through
-this server. Existing indexing, sync and hook settings still apply.
-
-The option requires `graph-tools`. The regular command remains the default.
-In local trials with Qwen,
-one tool reduced prompt size but sometimes lost correct answers.
-Check that your agent uses the tool and can fill gaps with native file reads.
+With `--task-only`, pass the original question as `task` with `evidence="auto_v1"`
+to `get_task_context` and use the returned file and line to check any gap. Existing
+indexing, sync and hook settings still apply in both profiles. In
+local trials with Qwen,
+one tool reduced prompt size but sometimes lost correct answers, whereas live trials
+with `--core` cut end-to-end tokens per solve by 32–38% while matching or exceeding
+full-catalogue solve rates.
 
 ## Finding code by intent
 

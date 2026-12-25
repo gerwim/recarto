@@ -1,8 +1,6 @@
 package retrieval
 
 import (
-	"strings"
-
 	"github.com/gerwim/recarto/internal/graph"
 )
 
@@ -116,7 +114,7 @@ func focusStatements(d graph.SourceDefinition, shown Passage, at int, supported 
 	}
 	text := d.Text[start:end]
 	return Passage{Index: shown.Index, StartByte: d.StartByte + start,
-		StartLine: stmts[first].Line, EndLine: stmts[first].Line + strings.Count(text, "\n"),
+		StartLine: stmts[first].Line, EndLine: EndLine(stmts[first].Line, text),
 		Text: text, Excerpt: true}
 }
 

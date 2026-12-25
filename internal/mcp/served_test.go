@@ -110,7 +110,7 @@ func TestAppendInTurn(t *testing.T) {
 			t.Errorf("limit %d got %v want %v", limit, got, expected)
 		}
 	}
-	if got := appendInTurn(nil, nil, 5); len(got) != 0 {
+	if got := appendInTurn[GraphSymbol](nil, nil, 5); len(got) != 0 {
 		t.Fatalf("appendInTurn(nil,nil,5) = %v, want no entries", got)
 	}
 }
@@ -580,5 +580,64 @@ func TestDefinitionQuestionsAcrossReposKeepTheBestScope(t *testing.T) {
 		if err != nil || len(task.Symbols) != 1 || task.Symbols[0].Repo != tc.repo || task.Symbols[0].Snippet == "" {
 			t.Errorf("%s: task %+v, %v", tc.query, task, err)
 		}
+	}
+}
+
+func TestServedGraphToolsInterleaveReposAndPrioritizeResolvedImplementations(t *testing.T) {
+	base := t.TempDir()
+	folder := filepath.Join(base, "_scratch")
+	alpha := filepath.Join(base, "alpha")
+	beta := filepath.Join(base, "beta")
+	gitRepoWith(t, alpha, map[string]string{
+		"jobs.ts": `// unresolved external base name in alpha
+@Worker
+export class AlphaExternalA implements ExternalRunner { run(): void {} }
+@Worker
+export class AlphaExternalB implements ExternalRunner { run(): void {} }
+@Worker
+export class AlphaExternalC implements ExternalRunner { run(): void {} }
+`,
+	})
+	gitRepoWith(t, beta, map[string]string{
+		"runner.ts": `export interface ExternalRunner { run(): void; }
+@Worker
+export class BetaRealA implements ExternalRunner { run(): void {} }
+@Worker
+export class BetaRealB implements ExternalRunner { run(): void {} }
+`,
+	})
+	a := codelessApp(t, folder, nil, alpha, beta)
+	for _, rc := range a.Repos {
+		indexRepo(t, rc)
+	}
+
+	// query_graph interleaves round-robin across served repos rather than listing all of alpha first.
+	qg, err := queryGraph(t.Context(), a, QueryGraphInput{Kind: "class", Limit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qg.Nodes) != 4 || !qg.Truncated || qg.Nodes[0].Repo != "alpha" || qg.Nodes[1].Repo != "beta" || qg.Nodes[2].Repo != "alpha" || qg.Nodes[3].Repo != "beta" {
+		t.Fatalf("query_graph did not interleave repos round-robin: %+v", qg)
+	}
+
+	// find_annotated interleaves round-robin across served repos.
+	fa, err := findAnnotated(t.Context(), a, FindAnnotatedInput{Attribute: "Worker", Limit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fa.Results) != 4 || !fa.Truncated || fa.Results[0].Repo != "alpha" || fa.Results[1].Repo != "beta" || fa.Results[2].Repo != "alpha" || fa.Results[3].Repo != "beta" {
+		t.Fatalf("find_annotated did not interleave repos round-robin: %+v", fa)
+	}
+
+	// find_implementations ranks beta's resolved implementations ahead of alpha's unresolved NameOnly matches.
+	fi, err := findImplementations(t.Context(), a, FindImplementationsInput{Symbol: "ExternalRunner", Limit: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fi.Results) != 3 || !fi.Truncated {
+		t.Fatalf("find_implementations count/truncated = %+v", fi)
+	}
+	if fi.Results[0].Repo != "beta" || fi.Results[0].Match == "name" || fi.Results[1].Repo != "beta" || fi.Results[1].Match == "name" || fi.Results[2].Repo != "alpha" || fi.Results[2].Match != "name" {
+		t.Fatalf("find_implementations did not prioritize resolved beta edges before alpha name-only matches: %+v", fi.Results)
 	}
 }

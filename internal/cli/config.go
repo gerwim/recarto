@@ -36,6 +36,10 @@ func hintInit(out io.Writer, path string, change func() error) error {
 // Config is `recarto config`: the interactive feature list on a terminal,
 // else the plain list. list, enable, disable and path work anywhere.
 func Config(out io.Writer, args []string) error {
+	if len(args) > 0 && (isHelpToken(args[0]) || containsHelpToken(args[1:])) {
+		_, err := fmt.Fprintln(out, "usage: recarto config [list | path | enable <feature>... | disable <feature>...]")
+		return err
+	}
 	path, err := features.Path()
 	if err != nil {
 		return err

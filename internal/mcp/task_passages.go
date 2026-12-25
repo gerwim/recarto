@@ -15,7 +15,7 @@ import (
 const sourceOversize = "Source exceeds budget. Use ref with get_code_snippet."
 
 func (tools Catalogue) oversizeNote() string {
-	return tools.hint(sourceOversize, "Source exceeds budget. Read the listed file and line.")
+	return tools.coreHint(sourceOversize, "Source exceeds budget. Read the listed file and line.")
 }
 
 type passagePolicy struct {

@@ -28,6 +28,13 @@ func MarkServing(repoID string) (release func(), err error) {
 	return takeServerSlot(repoID, "")
 }
 
+// MarkCoreServing counts a compact core-catalogue server separately. Hooks for
+// clients configured with --core see it, while full-catalogue hooks do not
+// advertise non-core tools on its behalf.
+func MarkCoreServing(repoID string) (release func(), err error) {
+	return takeServerSlot(repoID, "-core")
+}
+
 // MarkTaskServing counts a single-tool server separately. It shares the
 // store, but hooks must never advertise the full catalogue on its behalf.
 func MarkTaskServing(repoID string) (release func(), err error) {
@@ -64,6 +71,13 @@ func ServerRunning(repoID string) bool {
 	return err == nil && heldSlots(dir, 1) != 0
 }
 
+// CoreServerRunning reports whether a full or --core Recarto MCP server marks
+// repoID on this machine.
+func CoreServerRunning(repoID string) bool {
+	dir, err := serveSlots(repoID)
+	return err == nil && (heldSlots(dir, 1) != 0 || heldSlots(dir+"-core", 1) != 0)
+}
+
 // SharedStore is a performance hint for queries that could be repeated if
 // another server updates its counters. Slot checks are not a freshness test.
 func SharedStore(repoID string) bool {
@@ -72,7 +86,10 @@ func SharedStore(repoID string) bool {
 		return true
 	}
 	n := heldSlots(dir, 2)
-	return n == 2 || n+heldSlots(dir+"-task", 2-n) >= 2
+	if n < 2 {
+		n += heldSlots(dir+"-core", 2-n)
+	}
+	return n >= 2 || n+heldSlots(dir+"-task", 2-n) >= 2
 }
 
 func heldSlots(dir string, limit int) int {

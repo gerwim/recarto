@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/gerwim/recarto/internal/app"
@@ -101,7 +100,7 @@ func (v *passageView) support(ctx context.Context, a *app.App, out *TaskContextO
 		return chosen
 	}
 	d := calls.sources[i].Definition
-	body := retrieval.Passage{Text: d.Text, StartByte: d.StartByte, StartLine: d.StartLine, EndLine: d.StartLine + strings.Count(d.Text, "\n")}
+	body := retrieval.Passage{Text: d.Text, StartByte: d.StartByte, StartLine: d.StartLine, EndLine: retrieval.EndLine(d.StartLine, d.Text)}
 	plan := *out
 	plan.Calls = []TaskCall{passageCall(v.symbols[shown.Index], row[0], site)}
 	if v.cost(shown)+passageCost(passageRow(row[0], match.hit, body)) > plan.passageCapacity(budget) {

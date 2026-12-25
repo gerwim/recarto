@@ -14,11 +14,11 @@ import (
 func (r taskRequest) literalContext(ctx context.Context, a *app.App, repos []repoState, out TaskContextOutput, budget int) (TaskContextOutput, error) {
 	var hint string
 	if len(repos) != 1 {
-		hint = r.tools.hint("Select a repo or use search_content for all repositories.", "Select a repo or search the files.")
+		hint = r.tools.coreHint("Select a repo or use search_content for all repositories.", "Select a repo or search the files.")
 		out.Truncated = true
 	} else if repos[0].fresh.State != graph.Fresh {
 		out.Truncated = true
-		hint = r.tools.hint("Index incomplete. Try search_content.", "Index incomplete. Search the files.")
+		hint = r.tools.coreHint("Index incomplete. Try search_content.", "Index incomplete. Search the files.")
 	} else {
 		repo := repos[0]
 		scan, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
@@ -45,9 +45,9 @@ func (r taskRequest) literalContext(ctx context.Context, a *app.App, repos []rep
 		}
 		switch {
 		case out.Truncated:
-			hint = r.tools.hint("Partial result. Use search_content for a wider search.", "Partial result. Search the files.")
+			hint = r.tools.coreHint("Partial result. Use search_content for a wider search.", "Partial result. Search the files.")
 		case len(out.Matches) == 0:
-			hint = r.tools.hint("No exact line in indexed scope. Try search_content.", "No exact line in indexed scope. Search the files.")
+			hint = r.tools.coreHint("No exact line in indexed scope. Try search_content.", "No exact line in indexed scope. Search the files.")
 		}
 	}
 	if hint != "" && !appendWithin(&out.Notes, hint, &out, &out.BudgetUsed, budget) {

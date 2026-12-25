@@ -38,6 +38,7 @@ const importHTTPTimeout = 5 * time.Minute
 // portable memory/tombstone tables, exactly like the ordinary sync wire.
 func Export(ctx context.Context, w io.Writer, args []string) error {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	fs.SetOutput(w)
 	out := fs.String("out", "", "output file (default: recarto-export-<date>.ndjson.gz; \"-\" for stdout)")
 	repoOnly := fs.Bool("repo", false, "restrict the export to the current directory's repo only")
 	push := fs.Bool("push", false, "upload the archive to the sync server after writing it")

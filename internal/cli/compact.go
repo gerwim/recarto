@@ -14,23 +14,49 @@ import (
 	"github.com/gerwim/recarto/internal/memory"
 )
 
-// Compact runs a compaction/decay pass over this repo's memory store.
-func Compact(ctx context.Context, a *app.App, w io.Writer, args []string) (rerr error) {
+type compactFlags struct {
+	force    bool
+	dry      bool
+	budget   int
+	vacuum   bool
+	clusters bool
+	minSim   float64
+}
+
+func parseCompactFlags(w io.Writer, args []string) (cf compactFlags, helped bool, err error) {
 	fs := flag.NewFlagSet("compact", flag.ContinueOnError)
+	fs.SetOutput(w)
 	force := fs.Bool("force", false, "ignore the once-per-interval gate")
 	dry := fs.Bool("dry-run", false, "report planned changes without writing")
 	budget := fs.Int("budget-tokens", 0, "live-set token budget (0 = default)")
 	vacuum := fs.Bool("vacuum", false, "after compaction, optimize the FTS indexes, then VACUUM the store so freed pages return to the OS (rewrites the file; needs comparable free disk)")
 	clusters := fs.Bool("clusters", false, "report merge-candidate clusters without modifying the store")
 	minSim := fs.Float64("min-sim", memory.DefaultClusterMinSim, "minimum cosine similarity for semantic clustering in (0, 1]")
-	if helped, err := parseFlags(fs, args); helped || err != nil {
-		return err
+	helped, err = parseFlags(fs, args)
+	if helped || err != nil {
+		return compactFlags{}, helped, err
 	}
 	if math.IsNaN(*minSim) || math.IsInf(*minSim, 0) || *minSim <= 0 || *minSim > 1 {
-		return fmt.Errorf("compact: --min-sim must be in (0, 1] (got %v)", *minSim)
+		return compactFlags{}, false, fmt.Errorf("compact: --min-sim must be in (0, 1] (got %v)", *minSim)
 	}
-	if *clusters {
-		return compactClusters(ctx, a, w, *minSim)
+	return compactFlags{
+		force:    *force,
+		dry:      *dry,
+		budget:   *budget,
+		vacuum:   *vacuum,
+		clusters: *clusters,
+		minSim:   *minSim,
+	}, false, nil
+}
+
+// Compact runs a compaction/decay pass over this repo's memory store.
+func Compact(ctx context.Context, a *app.App, w io.Writer, args []string) (rerr error) {
+	cf, helped, err := parseCompactFlags(w, args)
+	if helped || err != nil {
+		return err
+	}
+	if cf.clusters {
+		return compactClusters(ctx, a, w, cf.minSim)
 	}
 
 	// Graph-side GC runs regardless of the memory gate: a deleted or unused git
@@ -42,7 +68,7 @@ func Compact(ctx context.Context, a *app.App, w io.Writer, args []string) (rerr 
 	if err != nil {
 		return err
 	}
-	if *dry {
+	if cf.dry {
 		if len(wts.Dead) > 0 {
 			if _, err := fmt.Fprintf(w, "[dry-run] would prune %d dead worktree(s): %v\n", len(wts.Dead), wts.Dead); err != nil {
 				return err
@@ -70,14 +96,14 @@ func Compact(ctx context.Context, a *app.App, w io.Writer, args []string) (rerr 
 		}
 	}
 	rep, memErr := a.Engine.Compact(ctx, memory.CompactOptions{
-		Force: *force, DryRun: *dry, BudgetTokens: *budget, SyncEnabled: a.Sync != nil,
+		Force: cf.force, DryRun: cf.dry, BudgetTokens: cf.budget, SyncEnabled: a.Sync != nil,
 	})
 	if memErr == nil {
-		if err := writeCompactReport(w, rep, *dry); err != nil {
+		if err := writeCompactReport(w, rep, cf.dry); err != nil {
 			return err
 		}
 	}
-	if *vacuum && !*dry {
+	if cf.vacuum && !cf.dry {
 		// Run last so pages freed by the prune and memory pass are returned too.
 		// The prune alone can free most of the store, so reclaim even when the
 		// memory pass is skipped or fails.

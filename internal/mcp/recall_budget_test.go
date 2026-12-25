@@ -174,3 +174,69 @@ func TestTaskAndRecallShowMatchingPassage(t *testing.T) {
 		t.Fatal("reading excerpts changed the stored memory")
 	}
 }
+
+func TestRecallPinnedGuardrailReservesBudgetForLongTaskExcerptsAndFiltersMissingDetails(t *testing.T) {
+	t.Setenv("RECARTO_RECALL_FLOOR", "1")
+	t.Setenv("RECARTO_SEMANTIC", "1")
+	a := newTestApp(t, "main")
+	ctx := t.Context()
+
+	// 1. A large unmatched pinned do_not_repeat guardrail must not starve a long
+	// task-matching engineering note at a 550-token budget, and fitMemory should
+	// surface the labelled Fix answer after a symptom match.
+	pinBody := "Never combine deferred foreign keys with dropped secondary indexes. " + strings.Repeat("Guardrail detail sentence about bulk table writes. ", 30)
+	if _, err := recordMemory(ctx, a, RecordMemoryInput{
+		Kind: "do_not_repeat", Title: "Bulk FK guardrail", Body: pinBody, Pinned: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const remedy = "Fix: read PRAGMA user_version first before acquiring BEGIN IMMEDIATE so concurrent readers stay lock-free."
+	longNote := "Two processes writing the SQLite cache at once threw database is locked errors during startup. " +
+		strings.Repeat("Background trace line from concurrent worker processes opening the store. ", 4) + "\n\n" + remedy +
+		"\n\n" + strings.Repeat("Additional verification notes from concurrent stress runs on Linux. ", 15)
+	target, err := recordMemory(ctx, a, RecordMemoryInput{
+		Kind: "learning", Title: "Concurrent SQLite startup lock", Body: longNote,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := recallMemory(ctx, a, RecallMemoryInput{
+		TaskHint:    "two processes writing the SQLite cache at once throws a lock error",
+		TokenBudget: 550,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBudget(t, got, got.BudgetUsed, 550)
+	if got.Count < 2 || got.Memories[0].Kind != "do_not_repeat" || got.Memories[1].ID != target.ID {
+		t.Fatalf("expected clipped pin followed by excerpted task match, got %+v", got.Memories)
+	}
+	if !got.Memories[1].BodyTruncated || !strings.Contains(got.Memories[1].Body, "read PRAGMA user_version first") {
+		t.Fatalf("expected labelled Fix excerpt on overflowing second memory, got %q", got.Memories[1].Body)
+	}
+
+	// 2. Plain-question recall_memory filters short notes missing the requested
+	// quantity/qualifier while retaining supported questions on the same note.
+	b := newTestApp(t, "main")
+	cookie, err := recordMemory(ctx, b, RecordMemoryInput{
+		Kind:  "decision",
+		Title: "Django cookie sessions",
+		Body:  "The signed session store calls signing.loads on the key with the configured serializer. Its maximum age comes from get_session_cookie_age.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup, err := recallMemory(ctx, b, RecallMemoryInput{
+		TaskHint: "What limits the age of a session when we read it back from a signed cookie?",
+	})
+	if err != nil || sup.Count != 1 || sup.Memories[0].ID != cookie.ID {
+		t.Fatalf("supported question missed note: %+v %v", sup, err)
+	}
+	unrec, err := recallMemory(ctx, b, RecallMemoryInput{
+		TaskHint: "How often is the cookie signing key rotated?",
+	})
+	if err != nil || unrec.Count != 0 {
+		t.Fatalf("unrecorded quantity detail should be withheld, got %+v %v", unrec, err)
+	}
+}

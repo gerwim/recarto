@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -14,6 +15,19 @@ import (
 	"github.com/gerwim/recarto/internal/memory"
 	"github.com/gerwim/recarto/internal/store"
 )
+
+func parseStatusFlags(w io.Writer, args []string) (helped bool, err error) {
+	fs := flag.NewFlagSet("recarto status", flag.ContinueOnError)
+	fs.SetOutput(w)
+	helped, err = parseFlags(fs, args)
+	if helped || err != nil {
+		return helped, err
+	}
+	if fs.NArg() != 0 {
+		return false, fmt.Errorf("usage: recarto status")
+	}
+	return false, nil
+}
 
 // Status renders a single database snapshot. Release the reader before
 // writing to a pipe or terminal that may block indefinitely.
