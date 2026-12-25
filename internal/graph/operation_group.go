@@ -97,7 +97,7 @@ func (e *Engine) compareOperations(ctx context.Context, r *conceptRanker, ranked
 	if model == nil {
 		return ranked, nil
 	}
-	query, docs := e.descriptions.encode(ctx, model, strings.Join(r.query.words, " "), window, operationDocument)
+	query, docs := r.encodeWords(ctx, &e.descriptions, model, window, operationDocument)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

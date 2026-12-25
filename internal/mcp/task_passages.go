@@ -98,7 +98,23 @@ func (plan passagePlan) assemble(ctx context.Context, a *app.App, out TaskContex
 	}
 	out.Truncated = out.Truncated || pool.partial || partial
 	view := passageView{pool: pool, symbols: symbols, query: query, policy: policy}
-	chosen := policy.selectPassages(query, pool.sources, out.passageCapacity(budget), view.cost)
+	selectCap := out.passageCapacity(budget)
+	keepAllLocations := policy.adaptive && matches[0].source == rankedTask && !plan.leadNeedsPrimarySource(matches[0]) && rankedWhereQuestion.MatchString(plan.code)
+	if keepAllLocations && len(symbols) > 1 {
+		reserve := 0
+		for i := 1; i < min(taskSymbolLimit, len(symbols)); i++ {
+			reserve += passageCost(symbols[i])
+		}
+		if selectCap > reserve {
+			selectCap -= reserve
+		} else {
+			selectCap = 0
+		}
+	}
+	chosen := policy.selectPassages(query, pool.sources, selectCap, view.cost)
+	if keepAllLocations && len(chosen) == 0 {
+		return plan.assembleLocations(ctx, a, out, matches, true)
+	}
 	location := query.Companion(pool.sources, chosen)
 	planned := len(chosen)
 	scope := pool.memorySubjects(matches, chosen)

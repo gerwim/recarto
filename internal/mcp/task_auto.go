@@ -15,6 +15,10 @@ import (
 // when the caller supplied the name of the operation.
 var sourceQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:how|what|when|why|which|can|will|would|do|does|did|is|are|should|explain|walk me through)\b`)
 
+func (r taskRequest) leadNeedsPrimarySource(lead taskMatch) bool {
+	return lead.hit.BehaviorMatch() || r.history || sourceQuestion.MatchString(r.code) || sourceCommand.MatchString(r.code)
+}
+
 func (r taskRequest) needsSource(lead taskMatch) bool {
 	if r.in.Overview || lead.source == fileOutline {
 		return false
@@ -37,6 +41,9 @@ func (r taskRequest) needsSource(lead taskMatch) bool {
 	if lead.hit.BehaviorMatch() || r.history || sourceQuestion.MatchString(r.code) || sourceCommand.MatchString(r.code) {
 		return true
 	}
+	if lead.source == rankedTask && r.clues.Direction == "" && !r.clues.WantsTests && !r.clues.TypeQuestion() && rankedWhereQuestion.MatchString(r.code) {
+		return true
+	}
 	// Questions can start with a qualifier ("In Check(), what ...?").
 	return strings.Contains(r.code, "?") && !locationQuestion.MatchString(r.code)
 }
@@ -45,6 +52,7 @@ var editCommand = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:change|upd
 var sourceCommand = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:show|print|give|read)(?: me)? (?:the )?(?:source|code|implementation|body|definition)\b`)
 var locationQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:where|who|locate|find|list)\b`)
 var destinationQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `where (?:does|do|will|would)\b.*\b(?:when|if|and (?:what|how))\b`)
+var rankedWhereQuestion = regexp.MustCompile("(?i)(?:" + terms.RequestLead + `|[.?!\n,:]\s+)where (?:does|do|did|is|are|can|will|would|should)\b`)
 
 // Ranked alternatives are navigation aids. Only a call in the
 // delivered source can turn one of them into a connected step.
@@ -74,29 +82,32 @@ func (v passageView) addAlternatives(ctx context.Context, out *TaskContextOutput
 		visible[i] = true
 		return true
 	}
+	type pendingCall struct {
+		target int
+		site   retrieval.Call
+	}
+	var calls []pendingCall
 	if len(chosen) > 0 && chosen[0].Index == 0 {
 		for i, c := range v.pool.sources {
-			if visible[i] || len(out.Calls) >= 2 || c.Definition.Text == "" {
+			if visible[i] || len(out.Calls)+len(calls) >= 2 || c.Definition.Text == "" {
 				continue
 			}
 			site, ok := c.CallFrom(chosen[0])
 			if !ok || !add(i) {
 				continue
 			}
-			out.addPassageCall(v.symbols[0], v.symbols[i], site, budget)
+			calls = append(calls, pendingCall{target: i, site: site})
 		}
 	}
-	// A complementary pair with a verified link already establishes a
-	// process. In other cases the remaining ranked locations can guide
-	// the next read. Never introduce a test for a hidden definition.
-	n := len(v.pool.matches)
-	if len(chosen) > 1 && len(out.Calls) > 0 {
-		n = processPrefix(v.pool.matches)
-	}
-	for i := range n {
+	// Include the remaining ranked locations within the budget before
+	// optional call-edge annotations so navigation alternatives fit.
+	for i := range len(v.pool.matches) {
 		if !add(i) {
 			break
 		}
+	}
+	for _, c := range calls {
+		out.addPassageCall(v.symbols[0], v.symbols[c.target], c.site, budget)
 	}
 	if clues.ExcludeTests || len(shown) < 2 || !shown[0].hit.BehaviorMatch() || len(chosen) > 1 || out.BudgetUsed >= budget {
 		return

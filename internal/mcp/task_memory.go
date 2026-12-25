@@ -40,9 +40,13 @@ func (request taskRequest) taskMemories(ctx context.Context, a *app.App, rs []re
 	ranked, partial, err := rankedIn(ctx, a, repos, func(rc *app.RepoContext) memory.RecallQuery {
 		// A graph hit can identify a stored reference. Adding its terms
 		// to the actual question can also make unrelated notes look relevant.
+		// Score the full contextual shortlist before focusTaskMemories
+		// drops weak unanchored matches; dangling-ref demotion can rank a
+		// strong stale-anchor note behind several marginal unanchored hits.
+		const taskCandidateLimit = 24
 		q := memory.RecallQuery{
 			TaskHint: in.Task, Files: slices.Clone(clues.Files), Symbols: slices.Clone(clues.Names),
-			Limit: taskMemoryLimit + 1, NoRefExpansion: true,
+			Limit: taskCandidateLimit, NoRefExpansion: true,
 		}
 		if in.Evidence != "" || len(clues.Files) > 0 || len(matches) > 0 || clues.ExcludeTests {
 			q.Accept = taskRefFilter(rc, matches, clues)

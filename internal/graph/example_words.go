@@ -19,7 +19,7 @@ var sampleValue = regexp.MustCompile(
 // drives contextual ranking and scope checks. No change to the caller's
 // question, exact-name lookup, snippets or memory retrieval.
 func (q conceptQuery) withoutSamples() (conceptQuery, bool) {
-	if !q.openQuestion() || q.explain || len(q.hints.Names) > 0 || strings.Contains(q.text, "`") || !strings.HasSuffix(q.text, "?") {
+	if !q.openQuestion() || q.explain || len(q.hints.Names) > 0 && !q.hints.topicName || strings.Contains(q.text, "`") || !strings.HasSuffix(q.text, "?") {
 		return conceptQuery{}, false
 	}
 	text := sampleValue.ReplaceAllString(q.text, " ")

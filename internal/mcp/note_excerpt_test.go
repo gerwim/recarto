@@ -103,3 +103,29 @@ func TestNoteExcerptListHeading(t *testing.T) {
 		}
 	}
 }
+
+func TestNoteExcerptPluralsAbbreviationsAndTestFooters(t *testing.T) {
+	padding := strings.Repeat("General background on system behavior. ", 8)
+
+	// Plural & abbreviation matching: "configuration and documentation" matches "config and docs".
+	bodyAbbrev := padding + "The loader now reads config and docs from the workspace root. " + padding +
+		"Tests: TestSearchConfigAndDocumentationLoader."
+	got := planTask(TaskContextInput{Task: "loader ignores configuration and documentation"}, true).noteExcerpt(bodyAbbrev)
+	if !strings.Contains(got, "reads config and docs") || strings.Contains(got, "TestSearchConfig") {
+		t.Fatalf("expected prose config/docs match ahead of Test* footer, got %q", got)
+	}
+
+	// Asking explicitly about tests keeps Test* identifier priority.
+	gotTest := planTask(TaskContextInput{Task: "test for configuration and documentation loader"}, true).noteExcerpt(bodyAbbrev)
+	if !strings.Contains(gotTest, "TestSearchConfigAndDocumentationLoader") {
+		t.Fatalf("expected explicit test query to surface Test* identifier, got %q", gotTest)
+	}
+
+	// Prose "Root cause found..." label without colon after symptom match.
+	bodyCause := "Indexing call sites is slow on large repositories. " + padding +
+		"\n\nRoot cause found during profiling: receiver bindings were recomputed twice."
+	gotCause := planTask(TaskContextInput{Task: "indexing call sites is slow"}, true).noteExcerpt(bodyCause)
+	if !strings.HasPrefix(gotCause, excerptMarker+"Root cause found during profiling:") {
+		t.Fatalf("expected Root cause found transition, got %q", gotCause)
+	}
+}

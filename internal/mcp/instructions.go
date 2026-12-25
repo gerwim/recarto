@@ -28,9 +28,9 @@ func (tools Catalogue) serverInstructions(f features.Set) string {
 	if !f.On(features.MemoryTools) && !f.On(features.GraphTools) && !f.On(features.IssueReports) {
 		return ""
 	}
-	b.WriteString("Use the `recarto` MCP server when needed.")
+	b.WriteString("Use the `recarto` MCP server.")
 	if f.On(features.GraphTools) {
-		b.WriteString(" Pass the original question to `get_task_context` with `evidence=\"auto_v1\"`. Use `overview=true` for maps. Fill gaps via `search_graph` or `get_code_snippet`.")
+		b.WriteString(" First pass the original question to `get_task_context` with `evidence=\"auto_v1\"`. Use `overview=true` for maps; fill gaps via `search_graph` or `get_code_snippet`.")
 	}
 	if f.On(features.MemoryTools) {
 		b.WriteString(" Use `recall_memory` for history, `record_memory` for lessons, `rate_memory` for corrections.")

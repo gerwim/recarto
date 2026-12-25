@@ -3,7 +3,6 @@ package graph
 import (
 	"context"
 	"slices"
-	"strings"
 
 	"github.com/gerwim/recarto/internal/embedding/minilm"
 	"github.com/gerwim/recarto/internal/parse"
@@ -50,7 +49,7 @@ func (e *Engine) reviewNeighbors(ctx context.Context, checkout *sourceCheckout, 
 	for i, op := range contenders {
 		shortlist[i] = &op.conceptHit
 	}
-	query, docs := e.descriptions.encode(ctx, model, strings.Join(r.query.words, " "), shortlist, semanticDescription)
+	query, docs := r.encodeWords(ctx, &e.descriptions, model, shortlist, semanticDescription)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

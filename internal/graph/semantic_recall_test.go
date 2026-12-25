@@ -146,7 +146,7 @@ func TestSemanticCompanionsNeedIndependentSupport(t *testing.T) {
 	other := &conceptHit{result: SearchResult{Name: "Resend"}}
 	hits := []*conceptHit{main, other}
 	selectHits := func(anchored bool) []conceptHit {
-		return r.selectSemantic(hits, []float32{1, 0}, [][]float32{{.6, .8}, {.41, .91}}, anchored)
+		return r.selectSemantic(hits, []float32{1, 0}, [][]float32{{.6, .8}, {.41, .91}}, anchored, nil)
 	}
 	if got := selectHits(false); len(got) != 0 {
 		t.Fatal("name-only match opened a page")
@@ -158,16 +158,29 @@ func TestSemanticCompanionsNeedIndependentSupport(t *testing.T) {
 	if got := selectHits(true); len(got) != 1 || got[0].result.Name != "Retry" {
 		t.Fatal("a weak companion could displace an existing search result")
 	}
+	// Independent lexical-window agreement or a strong documented
+	// non-echo description can also confirm an unanchored hit.
+	paraphrased := &conceptHit{result: SearchResult{NodeID: "n1", Name: "has_upper", form: parse.BodySimple}, documentation: "checks capital letters"}
+	if got := r.selectSemantic([]*conceptHit{paraphrased}, []float32{1, 0}, [][]float32{{.56, .82}}, false, nil); len(got) != 1 {
+		t.Fatalf("strong documented non-echo rejected: %v", got)
+	}
+	corroborated := &conceptHit{result: SearchResult{NodeID: "n2", Name: "suggest", form: parse.BodyCompound}, documentation: "packet help"}
+	if got := r.selectSemantic([]*conceptHit{corroborated}, []float32{1, 0}, [][]float32{{.43, .90}}, false, map[string]bool{"n2": true}); len(got) != 1 {
+		t.Fatalf("lexically corroborated semantic match rejected: %v", got)
+	}
 }
 
 func TestFallbackForQuestionsWithoutALeadingSubject(t *testing.T) {
 	const prompt = "During a transfer, does the checksum survive an interrupted upload?"
 	q := parseConcept(prompt)
-	for _, text := range []string{prompt, "Which algorithm chooses the nearest available worker?", "Can a worker retry a failed operation?"} {
+	for _, text := range []string{prompt, "Which algorithm chooses the nearest available worker?", "Can a worker retry a failed operation?", "Two items collided in the queue. Which worker handles the batch?"} {
 		plan := parseConcept(text).expansion(nil, contextualSimilarity)
 		if !plan.documents || !plan.passages || plan.calls || plan.policy != confirmedLocations {
 			t.Errorf("%q: want independent confirmation, got %+v", text, plan)
 		}
+	}
+	if plan := parseConcept("Two items collided in the queue. Where does the worker split the batch?").expansion(nil, contextualSimilarity); !plan.documents || !plan.passages || !plan.calls || plan.policy != confirmedLocations {
+		t.Errorf("multi-sentence implementation question lost source comparison: %+v", plan)
 	}
 	lead := &conceptHit{result: SearchResult{Name: "Upload", Kind: "function"}}
 	if p := q.expansion([]*conceptHit{lead}, contextualSimilarity); p.documents || p.passages || p.policy != declarationsOnly {

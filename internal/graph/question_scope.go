@@ -32,7 +32,28 @@ func (q conceptQuery) scopeNames() (names []string, eligible bool) {
 	}
 
 	var ordinary bool
-	for field := range strings.FieldsFuncSeq(q.text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }) {
+	sentenceStart := true
+	for i := 0; i < len(q.text); {
+		r, width := utf8.DecodeRuneInString(q.text[i:])
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
+			if r == '.' || r == '?' || r == '!' || r == '\n' {
+				sentenceStart = true
+			}
+			i += width
+			continue
+		}
+		end := i + width
+		for end < len(q.text) {
+			next, w := utf8.DecodeRuneInString(q.text[end:])
+			if !unicode.IsLetter(next) && !unicode.IsNumber(next) {
+				break
+			}
+			end += w
+		}
+		field := q.text[i:end]
+		i = end
+		atStart := sentenceStart
+		sentenceStart = false
 		if len(field) > 64 {
 			continue
 		}
@@ -44,6 +65,12 @@ func (q conceptQuery) scopeNames() (names []string, eligible bool) {
 			return nil, false
 		}
 		if raw == word {
+			ordinary = ordinary || slices.Contains(q.words, word)
+			continue
+		}
+		// Sentence-initial capitalization and prose calendar examples do
+		// not name a required technology or subsystem.
+		if atStart && sentenceCapitalized(raw) || isCalendarWord(word) {
 			ordinary = ordinary || slices.Contains(q.words, word)
 			continue
 		}
@@ -87,11 +114,18 @@ func (q conceptQuery) missingScope(ctx context.Context, c store.Conn, wt string,
 		if found || mentionedInDeclarations(raw, hits) {
 			continue
 		}
-		// A question can name a language. An interrupted backfill also
-		// makes a missing posting inconclusive.
+		// A question can name a language or shared runtime family (such as
+		// JavaScript in a TypeScript repository). An interrupted backfill
+		// also makes a missing posting inconclusive.
+		langs := languageFamily(name)
+		args := make([]any, 0, 1+len(langs))
+		args = append(args, wt)
+		for _, l := range langs {
+			args = append(args, l)
+		}
 		err = c.QueryRowContext(ctx, `SELECT EXISTS(
             SELECT 1 FROM files WHERE worktree=?
-            AND (language=? OR source_rowid IS NULL OR refresh_terms<>0))`, wt, name).Scan(&found)
+            AND (language IN (`+placeholders(len(langs))+`) OR source_rowid IS NULL OR refresh_terms<>0))`, args...).Scan(&found)
 		if err != nil {
 			return false, err
 		}
@@ -100,7 +134,8 @@ func (q conceptQuery) missingScope(ctx context.Context, c store.Conn, wt string,
 		}
 	}
 	if !ordinary || !q.hints.unscoped(q.intent) || len(q.hints.Names) != 0 ||
-		len(q.words) < 5 || len(q.words) == maxConceptTerms || len(hits) < conceptWindow {
+		len(q.words) < 5 || len(q.words) == maxConceptTerms || len(hits) < conceptWindow ||
+		hasMultipleSentences(q.text) {
 		return false, nil
 	}
 	return q.unrelatedScope(ctx, c, wt, hits)
@@ -117,11 +152,16 @@ func sourceTermExists(ctx context.Context, c store.Conn, wt, query string) (bool
 // Common verbs and a shared noun can fill the lexical window for a
 // question about an unrelated activity. Allow a paraphrased phrase or
 // a few unmatched words in a detailed question. Only abstain if separate
-// gaps account for at least a quarter of the question's content.
+// gaps account for roughly a third of the question's content.
 func (q conceptQuery) unrelatedScope(ctx context.Context, c store.Conn, wt string, hits []conceptHit) (bool, error) {
 	lexical := newConceptRanker(q, nil)
-	minimum := (len(q.words) + 3) / 4
+	minimum := max(2, (len(q.words)+1)/3)
 	missing := topicWords(1<<len(q.words)-1) &^ lexical.matching(searchWords(filepath.Base(wt), 16))
+	for i, word := range q.words {
+		if isDigits(word) || narrativeWord(word) {
+			missing &^= 1 << i
+		}
+	}
 	for i := range hits {
 		if missing.count() < minimum {
 			return false, nil
@@ -195,6 +235,81 @@ func mentionedInDeclarations(raw string, hits []conceptHit) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func sentenceCapitalized(word string) bool {
+	first, width := utf8.DecodeRuneInString(word)
+	if !unicode.IsUpper(first) {
+		return false
+	}
+	for _, r := range word[width:] {
+		if unicode.IsUpper(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCalendarWord(word string) bool {
+	switch word {
+	case "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+		"january", "february", "march", "april", "may", "june",
+		"july", "august", "september", "october", "november", "december":
+		return true
+	}
+	return false
+}
+
+func languageFamily(name string) []string {
+	switch name {
+	case "javascript", "typescript":
+		return []string{"javascript", "typescript", "tsx"}
+	case "c", "cpp":
+		return []string{"c", "cpp"}
+	case "csharp":
+		return []string{"csharp"}
+	default:
+		return []string{name}
+	}
+}
+
+func hasMultipleSentences(text string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(text), ".?!")
+	for i, r := range trimmed {
+		switch r {
+		case '\n':
+			return true
+		case '.', '?', '!':
+			next, _ := utf8.DecodeRuneInString(trimmed[i+1:])
+			if unicode.IsSpace(next) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDigits(word string) bool {
+	if word == "" {
+		return false
+	}
+	for _, r := range word {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func narrativeWord(word string) bool {
+	switch word {
+	case "someone", "anyone", "everyone", "nobody", "somebody", "anybody",
+		"gave", "got", "went", "came", "kept", "keeps", "makes", "made",
+		"happens", "happened", "left", "put", "putting", "tried", "turn",
+		"turned", "turns", "back", "once", "used", "stops", "stopped":
+		return true
 	}
 	return false
 }

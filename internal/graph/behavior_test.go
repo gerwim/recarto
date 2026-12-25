@@ -362,3 +362,33 @@ func TestBehaviorKeepsDistinctCallSitesWithoutDuplicatingLinks(t *testing.T) {
 		t.Fatal("mixed sites from different searches")
 	}
 }
+
+func TestBehaviorFoldsDocumentedOverloadWrapperOntoSameFileWorker(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	const javaSrc = `package nodes;
+public class Element {
+    /** Collects normalized own text when handling line break elements. */
+    public String ownText() {
+        StringBuilder sb = new StringBuilder();
+        ownText(sb);
+        return sb.toString();
+    }
+    private void ownText(StringBuilder accum) {
+        for (int i = 0; i < 3; i++) {
+            accum.append(' ');
+        }
+    }
+}
+`
+	e, wt := indexedWorktree(t, map[string][]byte{"Element.java": []byte(javaSrc)})
+	for _, q := range []string{
+		"How is a line break element treated when collecting own text?",
+		"Why does a line break element add a space when collecting own text?",
+		"When collecting own text, where is a line break element handled?",
+	} {
+		hits, err := e.Search(t.Context(), wt, q, "", "", 5)
+		if err != nil || len(hits) == 0 || hits[0].Name != "ownText" || hits[0].Line != 9 {
+			t.Fatalf("%q: expected documented overload to fold onto worker at line 9, got %+v, %v", q, hits, err)
+		}
+	}
+}

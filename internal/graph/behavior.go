@@ -142,11 +142,20 @@ func (r *conceptRanker) describe(h *conceptHit) *behaviorEvidence {
 // resolved locally. Across files require a high-confidence resolution.
 func (index behaviorIndex) corroborate(hits []conceptHit, words []string) {
 	peak := make(map[topicWords]float64)
+	byID := make(map[string]*conceptHit, len(hits))
+	for i := range hits {
+		if id := hits[i].result.NodeID; id != "" {
+			byID[id] = &hits[i]
+		}
+	}
 	for i := range hits {
 		h := &hits[i]
 		if b := h.behavior; b != nil && b.node.operation() {
 			if impl := index.implementation(b); impl != nil {
 				impl.bodySignal = 1
+			}
+			if delegate := index.sameSymbolDelegate(b, byID); delegate != nil && b.definition == nil {
+				b.definition = delegate
 			}
 			if score, ok := b.coordinator(index, words); ok {
 				h.result.Score = max(h.result.Score, score)

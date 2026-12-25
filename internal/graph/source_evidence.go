@@ -33,15 +33,23 @@ func (d SourceDefinition) Usage(text string) SnippetUsage {
 	return u
 }
 
-// StatementSpan is a complete top-level statement within Text. Byte
-// offsets are relative to Text, with an exclusive end. Lines are absolute.
+// StatementSpan is a complete statement within Text. Byte offsets are
+// relative to Text, with an exclusive end. Lines are absolute.
 type StatementSpan struct {
 	Start, End   int
 	Line         int
-	FinallyStart int    // optional offset of a complete final cleanup clause
-	Control      bool   // includes a conditional, loop, or other nested control flow
-	Input        string // adjacent assignment and use of the same name
-	FollowsGuard bool   // a terminal result that depends on a preceding control
+	FinallyStart int              // optional offset of a complete final cleanup clause
+	Control      bool             // includes a conditional, loop, or other nested control flow
+	Input        string           // adjacent assignment and use of the same name
+	FollowsGuard bool             // a terminal result that depends on a preceding control
+	Blocks       []StatementGroup // nested blocks inside a large outer control statement
+}
+
+// StatementGroup holds contiguous inner statements or self-headed branch
+// arms extracted from a large control statement.
+type StatementGroup struct {
+	Spans       []StatementSpan
+	Conditional bool
 }
 
 // Bound automatic reads independently of the agent's output budget.
@@ -255,23 +263,34 @@ func fragmentSpans(src []byte, d SnippetCandidate, firstLine int) []StatementSpa
 	return statementSpans(tree.RootNode(), fragment, d, firstLine)
 }
 
-// Use only declarations with a recognizable statement list. In particular
-// never descend through a control-flow node and lose the condition for a
-// return or throw. Unknown grammars fall back to the full definition.
+const maxNestedStatementDepth = 4
+
+// Use only declarations with a recognizable statement list. When a top-level
+// control statement is too large to fit compact budgets on its own, retain
+// inner blocks while marking conditional children so bare exits are never
+// offered without a governing condition.
 func statementSpans(root *sitter.Node, src []byte, d SnippetCandidate, firstLine int) []StatementSpan {
 	body := parse.StatementList(parse.CallableBodyAt(root, uint(d.startByte), uint(d.endByte)))
 	if body == nil || body.StartByte() < uint(d.startByte) || body.EndByte() > uint(d.endByte) {
 		return nil
 	}
-	if body.NamedChildCount() > 256 {
+	return statementListSpans(body, src, d, firstLine, 0)
+}
+
+func statementListSpans(body *sitter.Node, src []byte, d SnippetCandidate, firstLine, depth int) []StatementSpan {
+	if body == nil || body.NamedChildCount() > 256 {
 		return nil
 	}
 	var spans []StatementSpan
 	var previous *sitter.Node
+	hadControl := false
 	for i := uint(0); i < body.NamedChildCount(); i++ {
 		child := body.NamedChild(i)
 		stmt := parse.StatementNode(child)
 		if stmt == nil {
+			continue
+		}
+		if int(child.StartByte()) < d.startByte || int(child.EndByte()) > d.endByte {
 			continue
 		}
 		control, terminal := parse.StatementFlow(stmt)
@@ -280,13 +299,23 @@ func statementSpans(root *sitter.Node, src []byte, d SnippetCandidate, firstLine
 			input = parse.StatementInput(previous, stmt, src)
 		}
 		var finally int
-		if clause := parse.FinallyClause(stmt); clause != nil && clause.EndByte() == child.EndByte() {
-			finally = int(clause.StartByte()) - d.startByte
+		if depth == 0 {
+			if clause := parse.FinallyClause(stmt); clause != nil && clause.EndByte() == child.EndByte() {
+				finally = int(clause.StartByte()) - d.startByte
+			}
 		}
 		previous = stmt
-		spans = append(spans, StatementSpan{Input: input, FinallyStart: finally, Start: int(child.StartByte()) - d.startByte,
-			End: int(child.EndByte()) - d.startByte, Line: int(child.StartPosition().Row) + firstLine,
-			Control: control, FollowsGuard: terminal && len(spans) > 0 && spans[len(spans)-1].Control})
+		followsGuard := terminal && (len(spans) > 0 && spans[len(spans)-1].Control || depth > 0 && hadControl)
+		span := StatementSpan{
+			Input: input, FinallyStart: finally,
+			Start: int(child.StartByte()) - d.startByte, End: int(child.EndByte()) - d.startByte,
+			Line: int(child.StartPosition().Row) + firstLine, Control: control, FollowsGuard: followsGuard,
+		}
+		if depth < maxNestedStatementDepth {
+			span.Blocks = nestedStatementGroups(stmt, src, d, firstLine, depth+1)
+		}
+		hadControl = hadControl || control
+		spans = append(spans, span)
 	}
 	// The final expression can be an implicit result. Keep it with
 	// a preceding guard even if the body ends with a comment.
@@ -294,4 +323,36 @@ func statementSpans(root *sitter.Node, src []byte, d SnippetCandidate, firstLine
 		spans[last].FollowsGuard = true
 	}
 	return spans
+}
+
+func nestedStatementGroups(stmt *sitter.Node, src []byte, d SnippetCandidate, firstLine, depth int) []StatementGroup {
+	blocks := parse.NestedBlocks(stmt)
+	if len(blocks) == 0 {
+		return nil
+	}
+	var groups []StatementGroup
+	for _, b := range blocks {
+		if b.List != nil {
+			if spans := statementListSpans(b.List, src, d, firstLine, depth); len(spans) > 0 {
+				groups = append(groups, StatementGroup{Spans: spans, Conditional: b.Conditional})
+			}
+			continue
+		}
+		var arms []StatementSpan
+		for _, arm := range b.Arms {
+			start, end := int(arm.StartByte)-d.startByte, int(arm.EndByte)-d.startByte
+			if start < 0 || end > d.endByte-d.startByte || start >= end {
+				continue
+			}
+			span := StatementSpan{Start: start, End: end, Line: int(arm.StartRow) + firstLine, Control: true}
+			if depth < maxNestedStatementDepth && arm.Node != nil {
+				span.Blocks = nestedStatementGroups(arm.Node, src, d, firstLine, depth+1)
+			}
+			arms = append(arms, span)
+		}
+		if len(arms) > 0 {
+			groups = append(groups, StatementGroup{Spans: arms, Conditional: b.Conditional})
+		}
+	}
+	return groups
 }

@@ -63,7 +63,7 @@ await hooks["session.context"](r2);
 const discovery = async (execute, guide) => {
   const request = { sessionID: "root", tools: { execute }, system: [{type: "text", text: guide}] };
   await hooks["session.context"](request);
-  return request.system.some(p => p.text.includes('query:"get_task_context",limit:1') && p.text.includes("get_task_context({task:"));
+  return request.system.some(p => p.text.includes('query:"get_task_context",limit:1') && p.text.includes("get_task_context({task:") && p.text.includes('evidence:"auto_v1"'));
 };
 if (!await discovery({}, "Use get_task_context") || await discovery({}, "Only memory") ||
     await discovery(undefined, "Use get_task_context")) throw Error("wrong Code Mode guidance");

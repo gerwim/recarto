@@ -138,6 +138,11 @@ func (m matcher) match(text string) coverage {
 		}
 		result |= mask
 	}
+	for i, term := range m.residual {
+		if result&(1<<i) == 0 && graph.MatchesSyntaxLiteral(term, text) {
+			result |= 1 << i
+		}
+	}
 	return result
 }
 

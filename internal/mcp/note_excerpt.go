@@ -53,9 +53,9 @@ func withListHeading(text, match string, width, hi int) string {
 var (
 	answerStart = regexp.MustCompile(`(?im)(?:[\r\n]|[.!?;—–][ \t]+)[ \t]*` +
 		`((?:#{1,6}[ \t]+|\*\*)?(?:` +
-		`(?:(root cause|cause|diagnosis|rationale)|fix|solution|workaround|resolution|decision|change|` +
-		`(?:[A-Za-z-]+ )?(?:answer|verdict|conclusion)|(?:key )?lesson|mitigation)` +
-		`(?:\*\*)?(?:[ \t]*\([^)\r\n]*\))?(?::|[ \t]*\r?$)|fixed (?:in|with|by|at)\b|(added|now) ))`)
+		`(?:(root cause|cause|diagnosis|rationale)|fix(?:es)?|solutions?|workarounds?|resolution|decision|changes?|` +
+		`(?:[A-Za-z-]+ )?(?:answer|verdict|conclusion)|(?:key )?lessons?|mitigation)` +
+		`(?:\*\*)?(?:[ \t]*\([^)\r\n]*\))?(?::|[ \t]*\r?$| (?:was|is|found)\b)|fixed (?:in|with|by|at)\b|(added|now) ))`)
 	sectionBreak = regexp.MustCompile(`(?i)(?:\n[ \t]*(?:\r?\n|#|\x60{3}|~~~|[-*] |[0-9]+[.)] )|` +
 		`(?:\n|[.!?] )[ \t]*(?:issue|problem|symptom|question):)`)
 )

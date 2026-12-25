@@ -103,18 +103,19 @@ func TestDescriptionCacheUsesAlternateSlots(t *testing.T) {
 	// All rows prefer the same slots. Fill them and force an eviction.
 	var key [sha256.Size]byte
 	for j := range descriptionSlots {
-		key[j] = byte(j)
+		key[2*j] = byte(j)
 	}
+	tag := 2 * descriptionSlots
 	for i := range descriptionSlots + 1 {
-		key[descriptionSlots] = byte(i)
+		key[tag] = byte(i)
 		cache.remember(&encodedDescription{key, []float32{float32(i)}})
 	}
-	key[descriptionSlots] = 0
+	key[tag] = 0
 	if got := cache.lookup(key); got != nil {
 		t.Fatalf("reused a vector for the evicted key: %v", got)
 	}
 	for i := 1; i <= descriptionSlots; i++ {
-		key[descriptionSlots] = byte(i)
+		key[tag] = byte(i)
 		if got := cache.lookup(key); len(got) != 1 || got[0] != float32(i) {
 			t.Fatalf("entry %d: %v", i, got)
 		}
@@ -124,16 +125,17 @@ func TestDescriptionCacheUsesAlternateSlots(t *testing.T) {
 func TestConcurrentDescriptionCacheCollisions(t *testing.T) {
 	var cache descriptionCache
 	// Two distinct descriptions deliberately prefer the same first slot.
-	var slot [256]*conceptHit
+	var slot [descriptionBuckets]*conceptHit
 	var pair []*conceptHit
-	for i := range 257 {
+	for i := range descriptionBuckets + 1 {
 		h := &conceptHit{result: SearchResult{QualifiedName: fmt.Sprintf("ComputeDuration%d", i+100)}}
 		key := sha256.Sum256([]byte(questionDocument(h)))
-		if a := slot[key[0]]; a != nil {
+		first := descriptionSlot(key, 0)
+		if a := slot[first]; a != nil {
 			pair = []*conceptHit{a, h}
 			break
 		}
-		slot[key[0]] = h
+		slot[first] = h
 	}
 	model := minilm.Default()
 	var wg sync.WaitGroup

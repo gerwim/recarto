@@ -1,9 +1,13 @@
 package graph
 
 import (
+	"context"
+	"database/sql"
+	"encoding/json"
 	"slices"
 
 	"github.com/gerwim/recarto/internal/parse"
+	"github.com/gerwim/recarto/internal/store"
 )
 
 // Among the retrieved candidates, only a single body can represent a
@@ -130,6 +134,143 @@ func (index behaviorIndex) implementation(b *behaviorEvidence) *behaviorEvidence
 		return nil
 	}
 	return to
+}
+
+// A documented public overload often allocates a buffer or default
+// argument and forwards directly to a private same-named worker in the
+// same file. Fold the pair onto the worker when the call is unique and
+// non-recursive so shortlist deduplication keeps the executable logic.
+func (index behaviorIndex) sameSymbolDelegate(b *behaviorEvidence, byID map[string]*conceptHit) *conceptHit {
+	n := b.node
+	from := n.result
+	if from.form == parse.BodyUnknown || len(n.calls) == 0 {
+		return nil
+	}
+	key := navigationKey(from)
+	var target *conceptHit
+	for _, site := range n.calls {
+		if len(site.additional) > 0 {
+			continue
+		}
+		to := index[site.target]
+		if to == nil || !to.node.operation() || site.target == from.NodeID {
+			continue
+		}
+		cand := byID[site.target]
+		if cand == nil || cand.result.form == parse.BodyUnknown || cand.result.Path != from.Path || navigationKey(cand.result) != key {
+			continue
+		}
+		if slices.ContainsFunc(to.node.calls, func(back overviewCall) bool { return back.target == from.NodeID }) {
+			return nil
+		}
+		if target != nil && target.result.NodeID != cand.result.NodeID {
+			return nil
+		}
+		target = cand
+	}
+	return target
+}
+
+// Open non-explanation questions ("Why ...", "Where ...", "What ...") do not
+// build a behaviorIndex, yet a documented public overload can still forward
+// directly to a private worker overload in the same file. Fold verified
+// unique non-recursive same-file delegates before source rank fusion so
+// declaration and body rankings agree on the executable NodeID.
+func (e *Engine) foldLocalOverloadDelegates(ctx context.Context, wt string, ranked []*conceptHit) error {
+	top := ranked[:min(len(ranked), 2*questionWindow)]
+	ids := make([][2]string, 0, len(top))
+	posByID := make(map[string]int, len(top))
+	for i, h := range top {
+		if h.priority != 0 || h.result.NodeID == "" || h.result.fileHash == "" || !isOperationKind(h.result.Kind) {
+			continue
+		}
+		posByID[h.result.NodeID] = i
+		ids = append(ids, [2]string{h.result.NodeID, h.result.fileHash})
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	type replacement struct {
+		hit       conceptHit
+		ambiguous bool
+	}
+	found := make(map[string]replacement)
+	err = e.st.ReadTx(ctx, func(c store.Conn) error {
+		return store.ReadRows(ctx, c, `
+WITH seed AS MATERIALIZED (
+  SELECT n.id,n.file_id,n.name,n.qualified_name,n.kind,f.language,f.path,f.content_hash
+    FROM json_each(?) j
+    CROSS JOIN nodes n ON n.id=json_extract(j.value,'$[0]') AND n.is_test=0 AND n.body_form<>0
+    CROSS JOIN files f ON f.id=n.file_id AND f.worktree=? AND f.content_hash=json_extract(j.value,'$[1]')
+)
+SELECT s.id,t.id,t.name,t.qualified_name,t.kind,s.language,s.path,t.start_line,t.start_byte,t.end_byte,
+       s.content_hash,t.signature,t.body_form
+  FROM seed s
+  CROSS JOIN edges e INDEXED BY idx_edges_file ON e.file_id=s.file_id AND e.kind='calls' AND e.src_node_id=s.id
+  CROSS JOIN edge_candidates w ON w.edge_id=e.id AND w.dst_node_id=e.dst_node_id
+  CROSS JOIN nodes t ON t.id=e.dst_node_id AND t.file_id=s.file_id AND t.is_test=0 AND t.body_form<>0
+ WHERE e.dst_node_id<>s.id AND w.confidence>=0.4
+   AND t.name=s.name AND t.qualified_name=s.qualified_name AND t.kind=s.kind
+   AND NOT EXISTS (SELECT 1 FROM edge_candidates a WHERE a.edge_id=e.id AND a.dst_node_id<>w.dst_node_id AND a.confidence>=0.4)
+   AND NOT EXISTS (SELECT 1 FROM edges back INDEXED BY idx_edges_file
+                     JOIN edge_candidates bw ON bw.edge_id=back.id AND bw.dst_node_id=back.dst_node_id
+                    WHERE back.file_id=s.file_id AND back.kind='calls' AND back.src_node_id=t.id AND back.dst_node_id=s.id AND bw.confidence>=0.4)`,
+			func(rows *sql.Rows) error {
+				for rows.Next() {
+					var srcID string
+					var h conceptHit
+					r := &h.result
+					if err := rows.Scan(&srcID, &r.NodeID, &r.Name, &r.QualifiedName, &r.Kind, &r.Language, &r.Path,
+						&r.Line, &h.start, &h.end, &r.fileHash, &r.Signature, &r.form); err != nil {
+						return err
+					}
+					if prev, ok := found[srcID]; ok {
+						if prev.hit.result.NodeID != r.NodeID {
+							prev.ambiguous = true
+							found[srcID] = prev
+						}
+						continue
+					}
+					found[srcID] = replacement{hit: h}
+				}
+				return nil
+			}, string(data), wt)
+	})
+	if err != nil {
+		return err
+	}
+	for srcID, rep := range found {
+		if rep.ambiguous {
+			continue
+		}
+		h := top[posByID[srcID]]
+		target := rep.hit
+		target.result.Score = h.result.Score
+		target.priority = h.priority
+		target.location = h.location
+		target.documentation = h.documentation
+		*h = target
+	}
+	return nil
+}
+
+func dedupConceptNodeIDs(ranked []*conceptHit) []*conceptHit {
+	seen := make(map[string]bool, len(ranked))
+	out := ranked[:0]
+	for _, h := range ranked {
+		if h.result.NodeID != "" {
+			if seen[h.result.NodeID] {
+				continue
+			}
+			seen[h.result.NodeID] = true
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 // A named platform or module must not be lost when folding overloads.

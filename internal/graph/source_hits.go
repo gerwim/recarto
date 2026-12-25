@@ -71,6 +71,7 @@ func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang 
 	traceSearch(ctx, "bodies", hits)
 	// Overloads must not fill the short window before different
 	// locations have a chance to enter rank fusion.
+	const maxSourceHits = 20
 	seen := make(map[string]bool)
 	kept := hits[:0]
 	for i := range hits {
@@ -78,7 +79,7 @@ func (e *Engine) sourceHits(ctx context.Context, checkout *sourceCheckout, lang 
 		if !seen[k] {
 			seen[k] = true
 			kept = append(kept, hits[i])
-			if len(kept) == questionWindow {
+			if len(kept) == maxSourceHits {
 				break
 			}
 		}

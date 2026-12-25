@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/gerwim/recarto/internal/embedding"
 	"github.com/gerwim/recarto/internal/store"
@@ -33,19 +34,93 @@ func parseConcept(query string) conceptQuery {
 	query, q.explain = q.behaviorTopic()
 	words := queryWords(query, 96)
 	q.question = q.explain || len(words) >= 5 || strings.Contains(query, "?")
+	keep := func(w string) bool { return !graphFiller(w) && !q.intent.filler(w) }
+	var filtered []string
 	for _, w := range words {
-		if graphFiller(w) || q.intent.filler(w) {
-			continue
-		}
-		q.words = append(q.words, w)
-		if len(q.words) == maxConceptTerms {
-			break
+		if keep(w) {
+			filtered = append(filtered, w)
 		}
 	}
+	q.words = selectConceptWords(query, filtered, keep)
 	if len(q.words) == 0 && q.intent == testSearch {
 		q.words = []string{"test"}
 	}
 	return q
+}
+
+// A multi-sentence bug report often puts 15+ words of setup before the
+// actual trailing question. When the content words exceed maxConceptTerms,
+// reserve up to half the budget for the trailing question sentence so its
+// action and subject terms are not truncated away.
+func selectConceptWords(query string, filtered []string, keep func(string) bool) []string {
+	if len(filtered) <= maxConceptTerms {
+		return filtered
+	}
+	head, tail, ok := splitTrailingQuestion(query)
+	if !ok {
+		return filtered[:maxConceptTerms]
+	}
+	var tailWords []string
+	for _, w := range queryWords(tail, 48) {
+		if keep(w) {
+			tailWords = append(tailWords, w)
+			if len(tailWords) == maxConceptTerms/2 {
+				break
+			}
+		}
+	}
+	if len(tailWords) == 0 {
+		return filtered[:maxConceptTerms]
+	}
+	var headWords []string
+	for _, w := range queryWords(head, 96) {
+		if keep(w) {
+			headWords = append(headWords, w)
+		}
+	}
+	out := make([]string, 0, maxConceptTerms)
+	remainingTail := len(tailWords)
+	for _, w := range headWords {
+		if len(out)+remainingTail >= maxConceptTerms && !slices.Contains(tailWords, w) {
+			continue
+		}
+		if len(out) == maxConceptTerms {
+			break
+		}
+		out = append(out, w)
+		if slices.Contains(tailWords, w) {
+			remainingTail--
+		}
+	}
+	for _, w := range tailWords {
+		if len(out) == maxConceptTerms {
+			break
+		}
+		if !slices.Contains(out, w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func splitTrailingQuestion(text string) (head, tail string, ok bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasSuffix(trimmed, "?") {
+		return "", "", false
+	}
+	for i := len(trimmed) - 2; i > 0; i-- {
+		switch trimmed[i] {
+		case '.', '?', '!', '\n':
+			if trimmed[i] == '\n' || i+1 < len(trimmed) && unicode.IsSpace(rune(trimmed[i+1])) {
+				h := strings.TrimSpace(trimmed[:i+1])
+				t := strings.TrimSpace(trimmed[i+1:])
+				if h != "" && t != "" && processQuestion.MatchString(t) {
+					return h, t, true
+				}
+			}
+		}
+	}
+	return "", "", false
 }
 
 // SearchInFiles ranks definitions for an explicit task inside its named
@@ -137,8 +212,10 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 	// A partial match can help explain a strong one. A page made up
 	// entirely of weak guesses wastes the agent's context.
 	traceSearch(ctx, "eligible", ranked)
+	var eligible []*conceptHit
 	if !convincing {
 		weak := ranked
+		eligible = weak
 		ranked = nil
 		if expand && lang == "" && len(weak) != 0 {
 			ranked, err = e.verifiedKeyReaders(ctx, worktree, q, weak)
@@ -160,10 +237,15 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 	}
 	if behavior {
 		coverBehavior(ranked[:min(questionWindow, len(ranked))])
+	} else if kind == "" && q.openQuestion() && len(ranked) > 0 {
+		if err := e.foldLocalOverloadDelegates(ctx, worktree, ranked); err != nil {
+			return nil, err
+		}
+		ranked = dedupConceptNodeIDs(ranked)
 	}
 	if expand {
 		traceSearch(ctx, "declarations", ranked)
-		ranked, err = e.expandConcept(ctx, worktree, lang, ranker, ranked, hits, mode)
+		ranked, err = e.expandConcept(ctx, worktree, lang, ranker, ranked, hits, eligible, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +267,7 @@ func (e *Engine) rankConcept(ctx context.Context, worktree string, q conceptQuer
 	for i, h := range ranked {
 		out[i] = h.result
 	}
-	if !behavior && kind == "" && q.question && q.hints.unscoped(q.intent) && len(q.hints.Names) == 0 && len(q.files) == 0 {
+	if !behavior && kind == "" && q.question && q.hints.unscoped(q.intent) && (len(q.hints.Names) == 0 || q.hints.topicName) && len(q.files) == 0 {
 		preferLocalBodies(hits, out)
 	}
 	traceSearch(ctx, "final", out)

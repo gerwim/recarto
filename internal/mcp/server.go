@@ -132,11 +132,11 @@ func (tools Catalogue) newServer(sv app.Served, get func(context.Context) (*app.
 }
 
 func (tools Catalogue) addTask(s *sdk.Server, sv app.Served, get func(context.Context) (*app.App, error)) {
-	desc := "Find code, settings, literals, tests, changes and links"
+	desc := "Start here for repo questions: find code, settings, literals, tests, changes and links"
 	if sv.Features.On(features.MemoryTools) {
 		desc += ", plus related memories and fixes"
 	}
-	addTool(s, sv, get, "get_task_context", desc+". Default 550 tokens.", tools.getTaskContext)
+	addTool(s, sv, get, "get_task_context", desc+". Pass evidence=auto_v1 (550 tokens).", tools.getTaskContext)
 }
 
 // Keep the canonical-identifier explanation identical across list tools.

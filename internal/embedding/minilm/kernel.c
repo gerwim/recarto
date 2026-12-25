@@ -338,3 +338,37 @@ void rc_gelu(int kernel, int n, float *restrict dst, const float *table, int res
         }
     }
 }
+
+void rc_layer(int kernel, int n, int dim, int inner,
+              float *hidden, float *tmp, float *expanded, signed char *quant, float *xscales,
+              const unsigned char *q_w, const int32_t *q_off, const float *q_s, const float *q_b,
+              const unsigned char *k_w, const int32_t *k_off, const float *k_s, const float *k_b,
+              const unsigned char *v_w, const int32_t *v_off, const float *v_s, const float *v_b,
+              const unsigned char *p_w, const int32_t *p_off, const float *p_s, const float *p_b,
+              const float *attn_s, const float *attn_b,
+              const unsigned char *up_w, const int32_t *up_off, const float *up_s, const float *up_b,
+              const unsigned char *dn_w, const int32_t *dn_off, const float *dn_s, const float *dn_b,
+              const float *out_s, const float *out_b,
+              const float *gelu_table, int gelu_res) {
+    int width = n * dim;
+    float *query = expanded;
+    float *key = expanded + width;
+    float *value = expanded + 2 * width;
+    float *mixed = expanded + 3 * width;
+
+    rc_quantize(kernel, n, dim, hidden, quant, xscales);
+    rc_linear(kernel, n, dim, dim, quant, q_w, q_off, xscales, q_s, q_b, query);
+    rc_linear(kernel, n, dim, dim, quant, k_w, k_off, xscales, k_s, k_b, key);
+    rc_linear(kernel, n, dim, dim, quant, v_w, v_off, xscales, v_s, v_b, value);
+    rc_attention(n, dim, query, key, value, mixed);
+    rc_quantize(kernel, n, dim, mixed, quant, xscales);
+    rc_linear(kernel, n, dim, dim, quant, p_w, p_off, xscales, p_s, p_b, tmp);
+    rc_norm(n, dim, tmp, hidden, attn_s, attn_b);
+
+    rc_quantize(kernel, n, dim, tmp, quant, xscales);
+    rc_linear(kernel, n, inner, dim, quant, up_w, up_off, xscales, up_s, up_b, expanded);
+    rc_gelu(kernel, n * inner, expanded, gelu_table, gelu_res);
+    rc_quantize(kernel, n, inner, expanded, quant, xscales);
+    rc_linear(kernel, n, dim, inner, quant, dn_w, dn_off, xscales, dn_s, dn_b, hidden);
+    rc_norm(n, dim, hidden, tmp, out_s, out_b);
+}

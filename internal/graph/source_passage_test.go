@@ -122,6 +122,13 @@ func TestPassageWindowRequiresCorroboration(t *testing.T) {
 	if hits := w.selectHits(v[:3], prior); len(hits) != 1 || hits[0].result.Name != "original" {
 		t.Error("a weak score displaced a verified answer")
 	}
+	// Eligible declaration agreement corroborates a borderline body match.
+	corr := doc(7, false)
+	corr.hit.result.NodeID = "lex1"
+	w = passageWindow{unanchored: true, eligible: map[string]bool{"lex1": true}, top: []passage{corr}}
+	if hits := w.selectHits([][]float32{{1}, {.28}, {.26}}, nil); len(hits) != 1 {
+		t.Errorf("missed lexically corroborated body match: %v", hits)
+	}
 }
 
 func TestPassagePlanKeepsSearchModesAndScopes(t *testing.T) {

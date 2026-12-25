@@ -17,7 +17,7 @@ import (
 
 type TaskContextInput struct {
 	CandidateSymbols []string `json:"candidate_symbols,omitempty" jsonschema:"up to 8 likely API names as hints"`
-	Evidence         string   `json:"evidence,omitempty" jsonschema:"auto_v1 for behavior, passages_v1 for focused excerpts. Omit include_snippet."`
+	Evidence         string   `json:"evidence,omitempty" jsonschema:"pass auto_v1 for behavior, code or settings; passages_v1 for focused excerpts. Omit include_snippet."`
 	Overview         bool     `json:"overview,omitempty" jsonschema:"map a feature and its calls"`
 	IncludeSnippet   bool     `json:"include_snippet,omitempty" jsonschema:"whole top definition if unique and it fits"`
 	Task             string   `json:"task" jsonschema:"original question, symbol or file"`

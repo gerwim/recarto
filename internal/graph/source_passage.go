@@ -11,11 +11,13 @@ import (
 
 // A source window is local to one search. Limit contextual encoding
 // to two short descriptions for each of the best verified operations.
-const maxPassages = 16
+const maxPassages = 24
 
 type passageWindow struct {
 	model        *minilm.Model
 	descriptions *descriptionCache
+	lexical      map[string]bool
+	eligible     map[string]bool
 	unanchored   bool
 	top          []passage
 }
@@ -67,8 +69,11 @@ func (w *passageWindow) rank(ctx context.Context, r *conceptRanker, direct []con
 	}
 	traceSearch(ctx, "compared", w.top)
 	query := r.centroid()
+	if r.wordsPrompt == "" {
+		r.wordsPrompt = strings.Join(r.query.words, " ")
+	}
 	batch := make([]rankingText, 1, 1+2*len(w.top))
-	batch[0].text = strings.Join(r.query.words, " ")
+	batch[0] = rankingText{text: r.wordsPrompt, vector: r.wordsVec}
 	for i := range w.top {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -83,6 +88,9 @@ func (w *passageWindow) rank(ctx context.Context, r *conceptRanker, direct []con
 	// The name and its preceding comment are query-independent. Body
 	// segments and the prompt are never cached beyond this request.
 	vec := w.descriptions.encodeBatch(ctx, w.model, batch)
+	if r.wordsVec == nil {
+		r.wordsVec = vec[0]
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -106,14 +114,20 @@ func (w *passageWindow) selectHits(vec [][]float32, direct []conceptHit) []conce
 		best = max(best, score)
 		// Three independently matched terms in a single implementation
 		// can corroborate an otherwise borderline contextual match.
-		if p.match.words.count() >= 3 && score >= .42 {
+		// Agreement with the declaration search provides an independent
+		// anchor for paraphrased symptom descriptions.
+		inLexical := w.lexical[p.hit.result.NodeID]
+		inEligible := w.eligible[p.hit.result.NodeID]
+		if p.match.words.count() >= 3 && score >= .42 ||
+			inEligible && p.match.words.count() >= 3 && score >= .27 ||
+			inLexical && p.match.words.count() >= 2 && score >= .39 {
 			broad = true
 		}
 		h := p.hit
 		h.result.Score = .65*p.prior + score
 		if p.match.direct {
 			confirmed = append(confirmed, h)
-		} else if score >= .30 {
+		} else if score >= .30 || inEligible && p.match.words.count() >= 3 && score >= .27 {
 			additional = append(additional, h)
 		}
 	}
@@ -144,18 +158,5 @@ func (r *conceptRanker) bestSegment(query []float32, body string) string {
 			break
 		}
 	}
-	var best float64
-	var text string
-	for i := 0; i < len(words); i += width / 2 {
-		part := strings.Join(words[i:min(len(words), i+width)], " ")
-		v := r.buffer.Embed(r.model, part)
-		if s := similarity(query, v); s > best {
-			best = s
-			text = part
-		}
-		if i+width >= len(words) {
-			break
-		}
-	}
-	return text
+	return r.buffer.BestHalfWindow(r.model, words, width/2, query)
 }

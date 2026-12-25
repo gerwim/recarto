@@ -118,7 +118,45 @@ func (r *conceptRanker) matchSource(src []byte) bodyMatch {
 			}
 		}
 	}
+	for i, w := range r.words {
+		if body.words&(1<<i) == 0 && MatchesSyntaxLiteral(w.text, body.text) {
+			body.words |= 1 << i
+			body.frequency[i] = 1
+		}
+	}
 	return body
+}
+
+// MatchesSyntaxLiteral bridges English character names in a query to quoted
+// character or string syntax literals in source code (e.g. "backslash" ->
+// `'\\'` or `"\\"`, "leading zero" -> `'0'`, "dashes" -> `'-'`), without
+// matching ordinary language operators, comments, or numeric loop bounds.
+func MatchesSyntaxLiteral(term, src string) bool {
+	switch term {
+	case "backslash", "backslashes":
+		return strings.Contains(src, `\\`) || strings.Contains(src, `'\'`)
+	case "slash", "slashes":
+		return strings.Contains(src, `'/'`) || strings.Contains(src, `"/"`) || strings.Contains(src, `"//"`)
+	case "dash", "dashes", "hyphen", "hyphens":
+		return strings.Contains(src, `'-'`) || strings.Contains(src, `"-"`)
+	case "underscore", "underscores":
+		return strings.Contains(src, `'_'`) || strings.Contains(src, `"_"`)
+	case "percent":
+		return strings.Contains(src, `'%'`) || strings.Contains(src, `"%"`)
+	case "newline", "newlines":
+		return strings.Contains(src, `'\n'`) || strings.Contains(src, `"\n"`) || strings.Contains(src, `'\r'`) || strings.Contains(src, `"\r"`)
+	case "zero", "zeros", "zeroes":
+		return strings.Contains(src, `'0'`) || strings.Contains(src, `"0"`)
+	case "dot", "dots", "period", "periods":
+		return strings.Contains(src, `'.'`) || strings.Contains(src, `"."`)
+	case "colon", "colons":
+		return strings.Contains(src, `':'`) || strings.Contains(src, `":"`)
+	case "hash", "hashes":
+		return strings.Contains(src, `'#'`) || strings.Contains(src, `"#"`)
+	case "plus":
+		return strings.Contains(src, `'+'`) || strings.Contains(src, `"+"`)
+	}
+	return false
 }
 
 type sourceMatch struct {
@@ -140,8 +178,9 @@ func (s sourceRanking) score(h *conceptHit, src []byte, file float64) sourceMatc
 	covered := (body.words | b.scope).count()
 	direct := !s.requireConfirmation && covered >= s.minimum && (b.scope != 0 || body.words.count() >= 3)
 	// An unanchored question can provisionally keep a pair of words
-	// in the same body, subject to independent contextual confirmation.
-	if !direct && (s.passages == nil || !s.passages.unanchored || body.words.count() < 2) {
+	// across the body and enclosing scope, subject to independent
+	// contextual confirmation.
+	if !direct && (s.passages == nil || !s.passages.unanchored || covered < 2) {
 		return sourceMatch{}
 	}
 	h.behavior = b

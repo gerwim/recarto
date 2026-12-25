@@ -10,7 +10,30 @@ import (
 // export or decorator wrappers. Only unwrap syntax that belongs to
 // the declaration. A nested callback could have a different contract.
 func CallableBody(n *sitter.Node) *sitter.Node {
-	if n == nil || n.HasError() {
+	if n == nil {
+		return nil
+	}
+	for n != nil && n.Kind() == "template_declaration" {
+		var inner *sitter.Node
+		for i := int(n.NamedChildCount()) - 1; i >= 0; i-- {
+			if c := n.NamedChild(uint(i)); !c.IsExtra() {
+				inner = c
+				break
+			}
+		}
+		n = inner
+	}
+	if n == nil {
+		return nil
+	}
+	if n.HasError() {
+		// C and C++ visibility or inline macros before the return type can
+		// mark the signature with an error while leaving a clean block body.
+		if n.Kind() == "function_definition" {
+			if b := n.ChildByFieldName("body"); b != nil && b.Kind() == "compound_statement" && !b.HasError() && b.EndByte() == n.EndByte() {
+				return b
+			}
+		}
 		return nil
 	}
 	switch n.Kind() {
@@ -261,4 +284,307 @@ func callableForm(n *sitter.Node) BodyForm {
 		seen = true
 	}
 	return BodySimple
+}
+
+// MinNestedBlockBytes restricts sub-statement decomposition to large
+// outer control structures that can exceed a compact task budget alone.
+const MinNestedBlockBytes = 480
+
+// SpanRange identifies a self-headed branch, case arm, or handler clause
+// inside an outer control statement.
+type SpanRange struct {
+	Node      *sitter.Node
+	StartByte uint
+	EndByte   uint
+	StartRow  uint
+}
+
+// NestedBlock describes an inner sequence of statements or self-headed
+// branch arms within a large outer control statement. Conditional marks
+// blocks whose execution depends on an enclosing branch condition so bare
+// exits inside that branch are never lifted without an inner guard.
+type NestedBlock struct {
+	List        *sitter.Node
+	Arms        []SpanRange
+	Conditional bool
+}
+
+// NestedBlocks decomposes large loops, multi-way switches, try/with
+// wrappers, and if/else-if chains one level at a time.
+func NestedBlocks(stmt *sitter.Node) []NestedBlock {
+	if stmt == nil || stmt.HasError() || stmt.EndByte()-stmt.StartByte() < MinNestedBlockBytes {
+		return nil
+	}
+	kind := stmt.Kind()
+	if isSwitchArm(kind) {
+		if list := armStatementList(stmt); list != nil {
+			return []NestedBlock{{List: list, Conditional: true}}
+		}
+		return nil
+	}
+	switch kind {
+	case "for_statement", "for_in_statement", "for_of_statement", "for_range_loop",
+		"enhanced_for_statement", "foreach_statement", "for_expression", "for",
+		"while_statement", "while_expression", "while", "until", "do_statement", "loop_expression":
+		body := stmt.ChildByFieldName("body")
+		if body == nil && stmt.NamedChildCount() > 0 {
+			for i := int(stmt.NamedChildCount()) - 1; i >= 0; i-- {
+				if c := stmt.NamedChild(uint(i)); !c.IsExtra() {
+					body = c
+					break
+				}
+			}
+		}
+		if list := innerStatementList(body); list != nil {
+			return []NestedBlock{{List: list}}
+		}
+	case "try_statement", "try_with_resources_statement", "try_expression",
+		"with_statement", "using_statement", "synchronized_statement", "begin":
+		var out []NestedBlock
+		if list := innerStatementList(stmt.ChildByFieldName("body")); list != nil {
+			out = append(out, NestedBlock{List: list})
+		}
+		var handlers []SpanRange
+		var bodies []*sitter.Node
+		for i := uint(0); i < min(stmt.NamedChildCount(), 256); i++ {
+			c := stmt.NamedChild(i)
+			switch c.Kind() {
+			case "catch_clause", "except_clause", "rescue", "finally_clause", "finally_block", "finally":
+				handlers = append(handlers, SpanRange{Node: c, StartByte: c.StartByte(), EndByte: c.EndByte(), StartRow: c.StartPosition().Row})
+				if c.EndByte()-c.StartByte() >= MinNestedBlockBytes {
+					bodies = append(bodies, c.ChildByFieldName("body"))
+				}
+			}
+		}
+		if len(handlers) > 0 {
+			out = append(out, NestedBlock{Arms: handlers})
+		}
+		for _, b := range bodies {
+			if list := innerStatementList(b); list != nil {
+				out = append(out, NestedBlock{List: list, Conditional: true})
+			}
+		}
+		return out
+	case "switch_statement", "switch_expression", "expression_switch_statement",
+		"type_switch_statement", "select_statement", "match_expression",
+		"match_statement", "when_expression", "case", "case_match":
+		container := switchContainer(stmt)
+		var arms []SpanRange
+		for i := uint(0); i < min(container.NamedChildCount(), 256); i++ {
+			c := container.NamedChild(i)
+			if isSwitchArm(c.Kind()) && !c.HasError() {
+				arms = append(arms, SpanRange{Node: c, StartByte: c.StartByte(), EndByte: c.EndByte(), StartRow: c.StartPosition().Row})
+			}
+		}
+		if len(arms) > 0 {
+			return []NestedBlock{{Arms: arms}}
+		}
+	case "if_statement", "if_expression", "if", "unless":
+		return nestedIfBlocks(stmt)
+	}
+	return nil
+}
+
+func innerStatementList(body *sitter.Node) *sitter.Node {
+	if body == nil || body.HasError() {
+		return nil
+	}
+	if list := StatementList(body); list != nil {
+		return list
+	}
+	switch body.Kind() {
+	case "colon_block", "then", "do", "else":
+		for i := uint(0); i < min(body.NamedChildCount(), 256); i++ {
+			c := body.NamedChild(i)
+			if c.Kind() == "statement_list" || c.Kind() == "statements" {
+				return c
+			}
+			if !c.IsExtra() {
+				break
+			}
+		}
+		return body
+	case "control_structure_body":
+		for i := uint(0); i < min(body.NamedChildCount(), 16); i++ {
+			c := body.NamedChild(i)
+			if !c.IsExtra() {
+				return innerStatementList(c)
+			}
+		}
+	}
+	return nil
+}
+
+func switchContainer(stmt *sitter.Node) *sitter.Node {
+	if body := stmt.ChildByFieldName("body"); body != nil {
+		return body
+	}
+	for i := uint(0); i < min(stmt.NamedChildCount(), 16); i++ {
+		c := stmt.NamedChild(i)
+		switch c.Kind() {
+		case "switch_body", "switch_block", "match_block", "compound_statement", "block", "colon_block":
+			return c
+		}
+	}
+	return stmt
+}
+
+func isSwitchArm(kind string) bool {
+	switch kind {
+	case "expression_case", "default_case", "type_case", "communication_case",
+		"switch_case", "switch_default", "case_statement", "default_statement",
+		"switch_block_statement_group", "switch_rule", "switch_section",
+		"switch_expression_arm", "match_arm", "case_clause", "when_entry", "when", "in_clause":
+		return true
+	}
+	return false
+}
+
+func armStatementList(arm *sitter.Node) *sitter.Node {
+	for _, field := range []string{"body", "consequence"} {
+		if b := arm.ChildByFieldName(field); b != nil {
+			if list := innerStatementList(b); list != nil {
+				return list
+			}
+		}
+	}
+	for i := uint(0); i < min(arm.NamedChildCount(), 16); i++ {
+		c := arm.NamedChild(i)
+		if list := innerStatementList(c); list != nil {
+			return list
+		}
+	}
+	return nil
+}
+
+func nestedIfBlocks(stmt *sitter.Node) []NestedBlock {
+	var arms []SpanRange
+	var bodies []*sitter.Node
+	consequence := ifConsequence(stmt)
+	if consequence != nil {
+		bodies = append(bodies, consequence)
+	}
+	hasSiblings := false
+	for i := uint(0); i < min(stmt.NamedChildCount(), 256); i++ {
+		c := stmt.NamedChild(i)
+		switch c.Kind() {
+		case "elif_clause", "elseif_clause":
+			if !hasSiblings && consequence != nil && consequence.EndByte() > stmt.StartByte() {
+				arms = append(arms, SpanRange{StartByte: stmt.StartByte(), EndByte: consequence.EndByte(), StartRow: stmt.StartPosition().Row})
+			}
+			hasSiblings = true
+			arms = append(arms, SpanRange{StartByte: c.StartByte(), EndByte: c.EndByte(), StartRow: c.StartPosition().Row})
+			bodies = append(bodies, ifConsequence(c))
+		case "else_clause":
+			if !hasSiblings && consequence != nil && consequence.EndByte() > stmt.StartByte() {
+				if next := elseIfChild(c); next != nil {
+					arms = append(arms, SpanRange{StartByte: stmt.StartByte(), EndByte: consequence.EndByte(), StartRow: stmt.StartPosition().Row})
+					collectChainedElseIf(next, &arms, &bodies)
+					hasSiblings = true
+					continue
+				}
+				arms = append(arms, SpanRange{StartByte: stmt.StartByte(), EndByte: consequence.EndByte(), StartRow: stmt.StartPosition().Row})
+			}
+			hasSiblings = true
+			bodies = append(bodies, elseBody(c))
+		}
+	}
+	if !hasSiblings {
+		if alt := stmt.ChildByFieldName("alternative"); alt != nil && consequence != nil && consequence.EndByte() > stmt.StartByte() {
+			arms = append(arms, SpanRange{StartByte: stmt.StartByte(), EndByte: consequence.EndByte(), StartRow: stmt.StartPosition().Row})
+			collectChainedElseIf(alt, &arms, &bodies)
+		}
+	}
+	var out []NestedBlock
+	if len(arms) > 0 {
+		out = append(out, NestedBlock{Arms: arms})
+	}
+	for _, b := range bodies {
+		if b != nil && b.EndByte()-b.StartByte() >= MinNestedBlockBytes {
+			if list := innerStatementList(b); list != nil {
+				out = append(out, NestedBlock{List: list, Conditional: true})
+			}
+		}
+	}
+	return out
+}
+
+func ifConsequence(n *sitter.Node) *sitter.Node {
+	if c := n.ChildByFieldName("consequence"); c != nil {
+		return c
+	}
+	if b := n.ChildByFieldName("body"); b != nil {
+		return b
+	}
+	cond := n.ChildByFieldName("condition")
+	for i := uint(0); i < min(n.NamedChildCount(), 16); i++ {
+		c := n.NamedChild(i)
+		if !c.IsExtra() && (cond == nil || c.StartByte() >= cond.EndByte()) {
+			if innerStatementList(c) != nil {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+func elseIfChild(clause *sitter.Node) *sitter.Node {
+	var only *sitter.Node
+	for i := uint(0); i < min(clause.NamedChildCount(), 8); i++ {
+		c := clause.NamedChild(i)
+		if c.IsExtra() {
+			continue
+		}
+		if only != nil {
+			return nil
+		}
+		only = c
+	}
+	if only != nil {
+		switch only.Kind() {
+		case "if_statement", "if_expression", "if":
+			return only
+		}
+	}
+	return nil
+}
+
+func elseBody(clause *sitter.Node) *sitter.Node {
+	if b := clause.ChildByFieldName("body"); b != nil {
+		return b
+	}
+	for i := uint(0); i < min(clause.NamedChildCount(), 8); i++ {
+		if c := clause.NamedChild(i); !c.IsExtra() {
+			if innerStatementList(c) != nil {
+				return c
+			}
+		}
+	}
+	return innerStatementList(clause)
+}
+
+func collectChainedElseIf(alt *sitter.Node, arms *[]SpanRange, bodies *[]*sitter.Node) {
+	for cur := alt; cur != nil; {
+		if cur.Kind() == "else_clause" {
+			if next := elseIfChild(cur); next != nil {
+				cur = next
+				continue
+			}
+			*bodies = append(*bodies, elseBody(cur))
+			return
+		}
+		switch cur.Kind() {
+		case "if_statement", "if_expression", "if", "elsif":
+			cons := ifConsequence(cur)
+			if cons == nil {
+				return
+			}
+			*arms = append(*arms, SpanRange{StartByte: cur.StartByte(), EndByte: cons.EndByte(), StartRow: cur.StartPosition().Row})
+			*bodies = append(*bodies, cons)
+			cur = cur.ChildByFieldName("alternative")
+		default:
+			*bodies = append(*bodies, cur)
+			return
+		}
+	}
 }

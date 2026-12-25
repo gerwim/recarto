@@ -163,3 +163,73 @@ func TestFastModeSkipsContextualPass(t *testing.T) {
 		t.Fatalf("fast path cached %d contextual vectors", n)
 	}
 }
+
+func TestLongNoteMultiChunkReuseAndTailRescue(t *testing.T) {
+	if minilm.Default() == nil {
+		t.Skip("minilm asset unavailable")
+	}
+	t.Setenv("RECARTO_SEMANTIC", "1")
+	e := newAnchoredStore(t, 1)
+	const id = "rule0000"
+	ctx := t.Context()
+
+	leadOnly := "Gateway service deployment overview and rollout checklist. " +
+		" Operators verify health probes, container tags, and metrics dashboards across regions during routine maintenance windows."
+	for len(leadOnly) < longContextBodyBytes+200 {
+		leadOnly += " Routine status checks verify dashboard metrics and region health indicators."
+	}
+	withTailAnswer := leadOnly + "\n\nFix: drain active WebSocket connections before rotating the TLS certificate so handshakes do not stall."
+
+	setBody := func(body string) {
+		t.Helper()
+		if _, err := e.st.DB.Exec(`UPDATE memories SET title='Gateway rollout notes', body=? WHERE id=?`, body, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	q := RecallQuery{TaskHint: "Why do WebSocket handshakes stall when rotating the TLS certificate?"}
+	setBody(leadOnly)
+	if _, err := e.memoryVectors(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	leadScore := e.contextScores(ctx, q, []string{id})[id]
+
+	setBody(withTailAnswer)
+	if _, err := e.memoryVectors(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	tailScore := e.contextScores(ctx, q, []string{id})[id]
+	if tailScore <= leadScore+0.05 {
+		t.Fatalf("expected multi-chunk tail boost: lead=%.3f tail=%.3f", leadScore, tailScore)
+	}
+
+	var modelID string
+	var blobBytes int
+	if err := e.st.DB.QueryRow(`SELECT context_model, length(context_vec) FROM memory_vectors WHERE memory_id=?`, id).Scan(&modelID, &blobBytes); err != nil {
+		t.Fatal(err)
+	}
+	vecBytes := 4 * minilm.Dim
+	if modelID != contextChunkModelID || blobBytes < 2*vecBytes || blobBytes%vecBytes != 0 {
+		t.Fatalf("unexpected chunk vector cache: model=%q bytes=%d", modelID, blobBytes)
+	}
+
+	other, err := store.Open(e.st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if _, err := other.DB.Exec(`CREATE TABLE chunk_updates(id TEXT);
+		CREATE TRIGGER track_chunks AFTER UPDATE OF context_vec ON memory_vectors BEGIN
+		INSERT INTO chunk_updates VALUES(NEW.memory_id); END;`); err != nil {
+		t.Fatal(err)
+	}
+	reopened := New(other, nil, e.clk)
+	reused := reopened.contextScores(ctx, q, []string{id})[id]
+	if math.Abs(reused-tailScore) > 1e-6 {
+		t.Fatalf("reopened score %.6f != %.6f", reused, tailScore)
+	}
+	var writes int
+	if err := other.DB.QueryRow(`SELECT count(*) FROM chunk_updates`).Scan(&writes); err != nil || writes != 0 {
+		t.Fatalf("expected 0 cache rewrites on warm read, got %d (%v)", writes, err)
+	}
+}

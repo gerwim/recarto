@@ -48,6 +48,7 @@ type option struct {
 	// A full declaration or its entire executable body is preferable
 	// to an equally relevant fragment with missing context.
 	complete  bool
+	nested    bool // extracted from inside a larger outer control statement
 	finalizer bool // eligible only with an implementation called in this clause
 	reused    bool
 	phrase    bool
@@ -63,28 +64,34 @@ type alternatives struct {
 type selection struct {
 	preferRank  bool
 	reused      bool
+	topLevel    bool
 	passages    []Passage
 	score, cost int
 }
 
 // Prefer a window that shows both occurrences of a relevant name
-// across controls, then the cheaper representation of the same facts.
+// across controls, then a complete top-level statement over a nested
+// sub-statement, then the cheaper representation of the same facts.
 // Exact ties keep the first in stable candidate and source order.
 func (s *selection) consider(score, cost int, a option, b *option) {
 	reused := a.reused || b != nil && b.reused
+	topLevel := !a.nested && (b == nil || !b.nested)
 	if score < s.score || score == s.score && s.reused && !reused {
 		return
 	}
-	if score == s.score && s.reused == reused && cost >= s.cost {
-		return
-	}
-	// Price breaks ties between representations of a process step.
+	// Price or nesting breaks ties between representations of a process step.
 	// An unrelated, shorter implementation must not win on price alone.
-	if s.preferRank && score == s.score && len(s.passages) > 0 &&
+	if s.preferRank && score == s.score && s.reused == reused && len(s.passages) > 0 &&
 		(a.Index != s.passages[0].Index || b != nil && len(s.passages) > 1 && b.Index != s.passages[1].Index) {
 		return
 	}
-	s.score, s.cost, s.reused = score, cost, reused
+	if score == s.score && s.reused == reused && s.topLevel && !topLevel {
+		return
+	}
+	if score == s.score && s.reused == reused && s.topLevel == topLevel && cost >= s.cost {
+		return
+	}
+	s.score, s.cost, s.reused, s.topLevel = score, cost, reused, topLevel
 	s.passages = append(s.passages[:0], a.Passage)
 	if b != nil {
 		s.passages = append(s.passages, b.Passage)
@@ -114,6 +121,16 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 	// search found no link. It cannot displace a call or its target.
 	allowAlternatives := process && !slices.ContainsFunc(candidates, Candidate.connected)
 	subjects := 0
+	nestedCap := capacity
+	if len(candidates) > 1 && candidates[0].Origin != Subject {
+		reserve := 0
+		for k := 1; k < min(5, len(candidates)); k++ {
+			reserve += cost(Passage{Index: k})
+		}
+		if reserve < capacity {
+			nestedCap = capacity - reserve
+		}
+	}
 	for i, c := range candidates {
 		if c.Origin == Alternative && !allowAlternatives {
 			c.Origin = Ranked
@@ -122,7 +139,7 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 			subjects++
 		}
 		name := names.match(c.Name)
-		all := m.options(i, c, name, capacity, statementLinks(i, candidates))
+		all := m.options(i, c, name, capacity, candidates)
 		for j := range all {
 			// A full declaration with no statement boundaries contains
 			// its own name. Search already credited that spelling.
@@ -131,9 +148,23 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 			}
 			all[j].cost = cost(all[j].Passage)
 		}
+		kept := slices.DeleteFunc(all, func(o option) bool { return o.cost > capacity })
+		var topMasks []coverage
+		for _, o := range kept {
+			if !o.nested {
+				topMasks = append(topMasks, o.coverage)
+			}
+		}
+		if len(topMasks) > 0 {
+			kept = slices.DeleteFunc(kept, func(o option) bool {
+				return o.nested && slices.ContainsFunc(topMasks, func(m coverage) bool {
+					return m&o.coverage == o.coverage
+				})
+			})
+		}
 		groups[i] = alternatives{
 			source: c, name: name, scope: names.match(c.QualifiedName),
-			options: slices.DeleteFunc(all, func(o option) bool { return o.cost > capacity }),
+			options: kept,
 		}
 	}
 	anchor := -1
@@ -167,7 +198,7 @@ func Select(q Query, candidates []Candidate, capacity int, cost func(Passage) in
 			if protect && !primary.complete {
 				continue
 			}
-			m.comparePrimary(&best, primary, &group, groups[i+1:], capacity, delegation)
+			m.comparePrimary(&best, primary, &group, groups[i+1:], capacity, nestedCap, delegation)
 		}
 	}
 	// A single fragment of a long operation can show just one of
@@ -301,7 +332,7 @@ func (q Query) primarySupport(a option, group *alternatives, words coverage) int
 
 // Compare a passage on its own and, for the process leader or a named
 // subject, with each affordable source of complementary evidence.
-func (m matcher) comparePrimary(best *selection, a option, group *alternatives, rest []alternatives, capacity int, delegation bool) {
+func (m matcher) comparePrimary(best *selection, a option, group *alternatives, rest []alternatives, capacity, nestedCap int, delegation bool) {
 	q := m.Query
 	explain := a.Index == 0 && group.source.Origin == Operation
 	score := q.primaryScore(a, group)
@@ -331,7 +362,7 @@ func (m matcher) comparePrimary(best *selection, a option, group *alternatives, 
 		other := &rest[i]
 		site := m.callEvidence(a.Passage, other.source)
 		for _, b := range other.options {
-			if a.cost+b.cost > capacity {
+			if a.cost+b.cost > capacity || (a.nested || b.nested) && a.cost+b.cost > nestedCap {
 				continue
 			}
 			// A secondary helper must not displace a requested step

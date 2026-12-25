@@ -13,16 +13,18 @@ import (
 // compared to the query only once. No repository vocabulary or prompt text
 // is retained between calls.
 type conceptRanker struct {
-	query    conceptQuery
-	model    *embedding.Model
-	words    []queryWord
-	pooled   []float32
-	scores   map[string]wordScores
-	lexical  map[string]topicWords
-	prefixes sourcePrefixes
-	phrases  terms.Phrases
-	buffer   embedding.Buffer
-	fields   wordBuffer
+	query       conceptQuery
+	model       *embedding.Model
+	words       []queryWord
+	pooled      []float32
+	wordsPrompt string
+	wordsVec    []float32
+	scores      map[string]wordScores
+	lexical     map[string]topicWords
+	prefixes    sourcePrefixes
+	phrases     terms.Phrases
+	buffer      embedding.Buffer
+	fields      wordBuffer
 }
 
 type wordScores [maxConceptTerms]float64

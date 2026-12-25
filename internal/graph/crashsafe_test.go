@@ -329,7 +329,7 @@ BEGIN SELECT RAISE(FAIL, 'interrupted resolve'); END`); err != nil {
 	if err := edit("a.go"); err != nil {
 		t.Fatal(err)
 	}
-	if !e.graphFresh(ctx, wt, token) {
-		t.Error("successful hook left a pending marker")
+	if s, err := readIndexState(ctx, e.st.DB, wt); err != nil || !s.finished() || !strings.HasPrefix(s.token, "changed:") {
+		t.Errorf("successful hook left unfinished index state: %+v, %v", s, err)
 	}
 }

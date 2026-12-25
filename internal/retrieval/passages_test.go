@@ -965,3 +965,54 @@ func TestSelectFinalizerRequiresVisibleCallAndImplementation(t *testing.T) {
 		t.Errorf("standalone cleanup excerpt: %+v", got)
 	}
 }
+
+func TestSelectNestedBlocksOnlyWhenOuterStatementExceedsCapacity(t *testing.T) {
+	const innerGuard = "if quota > limit { return denyError }"
+	const unguardedExit = "return fallbackQuota"
+	pad := strings.Repeat("// padding line\n", 40)
+	outerLoop := "for _, item := range items {\n" + pad + innerGuard + "\n}\n"
+	c := body(outerLoop)
+	c.Origin = Operation
+	innerStart := strings.Index(outerLoop, innerGuard)
+	c.Definition.Statements = []graph.StatementSpan{{
+		Start: 0, End: len(outerLoop) - 1, Line: 7, Control: true,
+		Blocks: []graph.StatementGroup{{
+			Spans: []graph.StatementSpan{{
+				Start: innerStart, End: innerStart + len(innerGuard),
+				Line: 7 + strings.Count(outerLoop[:innerStart], "\n"), Control: true,
+			}},
+		}},
+	}}
+	q := Interpret("When does quota exceed the limit and return a deny error?", nil)
+	// When the outer loop cannot fit, the self-contained inner guard is selected.
+	got := Select(q, []Candidate{c}, len(innerGuard)+16, raw)
+	if len(got) != 1 || got[0].Text != innerGuard {
+		t.Fatalf("expected inner guard when outer loop exceeds budget, got %+v", got)
+	}
+	// When the complete outer loop fits, keep the outer loop rather than shrinking it.
+	other := body("log(limit)")
+	other.Origin = Operation
+	got = Select(q, []Candidate{c, other}, len(outerLoop)+len(other.Definition.Text)-5, raw)
+	if len(got) != 1 || got[0].Text != outerLoop[:len(outerLoop)-1] {
+		t.Fatalf("expected fitting outer loop to stay intact, got %+v", got)
+	}
+	// Inside a conditional branch, never lift a bare exit without an inner control.
+	outerIf := "if accountDisabled {\n" + pad + unguardedExit + "\n}\n"
+	exitStart := strings.Index(outerIf, unguardedExit)
+	cond := body(outerIf)
+	cond.Origin = Operation
+	cond.Definition.Statements = []graph.StatementSpan{{
+		Start: 0, End: len(outerIf) - 1, Line: 7, Control: true,
+		Blocks: []graph.StatementGroup{{
+			Conditional: true,
+			Spans: []graph.StatementSpan{{
+				Start: exitStart, End: exitStart + len(unguardedExit),
+				Line: 7 + strings.Count(outerIf[:exitStart], "\n"),
+			}},
+		}},
+	}}
+	qExit := Interpret("When is fallback quota returned?", nil)
+	if got := Select(qExit, []Candidate{cond}, len(unguardedExit)+32, raw); len(got) != 0 {
+		t.Fatalf("lifted bare return out of enclosing condition: %+v", got)
+	}
+}

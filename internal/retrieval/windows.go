@@ -4,24 +4,25 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/gerwim/recarto/internal/graph"
 	"github.com/gerwim/recarto/internal/terms"
 )
 
 // A window can support a different pair even if it matches the same
 // number of words. Keep distinct sets of terms and visible links until
 // the pair comparison. The bit positions correspond to candidate IDs.
-func statementLinks(index int, candidates []Candidate) []uint64 {
+func statementLinks(index int, candidates []Candidate, spans []graph.StatementSpan) []uint64 {
 	var links []uint64
-	if len(candidates) < 2 || candidates[0].Origin != Subject && candidates[0].Origin != Operation {
+	if len(spans) == 0 || len(candidates) < 2 || candidates[0].Origin != Subject && candidates[0].Origin != Operation {
 		return nil
 	}
 	d := candidates[index].Definition
 	add := func(target int, site Call) {
 		offset := site.StartByte - d.StartByte
-		for j, stmt := range d.Statements {
+		for j, stmt := range spans {
 			if stmt.Start <= offset && offset < stmt.End {
 				if links == nil {
-					links = make([]uint64, len(d.Statements))
+					links = make([]uint64, len(spans))
 				}
 				links[j] |= 1 << target
 				break
@@ -42,7 +43,27 @@ func statementLinks(index int, candidates []Candidate) []uint64 {
 	return links
 }
 
-func (m matcher) options(index int, c Candidate, name coverage, limit int, links []uint64) []option {
+type windowFacts struct {
+	words  coverage
+	calls  uint64
+	reused bool
+	phrase bool
+}
+
+type spanWindow struct {
+	start, end, line        int
+	mask                    coverage
+	control, reused, phrase bool
+}
+
+type windowSet struct {
+	seen        map[windowFacts]int
+	best        []spanWindow
+	overflow    []spanWindow
+	maxVariants int
+}
+
+func (m matcher) options(index int, c Candidate, name coverage, limit int, candidates []Candidate) []option {
 	def := c.Definition
 	if def.Text == "" {
 		return nil
@@ -74,10 +95,56 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 		}
 		return out
 	}
+	topSet := windowSet{seen: make(map[windowFacts]int), maxVariants: 64}
+	executable, hasPhrase := m.collectWindows(index, c, spans, limit, candidates, false, true, &topSet, offer)
+	offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: executable, phrase: hasPhrase})
+	// A short implementation can use none of the question's words
+	// while its adjacent contract explains the exact behavior. Only
+	// include that comment together with the whole leading definition.
+	doc := def.Documentation
+	if index == 0 && (c.Origin == Ranked || c.Origin == Operation) && executable|name == 0 &&
+		doc != "" && len(doc)+len(def.Text) <= limit {
+		if words := m.match(doc); words.count() >= 2 {
+			offer(doc+def.Text, -len(doc), def.StartLine-strings.Count(doc, "\n"), false, option{complete: true, coverage: words | executable})
+		}
+	}
+	for _, w := range append(topSet.best, topSet.overflow...) {
+		if w.mask != 0 {
+			offer(def.Text[w.start:w.end], w.start, w.line, true, option{coverage: w.mask, reused: w.reused, phrase: w.phrase})
+		}
+	}
+	// Collect inner blocks separately so a complete top-level statement
+	// is never discarded before exact JSON budgeting, while oversized
+	// loops, switches, and branches still offer self-contained windows.
+	var subSet windowSet
+	var walkNested func(list []graph.StatementSpan, parentConditional bool)
+	walkNested = func(list []graph.StatementSpan, parentConditional bool) {
+		for _, s := range list {
+			for _, g := range s.Blocks {
+				if subSet.seen == nil {
+					subSet = windowSet{seen: make(map[windowFacts]int), maxVariants: 32}
+				}
+				cond := parentConditional || g.Conditional
+				m.collectWindows(index, c, g.Spans, limit, candidates, cond, false, &subSet, offer)
+				walkNested(g.Spans, cond)
+			}
+		}
+	}
+	walkNested(spans, false)
+	for _, w := range append(subSet.best, subSet.overflow...) {
+		if w.mask != 0 {
+			offer(def.Text[w.start:w.end], w.start, w.line, true, option{coverage: w.mask, nested: true, reused: w.reused, phrase: w.phrase})
+		}
+	}
+	return out
+}
+
+func (m matcher) collectWindows(index int, c Candidate, spans []graph.StatementSpan, limit int, candidates []Candidate,
+	conditional, topLevel bool, set *windowSet, offer func(string, int, int, bool, option)) (coverage, bool) {
+	def := c.Definition
+	links := statementLinks(index, candidates, spans)
 	support := make([]coverage, len(spans))
 	var executable coverage
-	// Previous matching statement, numbered from one so zero means
-	// no occurrence. Restrict the comparison to controls that fit.
 	var last map[string]int
 	repeats := make([]int, len(spans))
 	var phrases []bool
@@ -86,7 +153,7 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 		support[i] = m.match(text)
 		// The entire try statement may crowd out the implementation of
 		// a call in its cleanup. Keep the finally keyword and all guards.
-		if index == 0 && links != nil && links[i] != 0 && s.FinallyStart > s.Start && s.FinallyStart < s.End {
+		if topLevel && index == 0 && links != nil && links[i] != 0 && s.FinallyStart > s.Start && s.FinallyStart < s.End {
 			section := def.Text[s.FinallyStart:s.End]
 			line := s.Line + strings.Count(def.Text[s.Start:s.FinallyStart], "\n")
 			offer(section, s.FinallyStart, line, true, option{coverage: m.match(section), finalizer: true})
@@ -108,42 +175,14 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 			repeats[i] = m.previousControl(last, i+1, text)
 		}
 	}
-	offer(def.Text, 0, def.StartLine, false, option{complete: true, coverage: executable, phrase: phrases != nil})
-	// A short implementation can use none of the question's words
-	// while its adjacent contract explains the exact behavior. Only
-	// include that comment together with the whole leading definition.
-	doc := def.Documentation
-	if index == 0 && (c.Origin == Ranked || c.Origin == Operation) && executable|name == 0 &&
-		doc != "" && len(doc)+len(def.Text) <= limit {
-		if words := m.match(doc); words.count() >= 2 {
-			offer(doc+def.Text, -len(doc), def.StartLine-strings.Count(doc, "\n"), false, option{complete: true, coverage: words | executable})
-		}
-	}
-	// Only render one contiguous representative per distinct set of
-	// facts. For unusually varied bodies fall back to grouping additional
-	// windows by support count, bounding the amount of serialization.
-	const maxVariants = 64
-	type facts struct {
-		words  coverage
-		calls  uint64
-		reused bool
-		phrase bool
-	}
-	type window struct {
-		start, end, line        int
-		mask                    coverage
-		control, reused, phrase bool
-	}
-	seen := make(map[facts]int)
-	var best, overflow []window
 	for i, s := range spans {
 		// A fallthrough return by itself can imply the opposite of a
 		// preceding guard. Offer it only together with that condition.
 		if s.FollowsGuard {
 			continue
 		}
-		var key facts
-		control := false
+		var key windowFacts
+		control, anyControl := false, false
 		for j := i; j < len(spans); j++ {
 			end := spans[j].End
 			if end-s.Start > limit {
@@ -156,9 +195,15 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 			if links != nil {
 				key.calls |= links[j]
 			}
+			anyControl = anyControl || spans[j].Control
 			control = control || spans[j].Control && support[j] != 0
-			if i == 0 && j == len(spans)-1 {
+			if topLevel && i == 0 && j == len(spans)-1 {
 				offer(def.Text[s.Start:end], s.Start, s.Line, true, option{complete: true, coverage: key.words, phrase: key.phrase})
+				continue
+			}
+			// Inside a conditional branch, never lift bare statements
+			// or exits without at least one self-headed inner control.
+			if conditional && !anyControl {
 				continue
 			}
 			// Extending the same window with no new evidence can only
@@ -166,30 +211,25 @@ func (m matcher) options(index int, c Candidate, name coverage, limit int, links
 			if key.words == 0 || key == before && hadControl == control {
 				continue
 			}
-			var w *window
-			if k, ok := seen[key]; ok {
-				w = &best[k]
-			} else if len(best) < maxVariants {
-				seen[key] = len(best)
-				best = append(best, window{})
-				w = &best[len(best)-1]
+			var w *spanWindow
+			if k, ok := set.seen[key]; ok {
+				w = &set.best[k]
+			} else if len(set.best) < set.maxVariants {
+				set.seen[key] = len(set.best)
+				set.best = append(set.best, spanWindow{})
+				w = &set.best[len(set.best)-1]
 			} else {
-				if overflow == nil {
-					overflow = make([]window, len(m.residual)+m.numbers.count()+1)
+				if set.overflow == nil {
+					set.overflow = make([]spanWindow, len(m.residual)+m.numbers.count()+1)
 				}
-				w = &overflow[m.support(key.words)]
+				w = &set.overflow[m.support(key.words)]
 			}
 			if w.mask == 0 || control && !w.control || control == w.control && end-s.Start < w.end-w.start {
-				*w = window{s.Start, end, s.Line, key.words, control, key.reused, key.phrase}
+				*w = spanWindow{s.Start, end, s.Line, key.words, control, key.reused, key.phrase}
 			}
 		}
 	}
-	for _, w := range append(best, overflow...) {
-		if w.mask != 0 {
-			offer(def.Text[w.start:w.end], w.start, w.line, true, option{coverage: w.mask, reused: w.reused, phrase: w.phrase})
-		}
-	}
-	return out
+	return executable, phrases != nil
 }
 
 // A branch can choose a value that the next loop or branch uses.

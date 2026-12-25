@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"math"
+	"strings"
 	"sync"
 )
 
@@ -133,4 +134,87 @@ func (b *Buffer) pool(m *Model, text string) float32 {
 		return 0
 	}
 	return float32(1 / math.Sqrt(norm2))
+}
+
+// BestHalfWindow scores half-overlapping windows of width 2*half over
+// words against a unit query vector, tokenizing and summing each half
+// block once and joining only the winning slice.
+func (b *Buffer) BestHalfWindow(m *Model, words []string, half int, query []float32) string {
+	if m == nil || half <= 0 || len(words) == 0 || len(query) != modelDim {
+		return ""
+	}
+	m.load()
+	if m.failed {
+		return ""
+	}
+	sumWords := func(dst *[modelDim]float32, slice []string) bool {
+		b.ids = b.ids[:0]
+		for _, w := range slice {
+			b.ids = m.tokenizer.encode(b.ids, w, maxPieces, -1)
+			if len(b.ids) >= maxPieces {
+				b.ids = b.ids[:maxPieces]
+				break
+			}
+		}
+		clear(dst[:])
+		if len(b.ids) == 0 {
+			return false
+		}
+		for _, id := range b.ids {
+			row := int(id) * modelDim
+			scale := m.scales[id]
+			for col := range modelDim {
+				dst[col] += scale * float32(int8(m.data[row+col]))
+			}
+		}
+		return true
+	}
+
+	var prev [modelDim]float32
+	prevOK := sumWords(&prev, words[:min(len(words), half)])
+	if len(words) <= half {
+		if !prevOK {
+			return ""
+		}
+		var dot, norm2 float64
+		for col := range modelDim {
+			x := float64(prev[col])
+			dot += float64(query[col]) * x
+			norm2 += x * x
+		}
+		if norm2 > 0 && dot/math.Sqrt(norm2) > 0 {
+			return strings.Join(words, " ")
+		}
+		return ""
+	}
+
+	var best float64
+	bestLo, bestHi := 0, 0
+	for i := 0; ; i += half {
+		end := min(len(words), i+2*half)
+		var curr [modelDim]float32
+		currOK := sumWords(&curr, words[i+half:end])
+		if prevOK || currOK {
+			var dot, norm2 float64
+			for col := range modelDim {
+				x := float64(prev[col] + curr[col])
+				dot += float64(query[col]) * x
+				norm2 += x * x
+			}
+			if norm2 > 0 {
+				if s := dot / math.Sqrt(norm2); s > best {
+					best = s
+					bestLo, bestHi = i, end
+				}
+			}
+		}
+		if i+2*half >= len(words) {
+			break
+		}
+		prev, prevOK = curr, currOK
+	}
+	if bestHi > bestLo {
+		return strings.Join(words[bestLo:bestHi], " ")
+	}
+	return ""
 }

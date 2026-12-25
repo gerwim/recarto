@@ -101,48 +101,188 @@ func matchingPassage(text string, width, lo, hi int) string {
 	return strings.TrimLeftFunc(text[start:], unicode.IsSpace)
 }
 
-// Find the first span covering the most distinct query words. Storing
-// only each term's last position bounds space independently of body size.
-// Fold for comparison only, retaining the offsets in the original UTF-8.
+// Find the first span covering the strongest set of distinct query terms,
+// matching regular English singular/plural variants with slight preference
+// for the caller's exact spelling.
 func bestTerms(text, hint string, width int) (lo, hi int) {
 	const maxTerms = 24
-	query := make(map[string]int)
-	for _, raw := range terms.CodeWords(terms.Focus(hint)) {
+	focused := terms.Focus(hint)
+	var qWords []string
+	qExact := make(map[string]int)
+	qStem := make(map[string]int)
+	qAbbrev := make(map[string]int)
+	for _, raw := range terms.CodeWords(focused) {
 		word := terms.Fold(terms.SingularAcronym(raw))
 		if len(word) < 2 || terms.IsPromptWord(word) {
 			continue
 		}
-		if _, ok := query[word]; !ok {
-			query[word] = len(query)
+		stem := excerptStem(word)
+		abbr := excerptAbbrev(stem)
+		if _, ok := qExact[word]; ok {
+			continue
 		}
-		if len(query) == maxTerms {
+		if _, ok := qStem[stem]; ok {
+			continue
+		}
+		if abbr != "" {
+			if _, ok := qAbbrev[abbr]; ok {
+				continue
+			}
+		}
+		slot := len(qWords)
+		qExact[word] = slot
+		qStem[stem] = slot
+		if abbr != "" {
+			qAbbrev[abbr] = slot
+		}
+		qWords = append(qWords, word)
+		if len(qWords) == maxTerms {
 			break
 		}
 	}
-	if len(query) == 0 {
+	if len(qWords) == 0 {
 		return 0, 0
 	}
-	var last [maxTerms]int
-	best := 0
+	_, queryMentionsTest := qStem["test"]
+	type spanHit struct {
+		start, end int
+		slot       int
+		weight     float64
+	}
+	var hits []spanHit
 	for i, raw := range terms.IndexWords(text) {
-		slot, ok := query[terms.Fold(terms.SingularAcronym(raw))]
-		if !ok || len(raw) > width {
+		if len(raw) > width {
 			continue
 		}
-		last[slot] = i + 1
-		start, end, count := i, i+len(raw), 0
-		for _, pos := range last[:len(query)] {
-			if pos > 0 && end-(pos-1) <= width {
-				start = min(start, pos-1)
-				count++
+		folded := terms.Fold(terms.SingularAcronym(raw))
+		if len(folded) < 2 {
+			continue
+		}
+		slot, ok := qExact[folded]
+		weight := 1.0
+		if !ok {
+			stem := excerptStem(folded)
+			slot, ok = qStem[stem]
+			weight = 0.95
+			if !ok {
+				if abbr := excerptAbbrev(stem); abbr != "" {
+					slot, ok = qAbbrev[abbr]
+					weight = 0.90
+				}
 			}
 		}
-		if count > best {
-			lo, hi, best = start, end, count
-			if best == len(query) {
+		if !ok {
+			continue
+		}
+		if !queryMentionsTest && inTestIdentifier(text, i) {
+			weight *= 0.70
+		}
+		if len(hits) > 0 && hits[len(hits)-1].start == i && hits[len(hits)-1].slot == slot {
+			if i+len(raw) > hits[len(hits)-1].end {
+				hits[len(hits)-1].end = i + len(raw)
+			}
+			if weight > hits[len(hits)-1].weight {
+				hits[len(hits)-1].weight = weight
+			}
+			continue
+		}
+		hits = append(hits, spanHit{start: i, end: i + len(raw), slot: slot, weight: weight})
+	}
+	var best float64
+	for k, h := range hits {
+		var slotBest [maxTerms]float64
+		start, end := h.start, h.end
+		for j := k; j >= 0; j-- {
+			prev := hits[j]
+			if end-prev.start > width {
 				break
 			}
+			if prev.weight > slotBest[prev.slot] {
+				start = min(start, prev.start)
+				slotBest[prev.slot] = prev.weight
+			}
+		}
+		var score float64
+		for s := range qWords {
+			score += slotBest[s]
+		}
+		if score > best+1e-9 {
+			lo, hi, best = start, end, score
 		}
 	}
 	return lo, hi
+}
+
+func inTestIdentifier(text string, pos int) bool {
+	start := pos
+	for start > 0 {
+		c := text[start-1]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' {
+			start--
+			continue
+		}
+		break
+	}
+	rest := text[start:]
+	return len(rest) > 4 && strings.HasPrefix(rest, "Test") && rest[4] >= 'A' && rest[4] <= 'Z' ||
+		strings.HasPrefix(rest, "test_")
+}
+
+func excerptStem(w string) string {
+	if len(w) >= 5 && strings.HasSuffix(w, "ies") {
+		return w[:len(w)-3] + "y"
+	}
+	if len(w) >= 5 && (strings.HasSuffix(w, "ches") || strings.HasSuffix(w, "shes") || strings.HasSuffix(w, "xes") || strings.HasSuffix(w, "sses")) {
+		return w[:len(w)-2]
+	}
+	if len(w) >= 4 && !strings.HasSuffix(w, "ss") && !strings.HasSuffix(w, "us") && !strings.HasSuffix(w, "is") {
+		return strings.TrimSuffix(w, "s")
+	}
+	return w
+}
+
+// Map common software prose nouns and their standard code abbreviations
+// to a shared token at lower weight than exact or plural matches.
+func excerptAbbrev(stem string) string {
+	switch stem {
+	case "cfg", "config", "configuration":
+		return "config"
+	case "doc", "documentation":
+		return "doc"
+	case "repo", "repository":
+		return "repo"
+	case "tx", "txn", "transaction":
+		return "tx"
+	case "ctx", "context":
+		return "ctx"
+	case "dir", "directory":
+		return "dir"
+	case "arg", "argument":
+		return "arg"
+	case "param", "parameter":
+		return "param"
+	case "ref", "reference":
+		return "ref"
+	case "def", "definition":
+		return "def"
+	case "env", "environment":
+		return "env"
+	case "db", "database":
+		return "db"
+	case "msg", "message":
+		return "msg"
+	case "err", "error":
+		return "err"
+	case "auth", "authentication":
+		return "auth"
+	case "impl", "implementation":
+		return "impl"
+	case "spec", "specification":
+		return "spec"
+	case "pkg", "package":
+		return "pkg"
+	case "cmd", "command":
+		return "cmd"
+	}
+	return ""
 }

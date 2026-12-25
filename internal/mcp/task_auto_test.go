@@ -235,3 +235,32 @@ export function settle_account(units: number) {
 		t.Errorf("missing cleanup condition, call or implementation: %+v", got)
 	}
 }
+
+func TestTaskAutoRankedWhereIncludesSourceAndPreservesLocations(t *testing.T) {
+	t.Setenv("RECARTO_SEMANTIC", "0")
+	a := passageApp(t, map[string]string{
+		"redirect.go": `package redirect
+func DefaultRedirectStatus(code int) int {
+	if code == 0 {
+		return 302
+	}
+	return code
+}
+func RedirectStatus(path string) string { return path }
+func RedirectTargetStatus(path string) string { return path }
+`,
+	})
+	got, err := GetTaskContext(t.Context(), a, TaskContextInput{
+		Task:        "Where is the default redirect status code chosen?",
+		Evidence:    "auto_v1",
+		TokenBudget: 550,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBudget(t, got, got.BudgetUsed, 550)
+	if len(got.Symbols) != 3 || !strings.Contains(got.Symbols[0].Snippet+got.Symbols[0].Excerpt, "return 302") ||
+		got.Symbols[1].Snippet != "" || got.Symbols[2].Snippet != "" {
+		t.Fatalf("expected leading source and ranked location alternatives, got %+v", got)
+	}
+}

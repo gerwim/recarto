@@ -7,12 +7,11 @@ import (
 	"strings"
 
 	"github.com/gerwim/recarto/internal/embedding/minilm"
-	"github.com/gerwim/recarto/internal/terms"
 )
 
 // Body matches are useful for locating an implementation. Usage questions
 // ("How do I ...?") and explicit navigation retain the API ranking.
-var implementationLead = regexp.MustCompile("(?i)" + terms.RequestLead + `(?:where|what|when|why)\s+`)
+var implementationLead = regexp.MustCompile("(?i)" + sentenceLead + `(?:where|what|when|why)\s+`)
 
 type sourcePolicy uint8
 
@@ -109,12 +108,29 @@ func (q conceptQuery) expansion(ranked []*conceptHit, mode semanticMode) concept
 
 // Select each retrieval path from the original declarations. Extra
 // candidates must never count as independent grounds for opening a page.
-func (e *Engine) expandConcept(ctx context.Context, wt, lang string, r *conceptRanker, ranked []*conceptHit, hits []conceptHit, mode semanticMode) ([]*conceptHit, error) {
+func (e *Engine) expandConcept(ctx context.Context, wt, lang string, r *conceptRanker, ranked []*conceptHit, hits []conceptHit, eligible []*conceptHit, mode semanticMode) ([]*conceptHit, error) {
 	plan := r.query.expansion(ranked, mode)
+	var lexicalSet, eligibleSet map[string]bool
+	if len(hits) > 0 {
+		lexicalSet = make(map[string]bool, len(hits))
+		for i := range hits {
+			if hits[i].result.NodeID != "" && !hits[i].result.IsTest() {
+				lexicalSet[hits[i].result.NodeID] = true
+			}
+		}
+	}
+	if len(eligible) > 0 {
+		eligibleSet = make(map[string]bool, len(eligible))
+		for _, h := range eligible {
+			if h.result.NodeID != "" && !h.result.IsTest() {
+				eligibleSet[h.result.NodeID] = true
+			}
+		}
+	}
 	var recall semanticRecall
 	var err error
 	if plan.documents {
-		recall, err = e.semanticHits(ctx, wt, lang, r, len(productionHits(ranked)) > 0)
+		recall, err = e.semanticHits(ctx, wt, lang, r, len(productionHits(ranked)) > 0, lexicalSet)
 		if err != nil {
 			return nil, err
 		}
@@ -137,7 +153,7 @@ func (e *Engine) expandConcept(ctx context.Context, wt, lang string, r *conceptR
 			checkout.include(docs[i].result.Path)
 		}
 	}
-	ranked, err = e.addSourceEvidence(ctx, &checkout, lang, r, ranked, plan)
+	ranked, err = e.addSourceEvidence(ctx, &checkout, lang, r, ranked, plan, lexicalSet, eligibleSet)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +171,7 @@ func (e *Engine) expandConcept(ctx context.Context, wt, lang string, r *conceptR
 	return ranked, nil
 }
 
-func (e *Engine) addSourceEvidence(ctx context.Context, checkout *sourceCheckout, lang string, r *conceptRanker, ranked []*conceptHit, plan conceptExpansion) ([]*conceptHit, error) {
+func (e *Engine) addSourceEvidence(ctx context.Context, checkout *sourceCheckout, lang string, r *conceptRanker, ranked []*conceptHit, plan conceptExpansion, lexicalSet, eligibleSet map[string]bool) ([]*conceptHit, error) {
 	policy := plan.policy
 	if policy == declarationsOnly {
 		return ranked, nil
@@ -163,7 +179,7 @@ func (e *Engine) addSourceEvidence(ctx context.Context, checkout *sourceCheckout
 	ranking := r.sourceRanking(policy, len(ranked) > 0)
 	if plan.passages && ranking.semantic != nil {
 		if model := minilm.Default(); model != nil {
-			ranking.passages = &passageWindow{model: model, descriptions: &e.descriptions, unanchored: len(ranked) == 0}
+			ranking.passages = &passageWindow{model: model, descriptions: &e.descriptions, unanchored: len(ranked) == 0, lexical: lexicalSet, eligible: eligibleSet}
 		}
 	}
 	if policy == confirmedLocations && ranking.passages == nil {

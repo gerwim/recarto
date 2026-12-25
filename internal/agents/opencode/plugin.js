@@ -100,7 +100,7 @@ const setup = async (ctx) => {
       if (event.tools?.execute && event.system.some((p) => p.text?.includes("get_task_context"))) {
         event.system.push({
           type: "text",
-          text: 'Discover only the needed tool with search({namespace:"recarto",query:"get_task_context",limit:1}). For code with tests or history, first use tools.recarto.get_task_context({task:"symbol or question",include_snippet:true}) alone. Fetch only missing details.',
+          text: 'Discover only the needed tool with search({namespace:"recarto",query:"get_task_context",limit:1}). For repo questions, code, settings or history, first use tools.recarto.get_task_context({task:"original question",evidence:"auto_v1"}) alone. Fetch only missing details.',
         });
       }
       for (const text of await context.next(event.sessionID)) event.system.push({ type: "text", text });

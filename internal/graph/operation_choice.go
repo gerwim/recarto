@@ -49,7 +49,7 @@ func examplePath(path string) bool {
 			return false
 		}
 		switch strings.ToLower(dir) {
-		case "examples", "samples", "benchmarks", "benches":
+		case "example", "examples", "sample", "samples", "bench", "benches", "benchmark", "benchmarks":
 			return true
 		}
 		path = rest

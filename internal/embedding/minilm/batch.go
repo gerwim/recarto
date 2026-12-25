@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 )
 
-const maxWorkers = 4
+const maxWorkers = 8
 
 // EmbedBatch preserves input order. Empty, cancelled or unavailable
 // embeddings have a nil slot, just as in Embed. The encoder's global

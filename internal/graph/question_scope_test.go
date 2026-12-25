@@ -26,6 +26,9 @@ func TestScopeNamesOnlyNarrowOrdinaryQuestions(t *testing.T) {
 		{"How does \x60Notify\x60 handle Orbit events?", nil},
 		{"How does the server handle Orbit events in service.go?", nil},
 		{"Where do we parse the timeout of 5m?", nil},
+		{"Several nested routers failed. What keeps collapsing them?", nil},
+		{"I moved January 31 forward and landed on Sunday. Why did Orbit reject it?", []string{"Orbit"}},
+		{"WebSocket frames stalled. Where do we flush the socket?", []string{"WebSocket"}},
 	} {
 		got, _ := parseConcept(tc.text).scopeNames()
 		if !slices.Equal(got, tc.want) {

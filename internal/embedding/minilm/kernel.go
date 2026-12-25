@@ -114,3 +114,25 @@ func gelu(v []float32) {
 		C.rc_gelu(fastKernel, C.int(len(v)), (*C.float)(&v[0]), (*C.float)(&geluTable[0]), C.int(geluResolution))
 	}
 }
+
+func (l *linear) offsetPtr() *C.int32_t {
+	if fastKernel == C.RC_VNNI {
+		return (*C.int32_t)(&l.offset[0])
+	}
+	return nil
+}
+
+func (b *block) forward(w *workspace, n int) {
+	C.rc_layer(fastKernel, C.int(n), C.int(Dim), C.int(inner),
+		(*C.float)(&w.hidden[0]), (*C.float)(&w.temp[0]), (*C.float)(&w.expanded[0]),
+		(*C.schar)(&w.quant[0]), (*C.float)(&w.scales[0]),
+		(*C.uchar)(&b.query.data[0]), b.query.offsetPtr(), (*C.float)(&b.query.scales[0]), (*C.float)(&b.query.bias[0]),
+		(*C.uchar)(&b.key.data[0]), b.key.offsetPtr(), (*C.float)(&b.key.scales[0]), (*C.float)(&b.key.bias[0]),
+		(*C.uchar)(&b.value.data[0]), b.value.offsetPtr(), (*C.float)(&b.value.scales[0]), (*C.float)(&b.value.bias[0]),
+		(*C.uchar)(&b.projection.data[0]), b.projection.offsetPtr(), (*C.float)(&b.projection.scales[0]), (*C.float)(&b.projection.bias[0]),
+		(*C.float)(&b.attention.scale[0]), (*C.float)(&b.attention.bias[0]),
+		(*C.uchar)(&b.up.data[0]), b.up.offsetPtr(), (*C.float)(&b.up.scales[0]), (*C.float)(&b.up.bias[0]),
+		(*C.uchar)(&b.down.data[0]), b.down.offsetPtr(), (*C.float)(&b.down.scales[0]), (*C.float)(&b.down.bias[0]),
+		(*C.float)(&b.output.scale[0]), (*C.float)(&b.output.bias[0]),
+		(*C.float)(&geluTable[0]), C.int(geluResolution))
+}

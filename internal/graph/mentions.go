@@ -54,8 +54,10 @@ func ParseTaskRequest(req terms.Request) TaskHints {
 	return h
 }
 
-var processQuestion = regexp.MustCompile(`(?i)` + terms.RequestLead + `(?:how|where|what|when|which|why)\s+`)
-var howQuestion = regexp.MustCompile("(?i)" + terms.RequestLead + `how\s+`)
+const sentenceLead = `(?:` + terms.RequestLead + `|[.?!\n,:]\s+(?:please )?(?:(?:can|could|would) you (?:please )?)?)`
+
+var processQuestion = regexp.MustCompile(`(?i)` + sentenceLead + `(?:how|where|what|when|which|why)\s+`)
+var howQuestion = regexp.MustCompile("(?i)" + sentenceLead + `how\s+`)
 
 func (h TaskHints) unscoped(intent searchIntent) bool {
 	return intent == implementationSearch && len(h.Files) == 0 && !h.Definition && !h.TypeQuestion() &&

@@ -39,35 +39,11 @@ func (m *Model) encode(ctx context.Context, w *workspace, ids []int32) []float32
 		}
 	}
 	m.embedding.apply(hidden, nil)
-	width := n * Dim
-	tmp, expanded := w.temp[:width], w.expanded[:n*inner]
-	// Attention needs four token matrices. Their last consumer is
-	// quantize, so the feed-forward layer can reuse the same storage.
-	query, key := expanded[:width], expanded[width:2*width]
-	value, mixed := expanded[2*width:3*width], expanded[3*width:]
 	for i := range m.layers {
 		if ctx.Err() != nil {
 			return nil
 		}
-		layer := &m.layers[i]
-
-		// Multi-head self-attention, residual connection and normalization.
-		w.quantize(hidden, n)
-		layer.query.mul(w, n, query)
-		layer.key.mul(w, n, key)
-		layer.value.mul(w, n, value)
-		attention(n, query, key, value, mixed)
-		w.quantize(mixed, n)
-		layer.projection.mul(w, n, tmp)
-		layer.attention.apply(tmp, hidden)
-
-		// Feed-forward network and the second residual connection.
-		w.quantize(tmp, n)
-		layer.up.mul(w, n, expanded)
-		gelu(expanded)
-		w.quantize(expanded, n)
-		layer.down.mul(w, n, hidden)
-		layer.output.apply(hidden, tmp)
+		m.layers[i].forward(w, n)
 	}
 
 	// Mean pooling followed by normalization cancels the 1/n factor.

@@ -16,7 +16,7 @@ var framingWords = vocabulary(`
   implementation include including information inspect investigate investigation issue know latest learn
   line lines ll location locations look looking making minimal name names new no now numbers only out patch
   path paths point pointer pointers prefer problem project propose provide question questions quick read
-  release relevant reply repo report repository request response review right safely say see seeing short solution
+  release relevant reply repo report repository review right safely say see seeing short solution
   something source specific specifically start step steps sure take task thanks think today trace trying
   understand use ve want work working works yet
 `)
@@ -148,8 +148,10 @@ func classifySentence(s string) sentenceRole {
 		}
 	} else {
 		// Be conservative about short instructions containing a new
-		// subject. Keep a clause led by a specific name or action.
-		if content <= guidance*2 && (framingWords[first] || IsPromptWord(first) || first == "i") {
+		// subject. Keep a clause led by a specific name or action, or a
+		// factual scenario with at least two domain words.
+		if content <= guidance*2 && (framingWords[first] || first == "please" || first == "also" ||
+			(IsPromptWord(first) || first == "i") && (content < 2 || content*2 <= guidance)) {
 			return supporting
 		}
 	}

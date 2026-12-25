@@ -159,3 +159,77 @@ func TestStatementFlowRecognizesMultiwayBranches(t *testing.T) {
 		})
 	}
 }
+
+func TestCallableBodyUnwrapsTemplatesAndReturnMacros(t *testing.T) {
+	for _, tc := range []struct {
+		name, lang, code string
+	}{
+		{"cpp_template", "cpp", "template <typename T>\nT clamp_val(T x) { if (x < 0) { return 0; } return x; }"},
+		{"cpp_macro", "cpp", "CLI11_INLINE std::string escape_bin(const std::string &s) { for (char c : s) { if (c == 'x') return s; } return s; }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte(tc.code)
+			tree := grammar.ParseFragment(tc.lang, src)
+			if tree == nil {
+				t.Fatal("missing tree")
+			}
+			defer tree.Close()
+			b := CallableBodyAt(tree.RootNode(), 0, uint(len(src)))
+			if b == nil || StatementList(b) == nil {
+				t.Fatalf("missing callable statement list for %s: %v", tc.name, tree.RootNode().ToSexp())
+			}
+		})
+	}
+}
+
+func TestNestedBlocksDecomposeOversizedControls(t *testing.T) {
+	pad := "/*" + string(make([]byte, 520)) + "*/"
+	for i := range len(pad) - 4 {
+		if pad[i+2] == 0 {
+			pad = pad[:i+2] + "x" + pad[i+3:]
+		}
+	}
+	pyPad := "#" + pad[2:len(pad)-2]
+	for _, tc := range []struct {
+		name, lang, code string
+	}{
+		{"go_loop", "go", "func f(items []int) int {\n for _, x := range items {\n  " + pad + "\n  if x > 9 { return x }\n }\n return 0\n}"},
+		{"python_elif", "python", "def f(rv):\n    if rv is None:\n        " + pyPad + "\n        return 0\n    elif isinstance(rv, dict):\n        return 1\n"},
+		{"csharp_switch", "csharp", "class W { bool Check(int mode) {\n switch (mode) {\n  case 1:\n   " + pad + "\n   return true;\n  case 2:\n   return false;\n }\n return true;\n} }"},
+		{"php_switch", "php", "<?php function tok($s) {\n switch ($s) {\n  case 1:\n   " + pad + "\n   return 'a';\n  case 2:\n   return 'b';\n }\n}"},
+		{"rust_match", "rust", "fn f(x: i32) -> i32 {\n match x {\n  1 => {\n   " + pad + "\n   10\n  }\n  _ => 20,\n }\n}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte(tc.code)
+			tree := grammar.ParseFragment(tc.lang, src)
+			if tree == nil {
+				t.Fatal("missing tree")
+			}
+			defer tree.Close()
+			fn := tree.RootNode().NamedChild(0)
+			if tc.lang == "csharp" {
+				fn = CallableBody(fn.ChildByFieldName("body").NamedChild(0))
+			} else if tc.lang == "php" {
+				fn = CallableBody(tree.RootNode().NamedChild(1))
+			} else {
+				fn = CallableBody(fn)
+			}
+			list := StatementList(fn)
+			if list == nil || list.NamedChildCount() == 0 {
+				t.Fatalf("missing top-level list: %s", tree.RootNode().ToSexp())
+			}
+			found := false
+			for i := uint(0); i < list.NamedChildCount(); i++ {
+				if n := StatementNode(list.NamedChild(i)); n != nil {
+					if b := NestedBlocks(n); len(b) > 0 {
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("expected nested blocks for %s: %s", tc.name, tree.RootNode().ToSexp())
+			}
+		})
+	}
+}

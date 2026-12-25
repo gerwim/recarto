@@ -68,7 +68,7 @@ type semanticRecall struct {
 // The compact scan only proposes candidates. A second, contextual
 // encoder checks their descriptions against the same focused terms.
 // Release the SQLite read snapshot before running the encoder.
-func (e *Engine) semanticHits(ctx context.Context, wt, lang string, r *conceptRanker, anchored bool) (semanticRecall, error) {
+func (e *Engine) semanticHits(ctx context.Context, wt, lang string, r *conceptRanker, anchored bool, lexicalSet map[string]bool) (semanticRecall, error) {
 	model := minilm.Default()
 	if model == nil {
 		return semanticRecall{}, nil
@@ -92,11 +92,11 @@ func (e *Engine) semanticHits(ctx context.Context, wt, lang string, r *conceptRa
 	if len(top) == 0 {
 		return semanticRecall{}, nil
 	}
-	query, docs := e.descriptions.encode(ctx, model, strings.Join(r.query.words, " "), top, semanticDescription)
+	query, docs := r.encodeWords(ctx, &e.descriptions, model, top, semanticDescription)
 	if err := ctx.Err(); err != nil {
 		return semanticRecall{}, err
 	}
-	return semanticRecall{candidates: hits, selected: r.selectSemantic(top, query, docs, anchored)}, nil
+	return semanticRecall{candidates: hits, selected: r.selectSemantic(top, query, docs, anchored, lexicalSet)}, nil
 }
 
 const (
@@ -137,7 +137,7 @@ func semanticDescription(h *conceptHit) string {
 	return strings.Join(searchWords(text, 16), " ")
 }
 
-func (r *conceptRanker) selectSemantic(hits []*conceptHit, query []float32, docs [][]float32, anchored bool) []conceptHit {
+func (r *conceptRanker) selectSemantic(hits []*conceptHit, query []float32, docs [][]float32, anchored bool, lexicalSet map[string]bool) []conceptHit {
 	lexical := newConceptRanker(r.query, nil)
 	var selected []conceptHit
 	// Allow a little more latitude for companions of a confirmed
@@ -155,9 +155,14 @@ func (r *conceptRanker) selectSemantic(hits []*conceptHit, query []float32, docs
 		b := lexical.describe(h)
 		// With no independent match, a similar name alone is too weak.
 		// Require a high-confidence description and a term outside the
-		// name in the owner, path or documentation to admit the group.
+		// name in the owner, path or documentation to admit the group,
+		// or independent lexical-window agreement, or a strong documented
+		// description that does not merely echo a matching name.
 		outside := (b.scope | b.doc) &^ b.name
-		if sim >= .5 && outside != 0 {
+		hasBody := h.result.form != parse.BodyUnknown
+		if sim >= .5 && outside != 0 ||
+			hasBody && lexicalSet[h.result.NodeID] && outside != 0 && sim >= .41 ||
+			hasBody && sim >= .54 && h.documentation != "" && b.name == 0 {
 			supported = true
 		}
 		h.result.Score = r.scoreFields(h, 0).score + sim

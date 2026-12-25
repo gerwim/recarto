@@ -53,24 +53,32 @@ func (e *Engine) rankQuestion(ctx context.Context, q conceptQuery, ranked []*con
 }
 
 // A search and a subsequent task lookup often consider the same code.
-// Cache at most 256 immutable document vectors (384 KiB of floats) per
-// engine. A digest covers every input to the encoder, including comments.
+// Cache at most 2048 immutable document vectors (~3 MiB of floats) per
+// engine so multi-pass sessions do not evict earlier declarations. A
+// digest covers every input to the encoder, including comments.
 // Never cache prompts.
-type descriptionCache [256]atomic.Pointer[encodedDescription]
+const descriptionBuckets = 2048
+
+type descriptionCache [descriptionBuckets]atomic.Pointer[encodedDescription]
 
 type encodedDescription struct {
 	key    [sha256.Size]byte
 	vector []float32
 }
 
-// Use a few independent bytes of the digest as alternate slots. The
-// original slot is the victim if all are occupied. Readers always
-// check the complete key, even when writers race to fill a slot.
+// Use independent 16-bit slices of the digest as alternate slots. The
+// first slot is the victim if all are occupied. Readers always check
+// the complete key, even when writers race to fill a slot.
 const descriptionSlots = 8
 
+func descriptionSlot(key [sha256.Size]byte, probe int) int {
+	off := 2 * probe
+	return int(uint16(key[off])|uint16(key[off+1])<<8) & (descriptionBuckets - 1)
+}
+
 func (c *descriptionCache) lookup(key [sha256.Size]byte) []float32 {
-	for _, i := range key[:descriptionSlots] {
-		item := c[i].Load()
+	for j := range descriptionSlots {
+		item := c[descriptionSlot(key, j)].Load()
 		if item == nil {
 			break // slots fill but are never cleared
 		}
@@ -82,15 +90,16 @@ func (c *descriptionCache) lookup(key [sha256.Size]byte) []float32 {
 }
 
 func (c *descriptionCache) remember(item *encodedDescription) {
-	for _, i := range item.key[:descriptionSlots] {
-		if c[i].CompareAndSwap(nil, item) {
+	for j := range descriptionSlots {
+		slot := descriptionSlot(item.key, j)
+		if c[slot].CompareAndSwap(nil, item) {
 			return
 		}
-		if cached := c[i].Load(); cached != nil && cached.key == item.key {
+		if cached := c[slot].Load(); cached != nil && cached.key == item.key {
 			return
 		}
 	}
-	c[item.key[0]].Store(item)
+	c[descriptionSlot(item.key, 0)].Store(item)
 }
 
 func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prompt string, hits []*conceptHit, document func(*conceptHit) string) ([]float32, [][]float32) {
@@ -103,10 +112,29 @@ func (c *descriptionCache) encode(ctx context.Context, model *minilm.Model, prom
 	return v[0], v[1:]
 }
 
+// Reuse the focused query-words vector across retrieval passes within one
+// request without ever storing the prompt in the shared description cache.
+func (r *conceptRanker) encodeWords(ctx context.Context, cache *descriptionCache, model *minilm.Model, hits []*conceptHit, document func(*conceptHit) string) ([]float32, [][]float32) {
+	if r.wordsPrompt == "" {
+		r.wordsPrompt = strings.Join(r.query.words, " ")
+	}
+	batch := make([]rankingText, len(hits)+1)
+	batch[0] = rankingText{text: r.wordsPrompt, vector: r.wordsVec}
+	for i, h := range hits {
+		batch[i+1] = rankingText{text: document(h), declaration: true}
+	}
+	v := cache.encodeBatch(ctx, model, batch)
+	if r.wordsVec == nil {
+		r.wordsVec = v[0]
+	}
+	return v[0], v[1:]
+}
+
 // By default, text is local to this request. Only declaration
 // descriptions are reusable across searches.
 type rankingText struct {
 	text        string
+	vector      []float32
 	declaration bool
 }
 
@@ -115,12 +143,21 @@ type rankingText struct {
 func (c *descriptionCache) encodeBatch(ctx context.Context, model *minilm.Model, batch []rankingText) [][]float32 {
 	type missing struct {
 		index int
+		input int
 		key   [sha256.Size]byte
 	}
 	result := make([][]float32, len(batch))
+	if ctx.Err() != nil {
+		return result
+	}
 	inputs := make([]string, 0, len(batch))
 	pending := make([]missing, 0, len(batch))
+	seen := make(map[string]int, len(batch))
 	for i, item := range batch {
+		if item.vector != nil {
+			result[i] = item.vector
+			continue
+		}
 		m := missing{index: i}
 		if item.declaration && c != nil {
 			m.key = sha256.Sum256([]byte(item.text))
@@ -129,11 +166,24 @@ func (c *descriptionCache) encodeBatch(ctx context.Context, model *minilm.Model,
 				continue
 			}
 		}
-		inputs = append(inputs, item.text)
+		idx, dup := seen[item.text]
+		if !dup {
+			idx = len(inputs)
+			seen[item.text] = idx
+			inputs = append(inputs, item.text)
+		}
+		m.input = idx
 		pending = append(pending, m)
 	}
-	for i, v := range model.EmbedBatch(ctx, inputs) {
-		m := pending[i]
+	if len(inputs) == 0 {
+		return result
+	}
+	vecs := model.EmbedBatch(ctx, inputs)
+	for _, m := range pending {
+		if m.input >= len(vecs) {
+			continue
+		}
+		v := vecs[m.input]
 		result[m.index] = v
 		if v != nil && c != nil && batch[m.index].declaration {
 			c.remember(&encodedDescription{m.key, v})
