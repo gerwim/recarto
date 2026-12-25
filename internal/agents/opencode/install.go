@@ -86,7 +86,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err := os.MkdirAll(filepath.Dir(plugPath), 0o755); err != nil {
 		return res, err
 	}
-	if err := os.WriteFile(plugPath, []byte(pluginJS(binary)), 0o644); err != nil {
+	if err := os.WriteFile(plugPath, []byte(pluginJS(binary, p)), 0o644); err != nil {
 		return res, err
 	}
 	res.Hooks = "plugin written"

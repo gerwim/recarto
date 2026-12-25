@@ -16,7 +16,7 @@ func (f *extraction) javaArguments(n *sitter.Node) int {
 		if arg.IsExtra() {
 			continue
 		}
-		if typ := f.javaArgumentType(arg); typ != "" {
+		if typ := f.javaArgumentType(arg, 0); typ != "" {
 			if types == nil {
 				types = make([]string, k)
 			}
@@ -25,10 +25,7 @@ func (f *extraction) javaArguments(n *sitter.Node) int {
 		count++
 	}
 	if types != nil {
-		if f.ArgumentTypes == nil {
-			f.ArgumentTypes = make(map[int][]string)
-		}
-		f.ArgumentTypes[len(f.Edges)] = types[:count]
+		f.recordArgumentTypes(types[:count])
 	}
 	return count
 }

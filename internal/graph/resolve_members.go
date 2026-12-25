@@ -45,7 +45,8 @@ func resolveLocalAndSelf(ctx context.Context, c store.Conn, m *resolveMaps) erro
 		}
 		key := memberKey{parentSegment(src.qn), e.dstName}
 		for _, n := range m.members[key] {
-			if n.kind != "method" && n.kind != "property" || !n.accepts(e.argCount) || !m.sameOwner(src, n) {
+			if n.kind != "method" && n.kind != "property" || strings.HasPrefix(n.dispatch, "explicit:") ||
+				!n.accepts(e.argCount) || !m.sameOwner(src, n) {
 				continue
 			}
 			if e.dstRecv == "this" && n.dispatch == "static" && src.dispatch != "static" {
@@ -113,11 +114,11 @@ func resolveStatic(ctx context.Context, c store.Conn, m *resolveMaps) error {
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, e := range m.calls {
-		// Go selectors can name packages. In Java a bound variable
+		// Go selectors can name packages. In Java and PHP a bound variable
 		// already had typed lookup and cannot denote a namesake type.
 		lang := m.files[e.fileID].lang
 		if e.imported || e.syntax == "new" || e.syntax == "member" || e.dstRecv == "" ||
-			lang == "go" || lang == "java" && e.bound {
+			lang == "go" || (lang == "java" || lang == "php") && e.bound {
 			continue
 		}
 		parent := e.dstRecv[strings.LastIndexByte(e.dstRecv, '.')+1:]
@@ -126,6 +127,16 @@ func resolveStatic(ctx context.Context, c store.Conn, m *resolveMaps) error {
 				continue
 			}
 			if lang == "csharp" && n.dispatch != "static" && n.dispatch != "extension" {
+				continue
+			}
+			// A bound Kotlin variable shadows a namesake type. A
+			// package function can still be an extension on that variable.
+			if lang == "kotlin" && e.bound && n.kind != "function" {
+				continue
+			}
+			// For an anonymous object, require the owner as well as
+			// the property. A bare variable may have the same spelling.
+			if n.dispatch == "anonymous" && !strings.Contains(e.dstRecv, ".") {
 				continue
 			}
 			if !matchesQualified(n.qn, e.dstRecv, e.dstName, e.rooted) {

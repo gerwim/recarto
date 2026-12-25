@@ -233,8 +233,10 @@ func TestSourceInputShortRevisits(t *testing.T) {
 func TestSvelteRevisitedLine(t *testing.T) {
 	// Malformed tags on a single line make the lexer alternate between
 	// earlier input and EOF, using less than the full buffer near the end.
+	// Exercise the read limits independently of the shorter production
+	// timeout, which can expire under the race and address sanitizers.
 	src := []byte(strings.Repeat("< *", 1800))
-	tree, _, err := Parse("svelte", "draft.svelte", src)
+	tree, err := parseLimited("svelte", src, nil, 10_000_000)
 	if err != nil {
 		t.Fatal(err)
 	}

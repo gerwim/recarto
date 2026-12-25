@@ -244,7 +244,7 @@ func TestHookCommandQuotingWithSpaces(t *testing.T) {
 	t.Cleanup(func() { goos = prev })
 
 	goos = "linux"
-	unixCmd := hookCommand("/opt/my tools/recarto's/recarto", "session-start")
+	unixCmd := hookCommand("/opt/my tools/recarto's/recarto", "session-start", agents.Paths{})
 	if !strings.HasPrefix(unixCmd, "'/opt/my tools/recarto'\\''s/recarto' hook session-start --agent agy") {
 		t.Fatalf("unexpected unix cmd: %s", unixCmd)
 	}
@@ -258,7 +258,7 @@ func TestHookCommandQuotingWithSpaces(t *testing.T) {
 		if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$*\"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cmdStr := hookCommand(bin, "post-read")
+		cmdStr := hookCommand(bin, "post-read", agents.Paths{})
 		out, err := exec.Command("sh", "-c", cmdStr).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "hook post-read --agent agy" {
 			t.Fatalf("sh -c failed: err=%v out=%q", err, string(out))
@@ -266,7 +266,7 @@ func TestHookCommandQuotingWithSpaces(t *testing.T) {
 	}
 
 	goos = "windows"
-	winCmd := hookCommand(`C:\Program Files (x86)\Recarto\recarto.exe`, "pre-invocation")
+	winCmd := hookCommand(`C:\Program Files (x86)\Recarto\recarto.exe`, "pre-invocation", agents.Paths{})
 	want := `call "C:\Program Files (x86)\Recarto\recarto.exe" hook pre-invocation --agent agy`
 	if winCmd != want {
 		t.Fatalf("windows cmd = %q, want %q", winCmd, want)

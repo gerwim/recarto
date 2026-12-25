@@ -119,9 +119,13 @@ func hook(ctx context.Context, open func(agents.Event) (*app.App, error), in io.
 
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	agent := fs.String("agent", "claude", "agent host: claude|opencode|copilot|agy")
+	taskOnly := fs.Bool("task-only", false, "omit pointers to tools unavailable with serve --task-only")
 	cmd := fs.String("cmd", "", "shell: the command this per-command hook was started for (Claude Code's if filter)")
 	if helped, err := parseFlags(fs, args[1:]); helped || err != nil {
 		return err
+	}
+	if *taskOnly {
+		ctx = agents.WithTaskOnlyHooks(ctx)
 	}
 
 	if *agent == "agy" || *agent == "antigravity" {

@@ -467,7 +467,7 @@ func sharedBlock(ctx, skip context.Context, a *app.App, now int64, scope string,
 	}
 	sessionStartUpkeep(skip, a, rcs)
 
-	f := toolFeatures(a)
+	f := toolFeatures(ctx, a)
 	ws, srcs, reads, empty, err := shareSources(ctx, skip, a, now, resumed, session, covered, tiers, f)
 	if err != nil {
 		return Result{}, err

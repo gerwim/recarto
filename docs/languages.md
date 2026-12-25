@@ -95,18 +95,25 @@ Language filters stay exact even when a call crosses one of these boundaries.
   An unresolved typed receiver no longer guesses a method on an unrelated
   class. For tied overloads of the same member in one file, Recarto can
   compare the types of literals, casts, constructions, local variables
-  and method parameters. It uses only positions where the declarations
-  differ and keeps alternate candidates. An incomplete list leaves the
-  argument count open. Generic substitutions, widening, boxing, wildcard
-  imports, anonymous classes and missing dependencies can still make
-  targets ambiguous.
+  and method parameters. An array subscript removes one dimension and
+  an array's `length` has type `int`. A reference array can select
+  `Object[]` over one-dimensional primitive arrays. Recarto uses only
+  positions where declarations differ and keeps alternate candidates.
+  An incomplete list leaves the argument count open. Generic substitutions,
+  widening, boxing, wildcard imports, anonymous classes and missing
+  dependencies can still make targets ambiguous.md).
 - C# lookups account for partial types, scoped aliases, argument counts,
   private methods, local functions, attribute shorthand and target-typed
   `new()`. A unique strong match can supply the declared return type for
   up to four dependent calls, including awaited `Task<T>` and `ValueTask<T>`
-  results. Alias expansion is file-local. Project-wide imports, generic
-  substitution and overloads that differ only by parameter type can still
-  require compiler context.
+  results. For closely matched methods in one file, built-in types from
+  literal values, casts, parameters and explicitly typed locals can break
+  a tie. Every differing position must agree. Simple named types can
+  help with calls to sibling methods in the same file. Explicit interface
+  implementations are candidates through their contract. Direct class
+  calls skip them. Named arguments, optional
+  parameters, generics and user-defined conversions can still require
+  compiler context. Alias expansion is file-local.md).
 - For unqualified Go calls, `package` identifies a unique function in
   the same package and directory. A local binding, another declaration
   or a different package can prevent that link. For typed calls, Recarto
@@ -136,6 +143,28 @@ Language filters stay exact even when a call crosses one of these boundaries.
   headers, inconsistent parent lists and hierarchies beyond eight levels
   or 64 classes retain the nearest candidate lookup. Runtime subclasses
   can change the order.
+- Kotlin imports match the entire package and member path, including
+  imports from Java. The graph keeps a default companion method's short
+  display name, such as `Client.open`, and distinguishes it from an
+  instance method for `import api.Client.Companion.open`. It also indexes
+  package and object properties. Their receiver types remain visible
+  outside initializers. A static match on a method of an anonymous object
+  requires the owner, as in `Owner.handler.load()`. The import check
+  covers the declaration.
+  It does not expand star imports, rewrite aliased calls or choose a
+  platform source set.
+- Ruby superclass names and construction calls keep their constant path.
+  For `Jobs::Worker.new`, a class named `Worker` in an unrelated module
+  is insufficient. A leading `::` requires the entire path from the root.
+  Relative paths can match the end of a nested class name. This does
+  not run autoloaders or infer constants assigned at runtime.
+- PHP imports, base classes, interfaces, trait uses and attributes use the
+  namespace and applicable aliases, including grouped imports. An
+  explicit name must identify a unique declaration in the worktree.
+  Functions and types can share a name. A named type on a property or
+  parameter also limits which methods a call can reach, including
+  inherited methods. Dynamic forwarding, constant imports, runtime
+  aliases and Composer autoloading are outside this lookup.
 - A qualified JavaScript or TypeScript base such as `UI.View` keeps its
   prefix. Recarto checks local qualified names and relative module imports,
   including an explicit namespace export such as `export * as UI from "./ui"`.
@@ -190,7 +219,7 @@ Schema 39 invalidates the derived code graph once, including worktrees with
 unchanged source files. The next index discovers newly supported files and
 rebuilds the graph. Memories, bugs and todos remain in the store.
 
-From schema 49 through 68, Recarto queues incremental refreshes on
+From schema 49 through 73, Recarto queues incremental refreshes on
 existing graphs. The next index builds compact semantic descriptions,
 updates numbered words, checks C and C++ loop macros, changes Rust test
 classification and refreshes module information for JavaScript, TypeScript,
@@ -211,7 +240,17 @@ to resolve calls with argument counts and imports. Schema 67 adds type
 information for Java arguments. Upgrading through both versions takes
 one parsing pass. Schema 68 checks C++ files and `.h` files indexed as C
 for specializations and templates hidden by a macro. Files without
-`template` skip this parser refresh. The normal refresh preserves the graph change history
+`template` skip this parser refresh. Schema 69 reparses C# files for
+overload resolution. Schema 70 reparses PHP files to qualify references
+within their namespaces. Schema 71 reparses Kotlin for qualified imports,
+companion members, importable properties and marker annotations.
+Schema 72 keeps Kotlin property bindings in scope and checks for
+calls on unrelated variables with the same spelling as a property.
+An upgrade across both versions reparses each Kotlin file once.
+Schema 73 reparses Ruby files for qualified class names.
+Schema 74 refreshes Java calls with array arguments. Upgrading across
+schemas 66, 67 and 74 takes one reparse per Java file.
+The normal refresh preserves the graph change history
 and memories. Run `recarto index` in each checkout before an
 agent session to pay this cost up front.
 

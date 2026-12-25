@@ -69,7 +69,7 @@ func TestEncodeStopBlock(t *testing.T) {
 }
 
 func TestPluginJSContainsHooksAndBinary(t *testing.T) {
-	js := pluginJS(`/opt/recarto`)
+	js := pluginJS(`/opt/recarto`, agents.Paths{})
 	for _, want := range []string{
 		`export default { id: "recarto", setup, server };`,
 		// OpenCode 2

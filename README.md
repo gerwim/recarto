@@ -192,15 +192,24 @@ for the [affected files](docs/languages.md#indexing-and-upgrades). Run
 `RECARTO_SEMANTIC=fast` or `0` can finish building semantic records
 from the stored graph when the default mode is enabled again.
 
-Schemas 59 through 68 check C headers for C++ templates, refresh Go method
+Schemas 59 through 73 check C headers for C++ templates, refresh Go method
 calls, follow explicit JavaScript and TypeScript re-exports and qualified
 base types, and revisit ambiguous Rust calls on `self` and `Self`.
 They also check Python method order across multiple base classes and
 follow directly imported classes through aliases and instance calls.
 Java files are reparsed for imports, inheritance and overloads, including
-argument types that are visible in source. The latest refresh checks
+argument types that are visible in source. Schema 68 checks
 C++ files and C headers for specializations and templates hidden by
-a standalone macro.
+a standalone macro. Schema 69 reparses C# files so explicit argument
+types can distinguish overloaded methods, including calls across files.
+Schema 70 refreshes PHP imports, base classes and typed receivers
+using their namespaces and aliases. Schema 71 reparses Kotlin files for
+qualified imports, companion members and importable properties.
+Schema 72 restores receiver types outside Kotlin property initializers.
+Upgrading across both Kotlin changes takes one reparse per Kotlin file.
+Schema 73 preserves Ruby namespaces when resolving base classes and
+calls to `new`. Schema 74 reparses Java files to distinguish overloads
+called with arrays, array elements or array lengths.
 Stop existing MCP servers before switching versions, run
 `recarto index` in each checkout and restart the clients.
 
@@ -683,8 +692,11 @@ In a folder outside git that holds no code, while `RECARTO_REPOS` serves repos, 
 Hooks name each tool they point at as a recarto MCP tool. They point at a tool only while a `recarto serve` runs on this machine for the repo: started in any of its worktrees, or serving the repo through `RECARTO_REPOS`. Without one, hints and notes keep their symbols, bugs and notes and leave out the pointer, and the large-file, shell-search and Stop nudges and the Stop reminder are skipped and not counted as given. A server that exits or crashes stops counting once its process has ended.
 
 `recarto serve` also returns a short usage text in its `initialize` reply, naming only the tools that are on.
-A task-only process doesn't enable hook pointers. An independent full server
-running for the same repository still does.
+Hooks installed with `recarto init --task-only` keep the source locations
+and notes, and omit reminders to use unavailable tools. This also applies
+when another client has a full server open in the same repository.
+Rerun the same `init` command at the original scope to upgrade older hooks.
+For a manual setup, pair `serve --task-only` with `hook <event> --task-only`.
 
 ## Prompt hints
 

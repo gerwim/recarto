@@ -47,6 +47,21 @@ func writeIndexed(t *testing.T, a *app.App, rel string, src []byte) {
 	}
 }
 
+func TestTaskOnlyHookKeepsFactsWithFullServer(t *testing.T) {
+	a, _ := newTreeApp(t)
+	indexWidgetBug(t, a)
+	ev := Event{Kind: KindAugment, SessionID: "one", Pattern: "Widget"}
+	res, err := Handle(WithTaskOnlyHooks(t.Context()), a, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Context, "widget.go:3") || !strings.Contains(res.Context, "Widget overflow") || toolNamed.MatchString(res.Context) {
+		t.Errorf("want the source location and bug without unavailable tools, got %q", res.Context)
+	}
+	ev.SessionID = "full"
+	assertNamesRecartoTools(t, "full search", handle(t, a, ev))
+}
+
 func TestNoServerKeepsFactsDropsPointers(t *testing.T) {
 	a, dir := newUnservedTreeApp(t)
 	ctx := context.Background()

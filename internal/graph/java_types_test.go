@@ -3,6 +3,8 @@ package graph
 import (
 	"strings"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/parse"
 )
 
 func TestJavaOverloadTypes(t *testing.T) {
@@ -138,5 +140,111 @@ func TestJavaOverloadOwner(t *testing.T) {
 	}
 	if count != 2 || levels != 1 {
 		t.Errorf("unrelated candidates: %d at %d confidence levels", count, levels)
+	}
+}
+
+func TestJavaArrayOverloads(t *testing.T) {
+	const service = `class Codec {
+    void put(boolean[] data) {}
+    void put(Object[] data) {}
+    void add(boolean x) {}
+    void add(int x) {}
+    void use(String v) {}
+    void use(String[] v) {}
+    void count(char n) {}
+    void count(int n) {}
+ }`
+	const task = `class Task {
+    void call(Codec codec, String[][] tags, int[] xs) {
+       codec.put(tags[0]);
+       codec.add(xs[0]);
+       codec.use(tags[0]);
+       codec.count(xs.length);
+    }
+ }`
+	e, wt := indexedWorktree(t, map[string][]byte{"Codec.java": []byte(service), "Task.java": []byte(task)})
+	check := func(stage, put string) {
+		t.Helper()
+		for name, want := range map[string]string{
+			"put": put, "add": "int x", "use": "String[] v", "count": "int n",
+		} {
+			var sig string
+			var candidates, levels int
+			if err := e.st.DB.QueryRow(`SELECT n.signature, count(*), count(DISTINCT ec.confidence)
+ FROM edges ed JOIN nodes n ON ed.dst_node_id=n.id JOIN edge_candidates ec ON ec.edge_id=ed.id
+ WHERE ed.kind='calls' AND ed.dst_name=? GROUP BY ed.id`, name).Scan(&sig, &candidates, &levels); err != nil {
+				t.Fatal(err)
+			}
+			if candidates != 2 || (want == "" && levels != 1) || (want != "" && (levels != 2 || !strings.Contains(sig, want))) {
+				t.Errorf("%s %s: %q, %d candidates at %d levels, want %q (empty means a tie)", stage, name, sig, candidates, levels, want)
+			}
+		}
+	}
+	check("full", "Object[] data")
+	// Either reference type can take String[]. Don't keep the previous
+	// preference when the formerly primitive alternative changes.
+	edit := strings.Replace(service, "boolean[] data", "CharSequence[] data", 1)
+	if err := e.ReindexFileIncremental(t.Context(), wt, "Codec.java", []byte(edit), 2, int64(len(edit))); err != nil {
+		t.Fatal(err)
+	}
+	check("new reference type", "")
+	edit = strings.Replace(task, "put(tags[0])", "put((CharSequence[])tags[0])", 1)
+	if err := e.ReindexFileIncremental(t.Context(), wt, "Task.java", []byte(edit), 3, int64(len(edit))); err != nil {
+		t.Fatal(err)
+	}
+	check("explicit cast", "CharSequence[] data")
+	before := resolveSignature(t, e, wt)
+	if err := e.Resolve(t.Context(), wt, noopProgress{}); err != nil {
+		t.Fatal(err)
+	}
+	if before != resolveSignature(t, e, wt) {
+		t.Fatal("incremental resolution differs")
+	}
+}
+
+func TestJavaArrayTies(t *testing.T) {
+	method := func(name string, types ...string) overload {
+		o := overload{target: name, file: "F.java", name: "F.put"}
+		for _, typ := range types {
+			o.params = append(o.params, parse.Parameter{Types: []parse.TypeName{{Name: typ}}, Overload: typ})
+		}
+		return o
+	}
+	objects := method("objects", "Object[]")
+	integers := method("integers", "int[]")
+	booleans := method("booleans", "boolean[]")
+	fixed := []overload{integers, objects, booleans}
+	for _, tt := range []struct {
+		arg, want string
+	}{
+		{"String[]", "objects"}, {"Object[]", "objects"}, {"int[][]", "objects"},
+		{"int[]", "integers"}, {"boolean[]", "booleans"}, {"byte[]", ""}, {"String", ""}, {"", ""},
+	} {
+		if got := matchOverload([]string{tt.arg}, fixed); got != tt.want {
+			t.Errorf("%q matched %q, want %q", tt.arg, got, tt.want)
+		}
+	}
+	other := integers
+	other.name = "G.put"
+	groupCS := []overload{integers, objects}
+	for i := range groupCS {
+		groupCS[i].csharp = true
+	}
+	for name, group := range map[string][]overload{
+		"another reference": {objects, method("chars", "CharSequence[]")},
+		"another array":     {objects, method("more", "int[][]")},
+		"primitive scalar":  {objects, method("scalar", "byte")},
+		"unknown":           {objects, method("unknown", "")},
+		"omitted tail":      {objects, method("tail", "boolean[]", "String[]")},
+		"other owner":       {objects, other},
+		"C#":                groupCS,
+	} {
+		if got := matchOverload([]string{"String[]"}, group); got != "" {
+			t.Errorf("%s: selected %s", name, got)
+		}
+	}
+	pair := []overload{method("a", "Object[]", "int"), method("b", "int[]", "boolean")}
+	if got := matchOverload([]string{"String[]", ""}, pair); got != "" {
+		t.Errorf("unknown argument: selected %s", got)
 	}
 }

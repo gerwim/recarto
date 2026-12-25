@@ -231,12 +231,18 @@ const (
 // blockMetric marks a conversation that got the full session-start block.
 const blockMetric = "session_block"
 
-// toolFeatures returns a's features as a hook applies them to its pointers at
-// MCP tools. While no Recarto MCP server runs for the repo (app.ServerRunning)
-// the agent cannot call those tools, so the features that register them count
-// as off: a hook keeps its facts and leaves out what points at a tool.
-func toolFeatures(a *app.App) features.Set {
-	if app.ServerRunning(a.Git.RepoID) {
+type taskOnlyHook struct{}
+
+// WithTaskOnlyHooks marks hooks from a client with only get_task_context.
+// Keep the normal facts and prompt hints, but omit full-catalogue pointers
+// even if a different client has the full server running.
+func WithTaskOnlyHooks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, taskOnlyHook{}, true)
+}
+
+// toolFeatures limits pointers to tools available to this hook's client.
+func toolFeatures(ctx context.Context, a *app.App) features.Set {
+	if ctx.Value(taskOnlyHook{}) == nil && app.ServerRunning(a.Git.RepoID) {
 		return a.Features
 	}
 	return withoutTools(a.Features)
@@ -473,7 +479,7 @@ func repoBlock(ctx, skip context.Context, a *app.App, now int64, scope string, r
 		reads = []repoRead{{wt: rc.Git.Worktree, mark: r.Read}}
 	}
 
-	f := toolFeatures(a)
+	f := toolFeatures(ctx, a)
 	if !s.tools {
 		f = withoutTools(f)
 	}
@@ -780,7 +786,7 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 	// A read starting past line 1 asked for a range, whatever the host reported.
 	ranged := ev.ReadRanged || first > 1
 	if scope != "" && tokens >= int64(largeReadThreshold()) &&
-		a.Features.On(features.LargeReads) && toolFeatures(a).On(features.GraphTools) {
+		a.Features.On(features.LargeReads) && toolFeatures(ctx, a).On(features.GraphTools) {
 		// The Get only skips work once the session's nudge is given; Claim decides.
 		nudged, err := a.Ledger.Get(ctx, scope, "large_read_nudged")
 		if err != nil {
@@ -812,7 +818,7 @@ func handlePostRead(ctx context.Context, a *app.App, ev Event) (Result, error) {
 // target that scope's conversation has not seen yet, marking them seen. It matches
 // stored refs by path, so the file need not exist on disk.
 func anchoredNotes(ctx context.Context, a *app.App, scope string, target *app.RepoContext, rel string) []string {
-	memoryTools := toolFeatures(a).On(features.MemoryTools)
+	memoryTools := toolFeatures(ctx, a).On(features.MemoryTools)
 	// Hooks are advisory: if the graph cannot be read, fall back to file-only matching.
 	syms, _ := target.Graph.FileSymbolNames(ctx, target.Git.Worktree, rel)
 	files := []string{rel}
@@ -922,7 +928,7 @@ func handleShell(ctx context.Context, a *app.App, ev Event) (Result, error) {
 			msgs = append(msgs, hint)
 		}
 	}
-	if len(ev.Patterns) > 0 && len(repos) > 0 && scope != "" && toolFeatures(a).On(features.GraphTools) {
+	if len(ev.Patterns) > 0 && len(repos) > 0 && scope != "" && toolFeatures(ctx, a).On(features.GraphTools) {
 		if n, err := a.Ledger.Get(ctx, scope, "shell_search_nudged"); err == nil && n == 0 {
 			if won, err := a.Ledger.Claim(ctx, scope, "shell_search_nudged"); err == nil && won {
 				msgs = append(msgs, shellSearchNudge)
@@ -1032,7 +1038,7 @@ func handleStop(ctx context.Context, writes context.Context, a *app.App, ev Even
 	}
 	// Without the memory tools, or without a server to call them on, there is
 	// nothing to remind the agent to call.
-	f := toolFeatures(a)
+	f := toolFeatures(ctx, a)
 	if !f.On(features.MemoryTools) {
 		return Result{}, nil
 	}

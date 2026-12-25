@@ -151,7 +151,7 @@ func usage(w io.Writer) error {
   config            turn features on or off: interactive in a terminal (or list|enable|disable|path)
   licenses          print Recarto's licence and the third-party notices
   serve             run the MCP server over stdio (--task-only for get_task_context alone)
-  hook <event>      run an agent hook (session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation) [--agent] [--cmd]
+  hook <event>      run an agent hook (session-start|task-context|post-read|post-edit|augment|stop|shell|pre-invocation) [--agent] [--cmd] [--task-only]
   status            repo id, branch, store size, indexed worktrees, memory counts, ledger
   doctor            health checks (db, WAL, integrity, git) (--quick: faster integrity check)
   repair            rebuild a corrupt store, salvaging memories (--path <store.db>)

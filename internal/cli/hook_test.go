@@ -26,6 +26,29 @@ func TestHookSessionStartDispatch(t *testing.T) {
 	}
 }
 
+func TestHookTaskOnlyWithFullServer(t *testing.T) {
+	a := newTestApp(t, "main") // already has a full server
+	release, err := app.MarkTaskServing(a.Git.RepoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for _, single := range []bool{false, true, false} {
+		args := []string{"stop", "--agent", "claude"}
+		if single {
+			args = append(args, "--task-only")
+		}
+		var out bytes.Buffer
+		in := strings.NewReader(`{"session_id":"hook-client"}`)
+		if err := Hook(t.Context(), a, in, &out, args); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "record_memory") == single {
+			t.Errorf("%v gave the wrong tool reminder: %s", args, &out)
+		}
+	}
+}
+
 func TestHookUnknownEventErrors(t *testing.T) {
 	a := newTestApp(t, "main")
 	err := Hook(context.Background(), a, strings.NewReader("{}"), &bytes.Buffer{}, []string{"bogus"})

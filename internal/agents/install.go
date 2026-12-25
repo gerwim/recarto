@@ -39,6 +39,16 @@ func (p Paths) ServeArgs() []any {
 	return []any{"serve"}
 }
 
+// HookFlags carries the installed profile to each hook. Another client may
+// have a different catalogue open on the same repository.
+func (p Paths) HookFlags(agent string) []string {
+	flags := []string{"--agent", agent}
+	if p.TaskOnly {
+		flags = append(flags, "--task-only")
+	}
+	return flags
+}
+
 // RepoFile joins parts onto the repo root.
 func (p Paths) RepoFile(parts ...string) string {
 	return filepath.Join(append([]string{p.Dir}, parts...)...)

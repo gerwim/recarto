@@ -197,7 +197,7 @@ func (s *writeStmts) refreshDocuments(ctx context.Context, pf parsedFile, kept m
 type parserRefresh int
 
 const (
-	declarationsRefresh parserRefresh = 1  // migrations 48 and 66
+	declarationsRefresh parserRefresh = 1  // migrations 48, 66, 67 and 69–74
 	loopMacroRefresh    parserRefresh = 2  // migration 51
 	moduleRefresh       parserRefresh = 3  // migrations 54–56 and 65
 	goValueRefresh      parserRefresh = 4  // migration 57

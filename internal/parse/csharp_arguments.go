@@ -111,6 +111,7 @@ func (f *extraction) csharpParameters(n *sitter.Node) *ParameterList {
 		return nil
 	}
 	var p ParameterList
+	ordinary := n.Kind() == "method_declaration" && n.ChildByFieldName("type_parameters") == nil
 	for i, k := uint(0), list.ChildCount(); i < k; i++ {
 		child := list.Child(i)
 		switch child.Kind() {
@@ -118,10 +119,14 @@ func (f *extraction) csharpParameters(n *sitter.Node) *ParameterList {
 			if child.ChildByFieldName("type") == nil {
 				return nil
 			}
-			p.Items = append(p.Items, f.csharpParameter(child))
+			param := f.csharpParameter(child)
 			if !f.optionalParameter(child) {
 				p.Required++
+				if ordinary && !hasChild(child, "modifier") {
+					param.Overload = f.csharpOverloadType(child.ChildByFieldName("type"), 0)
+				}
 			}
+			p.Items = append(p.Items, param)
 		case "params":
 			// The grammar flattens the final parameter into the list.
 			p.Items = append(p.Items, f.csharpParameter(list))

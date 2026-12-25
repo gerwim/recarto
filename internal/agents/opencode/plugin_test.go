@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gerwim/recarto/internal/agents"
 )
 
 // stubRecarto stands in for the recarto binary: it logs "<event> <payload>" and
@@ -128,7 +130,7 @@ console.log(JSON.stringify({
 // TestPluginHidesWindowsConsole checks the shared launcher without Node or a
 // POSIX shell, so the console-window regression is covered on Windows too.
 func TestPluginHidesWindowsConsole(t *testing.T) {
-	js := pluginJS("recarto")
+	js := pluginJS("recarto", agents.Paths{})
 	const launcher = `spawn(BIN, ["hook", event, "--agent", "opencode"], { cwd, stdio: ["pipe", "pipe", "ignore"], windowsHide: true })`
 	if !strings.Contains(js, launcher) {
 		t.Fatal("generated hook launcher must pass windowsHide: true to spawn")
@@ -144,7 +146,7 @@ func TestPluginRunsUnderNode(t *testing.T) {
 	}
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "recarto")
-	for name, body := range map[string]string{"recarto": stubRecarto, "recarto.mjs": pluginJS(stub), "driver.mjs": pluginDriver} {
+	for name, body := range map[string]string{"recarto": stubRecarto, "recarto.mjs": pluginJS(stub, agents.Paths{}), "driver.mjs": pluginDriver} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}

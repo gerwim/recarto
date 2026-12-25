@@ -13,7 +13,7 @@ func (f *extraction) csharpDefinition(n *sitter.Node, s *Symbol) {
 	f.csharpResults(n, s)
 	switch s.Kind {
 	case "method", "property", "constructor":
-		s.Dispatch = csharpDispatch(n, f.src)
+		s.Dispatch = f.csharpDispatch(n)
 		s.Private = s.Kind == "method" && f.csharpPrivate(n)
 	case "class", "interface", "record", "struct":
 		s.Dispatch = csharpPartial(n, f.src)
@@ -273,15 +273,33 @@ func (f *extraction) csharpExpressionReceiver(m *match, e *Edge) {
 // An extension method is static but callable on an instance. Plain static
 // methods are not candidates for unrelated receivers (e.g. LINQ .Where()
 // must not lead to an unrelated class's static Where helper).
-func csharpDispatch(n *sitter.Node, src []byte) string {
-	if !hasModifier(n, "static", src) {
+func (f *extraction) csharpDispatch(n *sitter.Node) string {
+	// void ISink.Post(...) implements the contract. It cannot be
+	// invoked by its simple name, even within the implementing class.
+	static := hasModifier(n, "static", f.src)
+	if spec := namedChildOfKind(n, "explicit_interface_specifier"); spec != nil {
+		for i, k := uint(0), spec.NamedChildCount(); !static && i < k; i++ {
+			typ := spec.NamedChild(i)
+			if typ.IsExtra() {
+				continue
+			}
+			name, rooted := f.csharpType(typ)
+			if rooted {
+				return "explicit:global::" + name
+			}
+			return "explicit:" + name
+		}
+		// Static implementations never describe an instance receiver.
+		return "explicit:"
+	}
+	if !static {
 		return ""
 	}
 	if params := n.ChildByFieldName("parameters"); params != nil {
 		for i, k := uint(0), params.NamedChildCount(); i < k; i++ {
 			p := params.NamedChild(i)
 			if p.Kind() == "parameter" {
-				if hasModifier(p, "this", src) {
+				if hasModifier(p, "this", f.src) {
 					return "extension"
 				}
 				break

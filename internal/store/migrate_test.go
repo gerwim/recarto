@@ -441,7 +441,7 @@ func TestLatestCheckMigrationPreservesMemoriesAndColumns(t *testing.T) {
 
 // ExpectedSchemaVersion pins the on-disk contract for both fresh stores
 // and upgrade tests in the external test package.
-const ExpectedSchemaVersion = 67
+const ExpectedSchemaVersion = 74
 
 func TestSchemaVersion(t *testing.T) {
 	if schemaVersion != ExpectedSchemaVersion {
@@ -1589,5 +1589,89 @@ func TestMigrationV68ChecksTemplateSources(t *testing.T) {
 		`SELECT count(*) FROM meta WHERE key='graph_token:/cpp' AND value='v67:loaded'`:  1,
 		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:        1,
 		`SELECT count(*) FROM meta WHERE key='graph_token:/old' AND value='already'`:     1,
+	})
+}
+
+func TestMigrationV69RefreshesOnlyCSharpCalls(t *testing.T) {
+	checkGraphMigration(t, 69, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('old','/lib','Writer.cs','csharp','h',1,1,1,0,0),
+ ('new','/pending','Call.csx','csharp','h',1,1,1,1,1),
+ ('java','/other','Task.java','java','h',1,1,1,0,0);
+ INSERT INTO meta VALUES ('graph_token:/lib','current'),('graph_token:/pending','already'),('graph_token:/other','ok');`, map[string]int{
+		`SELECT count(*) FROM files WHERE language='csharp' AND reparse=1`:               2,
+		`SELECT count(*) FROM files WHERE id='new' AND refresh_terms=1`:                  1,
+		`SELECT count(*) FROM files WHERE id='java' AND reparse=0`:                       1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v68:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/pending' AND value='already'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:        1,
+	})
+}
+
+func TestMigrationV70RefreshesOnlyPHPReferences(t *testing.T) {
+	checkGraphMigration(t, 70, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('old','/lib','Reader.php','php','h',1,1,1,0,0),
+ ('new','/pending','page.phtml','php','h',1,1,1,1,1),
+ ('script','/other','user.js','javascript','h',1,1,1,0,0);
+ INSERT INTO meta VALUES ('graph_token:/lib','current'),('graph_token:/pending','already'),('graph_token:/other','ok');`, map[string]int{
+		`SELECT count(*) FROM files WHERE language='php' AND reparse=1`:                  2,
+		`SELECT count(*) FROM files WHERE id='new' AND refresh_terms=1`:                  1,
+		`SELECT count(*) FROM files WHERE id='script' AND reparse=0`:                     1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v69:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/pending' AND value='already'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:        1,
+	})
+}
+
+func TestMigrationV71RefreshesOnlyKotlinImports(t *testing.T) {
+	checkKotlinMigration(t, 71, "v70:")
+}
+
+func TestMigrationV72RefreshesOnlyKotlinReceivers(t *testing.T) {
+	checkKotlinMigration(t, 72, "v71:")
+}
+
+func TestMigrationV73RefreshesOnlyRubyClasses(t *testing.T) {
+	checkGraphMigration(t, 73, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('ruby','/lib','reader.rb','ruby','h',1,1,1,0,0),
+ ('pending','/pending','Rakefile','ruby','h',1,1,1,1,1),
+ ('other','/other','reader.py','python','h',1,1,1,0,0);
+ INSERT INTO meta VALUES ('graph_token:/lib','current'),('graph_token:/pending','already'),('graph_token:/other','ok');`, map[string]int{
+		`SELECT count(*) FROM files WHERE language='ruby' AND reparse=1`:                 2,
+		`SELECT count(*) FROM files WHERE id='pending' AND refresh_terms=1`:              1,
+		`SELECT count(*) FROM files WHERE id='other' AND reparse=0`:                      1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v72:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/pending' AND value='already'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:        1,
+	})
+}
+
+func TestMigrationV74RefreshesOnlyJavaArrays(t *testing.T) {
+	checkGraphMigration(t, 74, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('java','/lib','Reader.java','java','h',1,1,1,0,0),
+ ('pending','/pending','Main.java','java','h',1,1,1,1,1),
+ ('other','/other','Reader.kt','kotlin','h',1,1,1,0,0);
+ INSERT INTO meta VALUES ('graph_token:/lib','current'),('graph_token:/pending','already'),('graph_token:/other','ok');`, map[string]int{
+		`SELECT count(*) FROM files WHERE language='java' AND reparse=1`:                 2,
+		`SELECT count(*) FROM files WHERE id='pending' AND refresh_terms=1`:              1,
+		`SELECT count(*) FROM files WHERE id='other' AND reparse=0`:                      1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='v73:current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/pending' AND value='already'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:        1,
+	})
+}
+
+func checkKotlinMigration(t *testing.T, version int, prefix string) {
+	t.Helper()
+	checkGraphMigration(t, version, `INSERT INTO files(id,worktree,path,language,content_hash,mtime,size,last_indexed_at,refresh_terms,reparse) VALUES
+ ('old','/lib','Reader.kt','kotlin','h',1,1,1,0,0),
+ ('new','/pending','build.kts','kotlin','h',1,1,1,1,1),
+ ('java','/other','Main.java','java','h',1,1,1,0,0);
+ INSERT INTO meta VALUES ('graph_token:/lib','current'),('graph_token:/pending','already'),('graph_token:/other','ok');`, map[string]int{
+		`SELECT count(*) FROM files WHERE language='kotlin' AND reparse=1`:                         2,
+		`SELECT count(*) FROM files WHERE id='new' AND refresh_terms=1`:                            1,
+		`SELECT count(*) FROM files WHERE id='java' AND reparse=0`:                                 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/lib' AND value='` + prefix + `current'`: 1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/pending' AND value='already'`:           1,
+		`SELECT count(*) FROM meta WHERE key='graph_token:/other' AND value='ok'`:                  1,
 	})
 }

@@ -22,8 +22,9 @@ type ParameterList struct {
 // Types[0] is the declared type. Each additional entry describes one
 // element level in a collection, e.g. List<Row[]> ends with Row.
 type Parameter struct {
-	Name  string     `json:"name"`
-	Types []TypeName `json:"types,omitempty"`
+	Name     string     `json:"name"`
+	Types    []TypeName `json:"types,omitempty"`
+	Overload string     `json:"overload,omitempty"` // C# preserves primitive types, nullability and array rank here
 }
 
 type TypeName struct {
@@ -167,7 +168,7 @@ type Result struct {
 	Symbols       []Symbol
 	Edges         []Edge
 	Bindings      []TypeBinding
-	ArgumentTypes map[int][]string // edge index to known Java argument types by position
+	ArgumentTypes map[int][]string // edge index to known argument types by position
 	Arguments     []ArgumentUse
 	Results       []ResultUse
 }
@@ -254,6 +255,8 @@ func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) 
 		f.rust = &rustFile{types: make(rustNames), aliases: make(rustNames)}
 	case "python":
 		f.py = &pyFile{module: pythonModule(tree.RootNode(), path, &f.Result), names: map[string][]pyBinding{}, types: map[pyName]string{}}
+	case "php":
+		f.phpNamespaces(tree.RootNode())
 	}
 	names := q.CaptureNames()
 	matches := cur.Matches(q, tree.RootNode(), src)
@@ -296,17 +299,18 @@ func (r *Registry) parse(lang, path string, src []byte, ranges ...sitter.Range) 
 type extraction struct {
 	bodies [][]sitter.Node
 	Result
-	path       string
-	src        []byte
-	walker     *sitter.TreeCursor
-	py         *pyFile
-	rust       *rustFile
-	module     *webModule
-	goPkg      *goPackage
-	scripts    []webScript
-	aliases    map[string][]csharpAlias
-	javaLocals map[string][]TypeBinding
-	globalEnd  uint // last C# top-level statement, computed on demand
+	path          string
+	src           []byte
+	walker        *sitter.TreeCursor
+	py            *pyFile
+	php           []phpNamespace
+	rust          *rustFile
+	module        *webModule
+	goPkg         *goPackage
+	scripts       []webScript
+	aliases       map[string][]csharpAlias
+	overloadHints map[string][]TypeBinding
+	globalEnd     uint // last C# top-level statement, computed on demand
 }
 
 // A query pattern emits a definition, reference or binding. All three are
@@ -580,8 +584,44 @@ func (f *extraction) addReference(m *match) {
 		e.DstName = unquoteImport(e.DstName)
 	}
 	if f.normalizeReference(m, &e) && e.DstName != "" {
+		if f.Language == "csharp" && e.ArgCount > 0 && m.reference == "call" {
+			f.recordArgumentTypes(f.csharpArgumentTypes(m, e.ArgCount))
+		}
 		f.Edges = append(f.Edges, e)
 	}
+}
+
+// Associate the evidence with the next edge, never with an implicit
+// construction that is still waiting for its parent call.
+func (f *extraction) recordArgumentTypes(types []string) {
+	if len(types) == 0 {
+		return
+	}
+	if f.ArgumentTypes == nil {
+		f.ArgumentTypes = make(map[int][]string)
+	}
+	f.ArgumentTypes[len(f.Edges)] = types
+}
+
+// Keep these file-local hints separate from graph receiver bindings.
+// In particular, a primitive array can select an overload even though
+// it has no corresponding class in the source graph.
+func (f *extraction) rememberOverloadHint(hint TypeBinding) {
+	if f.overloadHints == nil {
+		f.overloadHints = make(map[string][]TypeBinding)
+	}
+	f.overloadHints[hint.Name] = append(f.overloadHints[hint.Name], hint)
+}
+
+func (f *extraction) localArgumentType(name string, arg *sitter.Node, scopeStart uint) string {
+	hints := f.overloadHints[name]
+	for i := len(hints) - 1; i >= 0; i-- {
+		b := hints[i]
+		if b.StartByte >= scopeStart && b.StartByte <= arg.StartByte() && arg.EndByte() <= b.ScopeEnd {
+			return b.TypeName
+		}
+	}
+	return ""
 }
 
 // A match can be part of a more specific construct. For instance, a
@@ -627,7 +667,7 @@ func (f *extraction) normalizeReference(m *match, e *Edge) bool {
 		}
 		return !isRequireImport(m, e)
 	case "php":
-		e.Recv = phpReceiver(e.Recv)
+		f.phpReference(m, e)
 	case "sql":
 		f.sqlReference(m, e)
 	case "dart":
@@ -670,7 +710,15 @@ func (f *extraction) bindingType(n *sitter.Node) string {
 		return goType(n, f.src)
 	case "java":
 		return f.javaTypeName(n)
-	case "kotlin", "scala":
+	case "kotlin":
+		if n != nil && n.Kind() == "nullable_type" {
+			n = n.NamedChild(0)
+		}
+		if n != nil && n.Kind() == "user_type" {
+			return f.kotlinPath(n)
+		}
+		fallthrough
+	case "scala":
 		return f.text(jvmType(n))
 	case "typescript", "tsx":
 		return webType(n, f.src)
@@ -693,6 +741,7 @@ func (f *extraction) addBinding(m *match) {
 		typ, rooted = f.csharpType(target)
 	} else {
 		typ = f.bindingType(m.typ)
+		rooted = f.Language == "php" // phpType already resolved the namespace.
 	}
 	if m.self != nil {
 		// Rust impl/trait: both spellings denote the implementing type.
@@ -710,6 +759,9 @@ func (f *extraction) addBinding(m *match) {
 	}
 	if f.Language == "java" {
 		f.javaBinding(m, &b)
+	}
+	if f.Language == "kotlin" {
+		kotlinBinding(m.binding, &b)
 	}
 	if f.Language == "swift" {
 		b.StartByte = swiftBindingScope(m.binding)
@@ -740,6 +792,9 @@ func (f *extraction) addBinding(m *match) {
 		if m.bindingKind == "bind.this" {
 			b.Name = "this." + b.Name
 		}
+	}
+	if f.Language == "csharp" {
+		f.csharpOverloadHint(m, b)
 	}
 	f.recordBinding(m, b)
 }

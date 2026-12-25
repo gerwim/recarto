@@ -259,16 +259,17 @@ func TestInstallAddsPerCommandShellHooks(t *testing.T) {
 // reporting them present.
 func TestSyncHooksRefreshesChangedIf(t *testing.T) {
 	settings := map[string]any{}
-	for _, hs := range hookSpecs("recarto") {
+	desired := hookSpecs("recarto", agents.Paths{})
+	for _, hs := range desired {
 		if hs.ifRule != "" {
 			hs.ifRule = "Bash(*)"
 		}
 		appendHook(settings, hs)
 	}
-	if got := syncHooks(settings, "recarto"); got == "already present" {
+	if got := syncHooks(settings, desired); got == "already present" {
 		t.Fatalf("syncHooks = %q with stale if filters", got)
 	}
-	if got := syncHooks(settings, "recarto"); got != "already present" {
+	if got := syncHooks(settings, desired); got != "already present" {
 		t.Errorf("second syncHooks = %q, want already present", got)
 	}
 }

@@ -117,7 +117,7 @@ func (e *Engine) Resolve(ctx context.Context, worktree string, prog Progress) er
 		}
 
 		prog.Phase("resolving references (6/8: picking best targets)")
-		if err := preferJavaOverloads(ctx, c, worktree, m); err != nil {
+		if err := preferOverloads(ctx, c, worktree, m); err != nil {
 			return err
 		}
 		if err := applyWinners(ctx, c, m.calls); err != nil {
@@ -432,7 +432,7 @@ func resolveImplicitConstructors(ctx context.Context, c store.Conn, m *resolveMa
 			if n.dispatch == "explicit_ctor" || !n.accepts(e.argCount) {
 				continue
 			}
-			if (lang == "csharp" || lang == "java") && !matchesQualified(n.qn, e.dstRecv, e.dstName, e.rooted) {
+			if (lang == "csharp" || lang == "java" || lang == "ruby") && !matchesQualified(n.qn, e.dstRecv, e.dstName, e.rooted) {
 				continue
 			}
 			if !sameLangFamily(lang, m.files[n.fileID].lang) {

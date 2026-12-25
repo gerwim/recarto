@@ -2,6 +2,7 @@ package parse
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -115,6 +116,46 @@ func TestJavaArgumentTypes(t *testing.T) {
 			t.Errorf("types for %s: %q, want %q", edge.DstName, types, want)
 		}
 		delete(expected, edge.DstName)
+	}
+	if len(expected) != 0 {
+		t.Errorf("absent call sites: %v", expected)
+	}
+}
+
+func TestJavaArrayArgumentTypes(t *testing.T) {
+	r, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deep := strings.Repeat("(", 50) + "xs[0]" + strings.Repeat(")", 50)
+	src := []byte(`class Demo {
+   void run(int[] xs, String[][] tags, Box obj, String text, short... more) {
+     byte bytes[] = new byte[2];
+     elements((xs[0]), tags[0], tags[1][0], bytes[0], more[0]);
+     sizes(tags[0].length, xs.length, new int[5].length, (tags).length);
+     unknown(obj.length, missing[0], text.length(), text.length, xs[0].length, xs[1], ` + deep + `);
+     { double vals[] = new double[1]; inside(vals[0]); }
+     outside(vals[0], xs.length);
+     new Object() { void run(){ nested(xs[0], xs.length, 1); } };
+   }
+ }`)
+	res, err := r.ParseFile("java", "Demo.java", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string][]string{
+		"elements": {"int", "String[]", "String", "byte", "short"},
+		"sizes":    {"int", "int", "int", "int"},
+		"unknown":  {"", "", "", "", "", "int", ""},
+		"inside":   {"double"}, "outside": {"", "int"}, "nested": {"", "", "int"},
+	}
+	for i, edge := range res.Edges {
+		if want, ok := expected[edge.DstName]; ok {
+			if got := res.ArgumentTypes[i]; !slices.Equal(got, want) {
+				t.Errorf("types for %s: %q, want %q", edge.DstName, got, want)
+			}
+			delete(expected, edge.DstName)
+		}
 	}
 	if len(expected) != 0 {
 		t.Errorf("absent call sites: %v", expected)

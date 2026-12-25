@@ -286,7 +286,7 @@ func hintSymbols(ctx context.Context, a *app.App, repos []*app.RepoContext, name
 
 	const header = "Recarto: symbols named in your search:"
 	footer := ""
-	if toolFeatures(a).On(features.GraphTools) {
+	if toolFeatures(ctx, a).On(features.GraphTools) {
 		footer = "\nUse the recarto MCP tool `get_code_snippet` to read one symbol instead of the whole file."
 	}
 	size := len(header) + len(footer)
@@ -317,7 +317,7 @@ func hintSymbols(ctx context.Context, a *app.App, repos []*app.RepoContext, name
 // size leaves of hintMax, and claims each printed bug in scope's ledger.
 func hintBugs(ctx context.Context, a *app.App, scope string, repos []*app.RepoContext, listed []hintHit, size int) (string, error) {
 	header := "\nKnown bugs in this code"
-	if toolFeatures(a).On(features.MemoryTools) {
+	if toolFeatures(ctx, a).On(features.MemoryTools) {
 		header += " (recarto MCP tool `search_bugs` for detail)"
 	}
 	header += ":"

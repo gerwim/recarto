@@ -25,4 +25,18 @@ final class Batch extends Meter { //# def class sample.Batch; ref Meter; impl Ba
         int charge = fee(2); //# ref fee; call sample.Batch.cost -> sample.Batch.fee
         return super.scale(charge, 3, 5); //# ref scale; call sample.Batch.cost -> sample.Meter.scale
     }
+
+    private int count(boolean[] flags) { //# def method sample.Batch.count
+        return flags.length;
+    }
+
+    private int count(Object[] items) { //# def method sample.Batch.count
+        return items.length;
+    }
+
+    int total(String[][] groups, int[] prices) { //# def method sample.Batch.total
+        int size = count(groups[0]); //# ref count; call sample.Batch.total -> sample.Batch.count
+        int first = fee(prices[0]); //# ref fee; call sample.Batch.total -> sample.Batch.fee
+        return size + first + fee(prices.length); //# ref fee; call sample.Batch.total -> sample.Batch.fee
+    }
 }

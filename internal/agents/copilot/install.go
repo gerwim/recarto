@@ -23,9 +23,10 @@ import (
 // then lets only the tool's own handler act (see toolKinds). Every entry
 // carries both shell keys: Copilot runs `bash` on Linux/macOS and `powershell`
 // on Windows.
-func hookFile(binary string) []byte {
+func hookFile(binary string, p agents.Paths) []byte {
+	flags := strings.Join(p.HookFlags("copilot"), " ")
 	cmd := func(event, matcher string) map[string]any {
-		args := " hook " + event + " --agent copilot"
+		args := " hook " + event + " " + flags
 		h := map[string]any{
 			"type":       "command",
 			"bash":       shQuote(binary) + args,
@@ -130,7 +131,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
 		return res, err
 	}
-	if err := os.WriteFile(hookPath, hookFile(binary), 0o644); err != nil {
+	if err := os.WriteFile(hookPath, hookFile(binary, p), 0o644); err != nil {
 		return res, err
 	}
 	res.Hooks = "written"

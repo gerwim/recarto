@@ -141,8 +141,7 @@ func removeOwnedHooks(settings map[string]any) {
 // hookSpecs. If the owned set already matches it is a no-op; otherwise it prunes
 // the owned hooks and re-adds the current set, so re-running install upgrades
 // stale hooks in place. It returns a human-readable status for InstallResult.
-func syncHooks(settings map[string]any, binary string) string {
-	desired := hookSpecs(binary)
+func syncHooks(settings map[string]any, desired []hookSpec) string {
 	want := make(map[string]string, len(desired))
 	for _, hs := range desired {
 		// recarto's handlers set no shell.

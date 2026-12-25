@@ -64,7 +64,7 @@ func Install(p agents.Paths, binary string) (agents.InstallResult, error) {
 	if err != nil {
 		return res, err
 	}
-	hookStatus, hooksChanged := syncHooks(hookDoc, binary)
+	hookStatus, hooksChanged := syncHooks(hookDoc, binary, p)
 	if hooksChanged {
 		if err := agents.WriteJSONObject(hookPath, hookDoc); err != nil {
 			return res, err
@@ -172,30 +172,33 @@ func syncCoreTools(rec map[string]any, f features.Set, taskOnly bool) bool {
 
 // syncHooks merges Recarto's hook definitions under doc["recarto"] while
 // preserving unrelated top-level entries and any existing recarto.enabled flag.
-func syncHooks(doc map[string]any, binary string) (string, bool) {
+func syncHooks(doc map[string]any, binary string, p agents.Paths) (string, bool) {
+	command := func(event string) map[string]any {
+		return map[string]any{"type": "command", "command": hookCommand(binary, event, p)}
+	}
 	desired := map[string]any{
 		"SessionStart": []any{
-			map[string]any{"type": "command", "command": hookCommand(binary, "session-start")},
+			command("session-start"),
 		},
 		"PostToolUse": []any{
 			map[string]any{
 				"matcher": "read_file",
-				"hooks":   []any{map[string]any{"type": "command", "command": hookCommand(binary, "post-read")}},
+				"hooks":   []any{command("post-read")},
 			},
 			map[string]any{
 				"matcher": "edit_file|write_file",
-				"hooks":   []any{map[string]any{"type": "command", "command": hookCommand(binary, "post-edit")}},
+				"hooks":   []any{command("post-edit")},
 			},
 			map[string]any{
 				"matcher": "run_command",
-				"hooks":   []any{map[string]any{"type": "command", "command": hookCommand(binary, "shell")}},
+				"hooks":   []any{command("shell")},
 			},
 		},
 		"PreInvocation": []any{
-			map[string]any{"type": "command", "command": hookCommand(binary, "pre-invocation")},
+			command("pre-invocation"),
 		},
 		"Stop": []any{
-			map[string]any{"type": "command", "command": hookCommand(binary, "stop")},
+			command("stop"),
 		},
 	}
 
@@ -212,8 +215,8 @@ func syncHooks(doc map[string]any, binary string) (string, bool) {
 	return "installed 6", true
 }
 
-func hookCommand(binary, event string) string {
-	args := " hook " + event + " --agent agy"
+func hookCommand(binary, event string, p agents.Paths) string {
+	args := " hook " + event + " " + strings.Join(p.HookFlags("agy"), " ")
 	if goos == "windows" {
 		return cmdQuote(binary) + args
 	}

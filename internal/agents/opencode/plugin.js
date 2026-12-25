@@ -19,7 +19,7 @@ const run = (cwd, event, payload) =>
   new Promise((done) => {
     let out = "";
     try {
-      const child = spawn(BIN, ["hook", event, "--agent", "opencode"], { cwd, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+      const child = spawn(BIN, ["hook", event, __HOOK_FLAGS__], { cwd, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
       const timer = setTimeout(() => child.kill(), event === "task-context" ? 2000 : 60000);
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (d) => (out += d));

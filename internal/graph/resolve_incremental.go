@@ -63,8 +63,21 @@ func (e *Engine) ResolveIncremental(ctx context.Context, worktree string, dirtyP
 		if err != nil {
 			return err
 		}
-		if err := insertValues(ctx, c, `INSERT OR IGNORE INTO _affected_names(name) VALUES (?)`, changedNames(old.seqs, newSeqs)); err != nil {
+		names := changedNames(old.seqs, newSeqs)
+		if err := insertValues(ctx, c, `INSERT OR IGNORE INTO _affected_names(name) VALUES (?)`, names); err != nil {
 			return err
+		}
+		// The PHP source spelling may be an alias or use different case.
+		// A target deletion, addition or namespace move can change the
+		// binding without changing the importing file.
+		if len(names) != 0 {
+			if _, err := c.ExecContext(ctx, `
+INSERT OR IGNORE INTO _resolve_scope(edge_id)
+  SELECT e.id FROM files f CROSS JOIN edges e ON e.file_id=f.id
+   WHERE f.worktree=? AND f.language='php' AND e.syntax GLOB 'php_*'
+     AND e.dst_recv COLLATE NOCASE IN (SELECT name FROM _affected_names)`, worktree); err != nil {
+				return err
+			}
 		}
 		// A dirty class that gained or lost an extends edge (structureChanged)
 		// changes which calls its methods answer by interface dispatch. Methods it
@@ -233,7 +246,7 @@ func resolveScopedCalls(ctx context.Context, c store.Conn, worktree string, stra
 			return err
 		}
 	}
-	if err := preferJavaOverloads(ctx, c, worktree, nil); err != nil {
+	if err := preferOverloads(ctx, c, worktree, nil); err != nil {
 		return err
 	}
 	for _, stmt := range []string{`

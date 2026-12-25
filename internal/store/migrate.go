@@ -1265,6 +1265,48 @@ UPDATE meta SET value='v67:' || value WHERE value<>'' AND key IN (
 );
 UPDATE files SET reparse=6 WHERE reparse=0 AND
   (language='cpp' OR (language='c' AND path GLOB '*.h'));`},
+	// v69: C# overloads need both the declaration types and the
+	// argument types on calls, including callers in other files.
+	{sql: `
+UPDATE meta SET value='v68:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='csharp' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='csharp';`},
+	// v70: Qualify PHP references at their source. A target may be
+	// external or imported under an alias in another namespace.
+	{sql: `
+UPDATE meta SET value='v69:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='php' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='php';`},
+	// v71: Preserve Kotlin import paths and the owner of companion
+	// members. Include importable properties and marker annotations.
+	{sql: `
+UPDATE meta SET value='v70:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='kotlin' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='kotlin';`},
+	// v72: Keep Kotlin property bindings visible to sibling methods.
+	// Recheck callers that could match a variable as a static receiver.
+	{sql: `
+UPDATE meta SET value='v71:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='kotlin' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='kotlin';`},
+	// v73: Retain the namespace and root of Ruby constructor and base
+	// class references, even if a closer class has the same leaf name.
+	{sql: `
+UPDATE meta SET value='v72:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='ruby' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='ruby';`},
+	// v74: Record array element and length argument types for Java
+	// calls. Reconsider overloads that take a reference array.
+	{sql: `
+UPDATE meta SET value='v73:' || value WHERE value<>'' AND key IN (
+    SELECT 'graph_token:' || worktree FROM files WHERE language='java' AND reparse=0
+);
+UPDATE files SET reparse=1 WHERE language='java';`},
 }
 
 type migrationColumn struct{ table, name, def string }

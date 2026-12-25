@@ -23,10 +23,12 @@ func TestInitTaskOnlyByScope(t *testing.T) {
 			base := root
 			docs := []string{"AGENTS.md"}
 			configs := []string{".mcp.json", "opencode.json", ".agents/mcp_config.json"}
+			hooks := []string{".claude/settings.json", ".opencode/plugins/recarto.js", ".agents/hooks.json", ".github/hooks/recarto.json"}
 			if scope == "user" {
 				base = home
 				docs = []string{".claude/CLAUDE.md", ".config/opencode/AGENTS.md", ".gemini/AGENTS.md", ".copilot/copilot-instructions.md"}
 				configs = []string{".claude.json", ".config/opencode/opencode.json", ".gemini/config/mcp_config.json", ".copilot/mcp-config.json"}
+				hooks = []string{".claude/settings.json", ".config/opencode/plugins/recarto.js", ".gemini/config/hooks.json", ".copilot/hooks/recarto.json"}
 			}
 			file := func(rel string) string { return filepath.Join(base, filepath.FromSlash(rel)) }
 			const sentinel = "Keep my instructions.\n"
@@ -52,12 +54,25 @@ func TestInitTaskOnlyByScope(t *testing.T) {
 					t.Fatal(err)
 				}
 				snapshot := map[string]string{}
-				for _, rel := range append(docs, configs...) {
+				for _, rel := range append(append(docs, configs...), hooks...) {
 					text, err := os.ReadFile(file(rel))
 					if err != nil {
 						t.Fatal(err)
 					}
 					snapshot[rel] = string(text)
+				}
+				for _, rel := range hooks {
+					s := snapshot[rel]
+					want := 0
+					if single {
+						want = strings.Count(s, "--agent")
+						if strings.HasSuffix(rel, ".js") {
+							want = 1 // all events use the same spawn call
+						}
+					}
+					if got := strings.Count(s, "--task-only"); !strings.Contains(s, "--agent") || got != want {
+						t.Errorf("%s has %d task-only hook flags, want %d", rel, got, want)
+					}
 				}
 				for _, rel := range docs {
 					s := snapshot[rel]
@@ -93,11 +108,13 @@ func TestInitTaskOnlyByScope(t *testing.T) {
 				}
 				return snapshot
 			}
-			run(false)
+			original := run(false)
 			if !reflect.DeepEqual(run(true), run(true)) {
 				t.Error("repeating task-only init rewrote settings or instructions")
 			}
-			run(false)
+			if !reflect.DeepEqual(original, run(false)) {
+				t.Error("switching back did not restore full hooks, settings and instructions")
+			}
 		})
 	}
 }

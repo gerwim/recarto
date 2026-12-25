@@ -573,7 +573,7 @@ func goneBlock(ctx, skip context.Context, a *app.App, scope string, resumed bool
 	var wsResults []memory.RecallResult
 	wsName := ""
 	wsBudget := budget / 3
-	memoryTools := toolFeatures(a).On(features.MemoryTools)
+	memoryTools := toolFeatures(ctx, a).On(features.MemoryTools)
 	if a.Workspace != nil {
 		wsName = a.Workspace.Name
 		if a.Features.On(features.SessionMemories) {
@@ -594,7 +594,7 @@ func goneBlock(ctx, skip context.Context, a *app.App, scope string, resumed bool
 	for _, wt := range gone {
 		fmt.Fprintf(&b, "\n%s: unavailable; its checkout cannot be opened.\n", wt)
 	}
-	if f := toolFeatures(a); f.On(features.SessionMemories) && f.On(features.MemoryTools) {
+	if f := toolFeatures(ctx, a); f.On(features.SessionMemories) && f.On(features.MemoryTools) {
 		b.WriteString("\nRecord new learnings with the recarto MCP tool `record_memory` and bug fixes with `record_bug`.")
 	}
 	emitted.record(ctx, skip, a, scope)

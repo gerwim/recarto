@@ -18,6 +18,7 @@ func FuzzCSharpLocations(f *testing.F) {
 		"#if DEBUG\r\n[Código]\r\nrecord Résumé(string X);\r\n#endif",
 		"extern alias V;\nvar t=new V::Thing();\n",
 		"class X { void Run( { obj?.Value!.Call(; }",
+		"class X { void Call(int? n) { int[,] a = null; Write(n, a, (byte)3, 10UL); } }",
 		"class C { void Run() { var x = await Read().ConfigureAwait(false); x.Build().Save(); } }",
 		"record X(in",
 	} {
@@ -43,6 +44,11 @@ func FuzzCSharpLocations(f *testing.F) {
 			}
 		}
 		checkCSharpDeclarations(t, res, point)
+		for i, args := range res.ArgumentTypes {
+			if i < 0 || i >= len(res.Edges) || res.Edges[i].Kind != "calls" || len(args) != res.Edges[i].ArgCount {
+				t.Fatalf("misaligned argument evidence for edge %d: %q", i, args)
+			}
+		}
 		for _, b := range res.Bindings {
 			if b.StartByte > uint(len(src)) || b.ScopeEnd > uint(len(src)) || b.ScopeEnd > 0 && b.ScopeEnd <= b.StartByte {
 				t.Fatalf("invalid binding %+v", b)

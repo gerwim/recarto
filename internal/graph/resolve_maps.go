@@ -142,6 +142,11 @@ func (m *resolveMaps) indexNode(name string, n *resolveNode) {
 	}
 	switch n.kind {
 	case "method", "property", "function", "constructor":
+		// A method and a property can have exactly the same qualified
+		// name. A Kotlin property alone is no proof of a callable.
+		if file.lang == "php" && n.kind != "method" || file.lang == "kotlin" && n.kind == "property" {
+			return
+		}
 		key := memberKey{parentSegment(n.qn), name}
 		m.members[key] = append(m.members[key], n)
 	}

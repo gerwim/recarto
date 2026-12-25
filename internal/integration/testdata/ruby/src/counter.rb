@@ -21,4 +21,10 @@ module Sample ## def module Sample
   end
 end
 
+class Reading < ::Sample::Counter ## def class Reading; ref Sample; ref Counter; impl Reading of Counter
+  def baseline ## def method Reading.baseline
+    ::Sample::Counter.new ## ref Sample; ref Counter; call Reading.baseline -> Sample.Counter
+  end
+end
+
 puts Sample::Counter.start ## ref Sample; ref Counter; ref start

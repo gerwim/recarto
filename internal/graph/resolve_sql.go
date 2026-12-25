@@ -47,7 +47,7 @@ SELECT ed.id, m.id, 0.45, 'ctor'
    AND ` + ctorCallSite + `
    AND ` + pythonTypeFallback + `
    AND m.dispatch <> 'explicit_ctor' AND ` + acceptsSQL("ed.arg_count", "m") + `
-   AND (ef.language NOT IN ('csharp','java') OR ` + qualifiedTypeSQL("m.qualified_name", "ed", "ed.dst_name") + `)
+   AND (ef.language NOT IN ('csharp','java','ruby') OR ` + qualifiedTypeSQL("m.qualified_name", "ed", "ed.dst_name") + `)
    AND NOT EXISTS (SELECT 1 FROM _cand ec0 WHERE ec0.edge_id = ed.id)`
 
 // In languages with explicit construction, only new expressions get
@@ -64,6 +64,10 @@ func implementationMethods(method string) string {
   CROSS JOIN nodes m INDEXED BY idx_nodes_name_parent ON m.name = ` + method + `
        AND m.parent_name = ` + leafSQL("impl.name") + `
        AND m.kind = 'method' AND m.dispatch <> 'static'
+       AND (m.dispatch NOT GLOB 'explicit:*' OR
+            (iface.kind='interface' AND
+             (m.dispatch='explicit:global::' || iface.qualified_name OR
+              ` + qualifiedNameSQL("iface.qualified_name", "substr(m.dispatch,length('explicit:')+1)", "0") + `)))
   CROSS JOIN edges cm ON cm.kind = 'contains' AND cm.dst_node_id = m.id
        AND ` + sameOwnerSQL("impl.id", "cm.src_node_id")
 }
@@ -111,6 +115,12 @@ UPDATE recv_types AS rt SET rust_method=(
     HAVING count(*)=1
 ) WHERE rt.ef_language='rust'`
 
+// Match the call targets retained by resolveMaps.indexNode. A PHP
+// property is never a method. In Kotlin a property can hold a function,
+// but the spelling alone does not establish that it is callable.
+const callableMemberSQL = `(mf.language<>'php' OR m.kind='method')
+   AND (mf.language<>'kotlin' OR m.kind<>'property')`
+
 // S2 resolves the nearest in-scope type for each receiver. Python
 // classes in the caller's file take precedence over namesakes elsewhere.
 func typedReceivers(candidates string) string {
@@ -120,12 +130,14 @@ SELECT rt.edge_id, m.id, CASE WHEN rt.ef_language='go' AND instr(rt.type_name,'.
   FROM recv_types rt
   CROSS JOIN nodes m ON m.name = rt.dst_name
        AND m.parent_name = ` + leafSQL("rt.type_name") + `
-       AND m.kind IN ('method','property','function') AND m.dispatch <> 'static' AND m.local_end_byte = 0
+       AND m.kind IN ('method','property','function') AND m.dispatch NOT IN ('static','anonymous') AND m.local_end_byte = 0
+       AND m.dispatch NOT GLOB 'explicit:*'
        AND ` + acceptsSQL("rt.arg_count", "m") + `
        AND (rt.syntax <> 'member' OR (m.kind = 'method' AND m.dispatch <> 'associated'))
        AND (rt.ef_language='go' OR ` + qualifiedNameSQL("m.qualified_name", "rt.type_name || '.' || rt.dst_name", "rt.rooted") + `)
   JOIN files mf ON mf.id = m.file_id
  WHERE mf.worktree = ?1
+   AND ` + callableMemberSQL + `
    AND ` + familySQL("rt.ef_language", "mf.language") + `
    AND (rt.ef_language<>'go' OR (rt.type_name<>'' AND m.kind='method' AND ` + goMethodVisible + `))
    -- A shared borrow can still select a trait method when the inherent
@@ -206,7 +218,7 @@ func inheritedSelfCall(candidates string) string {
       SELECT 1 FROM ` + candidates + ` ec WHERE ec.edge_id = ed.id)))`
 }
 
-// S2b resolves inherited methods on Python, Java and C# receivers. A bound type
+// S2b resolves inherited methods on Python, PHP, Java and C# receivers. A bound type
 // without a direct match can use the nearest declaration in its ancestry.
 // Explicit super().m(), super.m() and base.M() start above the enclosing
 // class. Python also permits lookup on a class named by the receiver.
@@ -222,7 +234,7 @@ WITH RECURSIVE calls AS MATERIALIZED (
 ), recv AS MATERIALIZED (
   SELECT edge_id, dst_name, file_id, type_name, rooted, arg_count, python_class FROM recv_types rt
    WHERE ef_language = 'python'
-      OR (ef_language IN ('csharp','java') AND NOT EXISTS (SELECT 1 FROM ` + candidates + ` ec WHERE ec.edge_id = rt.edge_id))
+      OR (ef_language IN ('csharp','java','php') AND NOT EXISTS (SELECT 1 FROM ` + candidates + ` ec WHERE ec.edge_id = rt.edge_id))
   UNION
   SELECT edge_id, dst_name, file_id, dst_recv, rooted, arg_count, NULL FROM calls
    WHERE language = 'python' AND dst_recv GLOB '[A-Z]*'
@@ -311,7 +323,8 @@ var stratInheritedTail = `
     FROM asks a
     CROSS JOIN anc ON anc.root_id = a.root_id AND anc.depth >= a.floor
     CROSS JOIN nodes cls ON cls.id = anc.node_id
-    CROSS JOIN nodes m ON m.name = a.dst_name AND m.parent_name = cls.name AND m.kind = 'method' AND m.dispatch <> 'static'
+    CROSS JOIN nodes m ON m.name = a.dst_name AND m.parent_name = cls.name AND m.kind = 'method'
+         AND m.dispatch <> 'static' AND m.dispatch NOT GLOB 'explicit:*'
        AND ` + acceptsSQL("a.arg_count", "m") + `
     CROSS JOIN edges cm ON cm.dst_node_id = m.id AND cm.kind = 'contains' AND ` + sameOwnerSQL("anc.node_id", "cm.src_node_id") + `
     JOIN files mf ON mf.id = m.file_id
@@ -344,7 +357,7 @@ SELECT ed.id, m.id, 0.9, 'static'
 ` + changedCalls + `
        AND ed.kind = 'calls' AND ed.dst_recv <> '' AND ed.syntax NOT IN ('new','member')
        AND ef.language<>'go'
-       AND (ef.language<>'java' OR NOT EXISTS (
+       AND (ef.language NOT IN ('java','php') OR NOT EXISTS (
             SELECT 1 FROM recv_types rt WHERE rt.edge_id=ed.id AND rt.type_name<>'dynamic'))
        AND (ef.language<>'python' OR (NOT ` + pythonTypeCall + ` AND NOT EXISTS (
             SELECT 1 FROM module_calls mc WHERE mc.edge_id=ed.id AND ` + moduleReceiverSQL + `)))
@@ -353,11 +366,15 @@ SELECT ed.id, m.id, 0.9, 'static'
        AND m.parent_name = ` + leafSQL("ed.dst_recv") + `
        AND (m.kind IN ('method','property','function') OR (ef.language = 'dart' AND m.kind = 'constructor'))
        AND (ef.language <> 'csharp' OR m.dispatch IN ('static','extension'))
+       AND (ef.language <> 'kotlin' OR m.kind='function' OR NOT EXISTS (
+            SELECT 1 FROM recv_types rt WHERE rt.edge_id=ed.id AND rt.type_name<>'dynamic'))
+       AND (m.dispatch <> 'anonymous' OR instr(ed.dst_recv,'.') > 0)
        AND ` + acceptsSQL("ed.arg_count", "m") + `
        AND m.local_end_byte = 0
        AND ` + qualifiedNameSQL("m.qualified_name", "ed.dst_recv || '.' || ed.dst_name", "ed.rooted") + `
   JOIN files mf ON mf.id = m.file_id
  WHERE ef.worktree = ?1 AND mf.worktree = ?1
+   AND ` + callableMemberSQL + `
    AND ` + sameFamilySQL + `
    -- Python: a class the call's own file declares shadows same-named ones elsewhere
    AND NOT ( ef.language = 'python' AND m.file_id <> ed.file_id
@@ -406,13 +423,15 @@ SELECT ed.id, m.id, 0.95, 'self'
        AND (ed.dst_recv = 'this' OR (ed.dst_recv = '' AND ef.language NOT IN ` + noBareMethodSQL + `))
   CROSS JOIN nodes src ON src.id = ed.src_node_id
   CROSS JOIN nodes m ON m.name = ed.dst_name AND m.parent_name = src.parent_name
-       AND m.kind IN ('method','property') AND ` + acceptsSQL("ed.arg_count", "m") + `
+       AND m.kind IN ('method','property') AND m.dispatch NOT GLOB 'explicit:*'
+       AND ` + acceptsSQL("ed.arg_count", "m") + `
        AND (ed.dst_recv <> 'this' OR m.dispatch <> 'static' OR src.dispatch = 'static')
   CROSS JOIN edges pc ON pc.kind = 'contains' AND pc.dst_node_id = ed.src_node_id
   CROSS JOIN edges cm ON cm.kind = 'contains' AND cm.dst_node_id = m.id
        AND ` + sameOwnerSQL("pc.src_node_id", "cm.src_node_id") + `
   JOIN files mf ON mf.id = m.file_id
  WHERE ef.worktree = ?1 AND mf.worktree = ?1
+   AND ` + callableMemberSQL + `
    AND NOT EXISTS (SELECT 1 FROM _cand ec WHERE ec.edge_id = ed.id)`
 
 // stratNameFallback (S5): name-only fallback — any same-name callable in the

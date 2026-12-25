@@ -20,6 +20,13 @@ func (f *extraction) rubyDefinition(m *match, s *Symbol) {
 }
 
 func (f *extraction) rubyReference(m *match, e *Edge) {
+	if m.reference == "extends" {
+		if p := m.name.Parent(); p != nil && p.Kind() == "scope_resolution" {
+			e.Rooted = strings.HasPrefix(f.text(p), "::")
+			e.Recv = rubyName(f.text(p.ChildByFieldName("scope")))
+		}
+		return
+	}
 	if m.receiver == nil {
 		if m.reference == "call" {
 			f.scriptImport(m, e)
@@ -30,9 +37,17 @@ func (f *extraction) rubyReference(m *match, e *Edge) {
 	case "self":
 		e.Recv = "this"
 	case "constant", "scope_resolution":
-		e.Recv = rubyName(e.Recv)
 		if e.DstName == "new" {
-			e.DstName, e.Recv, e.Syntax = e.Recv[strings.LastIndexByte(e.Recv, '.')+1:], "", "new"
+			// Keep the method position, but look up the class with
+			// the same path and root as a superclass reference.
+			e.Syntax, e.Rooted = "new", strings.HasPrefix(e.Recv, "::")
+			e.DstName, e.Recv = e.Recv, ""
+			if name := m.receiver.ChildByFieldName("name"); name != nil {
+				e.DstName = f.text(name)
+				e.Recv = rubyName(f.text(m.receiver.ChildByFieldName("scope")))
+			}
+		} else {
+			e.Recv = rubyName(e.Recv)
 		}
 	case "call":
 		if f.text(m.receiver.ChildByFieldName("method")) == "new" {

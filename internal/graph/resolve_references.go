@@ -17,8 +17,9 @@ func resolveNonCallEdges(ctx context.Context, c store.Conn, worktree string) err
 // lookup for qualified imports and bases.
 func resolveReferences(ctx context.Context, c store.Conn, worktree, scope string, args ...any) error {
 	if _, err := c.ExecContext(ctx, `
-WITH targets AS MATERIALIZED (
+WITH php_names AS MATERIALIZED (`+phpNames+`), targets AS MATERIALIZED (
   SELECT id, CASE WHEN syntax='module_base' THEN (`+moduleBaseTarget+`)
+                  WHEN syntax GLOB 'php_*' THEN (`+phpTarget+`)
                   ELSE (`+nonCallTarget+`) END AS target
     FROM edges
    WHERE dst_name <> '' AND kind <> 'calls'
@@ -28,7 +29,7 @@ WITH targets AS MATERIALIZED (
      AND `+scope+`
 )
 UPDATE edges SET dst_node_id = t.target FROM targets t
- WHERE edges.id = t.id AND edges.dst_node_id IS NOT t.target`, append([]any{worktree}, args...)...); err != nil {
+ WHERE edges.id = t.id AND edges.dst_node_id IS NOT t.target`, append([]any{worktree, worktree}, args...)...); err != nil {
 		return err
 	}
 	if err := resolveGraphQL(ctx, c, worktree, scope, args...); err != nil {
@@ -39,6 +40,27 @@ UPDATE edges SET dst_node_id = t.target FROM targets t
 	}
 	return resolvePythonModules(ctx, c, worktree, scope, args...)
 }
+
+// PHP permits a function and a class to share a name. Keep the two
+// spaces distinct. A type name may denote only one class, interface,
+// trait or enum, even when two files spell it with different ASCII case.
+// Materialize this lookup only for queries with PHP references.
+const phpNames = `
+ SELECT lower(n.qualified_name) AS name, n.kind='function' AS fn, n.id, n.kind
+ FROM files f CROSS JOIN nodes n ON n.file_id=f.id
+ WHERE f.worktree=? AND f.language='php' AND n.kind IN ('class','interface','trait','enum','function')
+ GROUP BY lower(n.qualified_name), n.kind='function' HAVING count(*)=1`
+
+const phpTarget = `
+ SELECT p.id FROM php_names p
+ WHERE p.name=lower(edges.dst_recv) AND p.fn=(edges.syntax='php_function')
+   AND CASE
+     WHEN edges.syntax='php_const' THEN 0
+     WHEN edges.kind='imports' THEN 1
+     WHEN edges.syntax='php_trait' THEN p.kind='trait'
+     WHEN edges.kind='implements' THEN p.kind='interface'
+     WHEN edges.kind='annotates' THEN p.kind='class'
+     ELSE p.kind IN ('class','interface') END`
 
 // A C# namespace often has hundreds of declarations, one per file, and
 // just as many using directives. Rank the locations once per distinct
@@ -132,6 +154,15 @@ const referenceName = `CASE WHEN edges.syntax='qualified_type'
                           THEN NULLIF(edges.dst_recv, '') || '.' || edges.dst_name
                           ELSE edges.dst_name END`
 
+// Kotlin imports start at the package root. The display name of a
+// default companion member omits Companion, even when an instance
+// method on the same type has the same spelling.
+const kotlinImport = `n.kind <> 'namespace'
+  AND (f.language <> 'kotlin' OR n.kind <> 'method' OR n.dispatch IN ('object','companion'))
+  AND edges.dst_recv = CASE WHEN n.dispatch='companion'
+      THEN substr(n.qualified_name, 1, length(n.qualified_name) - length(n.name)) || 'Companion.' || n.name
+      ELSE n.qualified_name END`
+
 // nonCallTarget picks a non-call edge's target (the worktree is its one bound
 // parameter): a node named dst_name in the edge's language family, preferring
 // the edge's own file, its top-level directory, then a stable order. An extends
@@ -157,6 +188,7 @@ var nonCallTarget = `
      AND NOT (edges.kind IN ` + typeEdgeKinds + ` AND (n.id IS edges.src_node_id
               OR n.kind NOT IN ('class','interface','struct','record','trait','type','enum')))
      AND (edges.syntax <> 'qualified_type' OR ` + webBaseKind + `)
+     AND (edges.syntax <> 'kotlin_import' OR (` + kotlinImport + `))
      AND (ef.language <> 'rust' OR CASE edges.kind
           WHEN 'imports' THEN n.kind NOT IN ('impl','method')
           WHEN 'extends' THEN n.kind='trait'
@@ -175,6 +207,7 @@ var nonCallTarget = `
           WHEN 'scala' THEN n.kind IN ('interface','class')
           ELSE 1 END)
      AND (ef.language <> 'java' OR edges.dst_recv='' OR ` + qualifiedTypeSQL("n.qualified_name", "edges", "n.name") + `)
+     AND (ef.language <> 'ruby' OR edges.kind <> 'extends' OR ` + qualifiedTypeSQL("n.qualified_name", "edges", "n.name") + `)
      AND (ef.language <> 'csharp' OR edges.kind NOT IN ('extends','annotates') OR ` + qualifiedTypeSQL("n.qualified_name", "edges", "n.name") + `)
      AND NOT (ef.language = 'python' AND (edges.kind = 'imports' OR (edges.kind = 'extends' AND n.kind <> 'class')))
    ORDER BY

@@ -87,12 +87,8 @@ func (f *extraction) javaVariableType(arg *sitter.Node) string {
 		if s.Kind != "method" && s.Kind != "constructor" {
 			return ""
 		}
-		locals := f.javaLocals[name]
-		for j := len(locals) - 1; j >= 0; j-- {
-			b := locals[j]
-			if b.StartByte >= s.StartByte && b.StartByte <= start && end <= b.ScopeEnd {
-				return b.TypeName
-			}
+		if typ := f.localArgumentType(name, arg, s.StartByte); typ != "" {
+			return typ
 		}
 		if s.Parameters != nil {
 			for _, p := range s.Parameters.Items {
@@ -106,7 +102,10 @@ func (f *extraction) javaVariableType(arg *sitter.Node) string {
 	return ""
 }
 
-func (f *extraction) javaArgumentType(n *sitter.Node) string {
+func (f *extraction) javaArgumentType(n *sitter.Node, depth int) string {
+	if n == nil || depth >= 16 {
+		return ""
+	}
 	if n.Kind() == "unary_expression" {
 		n = n.ChildByFieldName("operand")
 		if n == nil || !strings.HasSuffix(n.Kind(), "_literal") {
@@ -119,6 +118,18 @@ func (f *extraction) javaArgumentType(n *sitter.Node) string {
 	switch n.Kind() {
 	case "identifier":
 		return f.javaVariableType(n)
+	case "array_access":
+		if base, ok := strings.CutSuffix(f.javaArgumentType(n.ChildByFieldName("array"), depth+1), "[]"); ok {
+			return base
+		}
+	case "field_access":
+		if f.text(n.ChildByFieldName("field")) == "length" && strings.HasSuffix(f.javaArgumentType(n.ChildByFieldName("object"), depth+1), "[]") {
+			return "int"
+		}
+	case "parenthesized_expression":
+		if n.NamedChildCount() == 1 {
+			return f.javaArgumentType(n.NamedChild(0), depth+1)
+		}
 	case "string_literal":
 		return "String"
 	case "character_literal":
@@ -193,9 +204,6 @@ func (f *extraction) javaBinding(m *match, b *TypeBinding) {
 	if typ == "" || typ == "var" {
 		return
 	}
-	if f.javaLocals == nil {
-		f.javaLocals = make(map[string][]TypeBinding)
-	}
 	hint.TypeName = typ + javaDimensions(decl)
-	f.javaLocals[b.Name] = append(f.javaLocals[b.Name], hint)
+	f.rememberOverloadHint(hint)
 }

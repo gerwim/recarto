@@ -112,7 +112,7 @@ func (k fallbackKey) matches(m *resolveNode) bool {
 		}
 		return m.kind == "constructor" && m.dispatch != "static" || m.kind == "function" && isWebLang(k.lang)
 	}
-	if m.kind == "constructor" || !k.bare && m.dispatch == "static" {
+	if m.kind == "constructor" || strings.HasPrefix(m.dispatch, "explicit:") || !k.bare && m.dispatch == "static" {
 		return false
 	}
 	// A Rust dot call requires a receiver. A path can still name a free
@@ -129,7 +129,7 @@ func (k fallbackKey) matches(m *resolveNode) bool {
 	// If we know the receiver, normal member and base lookup have already
 	// run. An unrelated class's Add cannot implement List<T>.Add. An
 	// extension method remains possible without knowing all imports.
-	if k.bound && (k.lang == "go" || k.lang == "java" || k.lang == "csharp" && m.dispatch != "extension") {
+	if k.bound && (k.lang == "go" || k.lang == "java" || k.lang == "php" || k.lang == "csharp" && m.dispatch != "extension") {
 		return false
 	}
 	return m.kind != "method" || !k.bare || !slices.Contains(noBareMethods, k.lang)
@@ -229,12 +229,12 @@ var fallbackTargetSQL = `m.name = ed.dst_name AND m.local_end_byte = 0 AND ` + s
                OR NOT ` + localConstructionSQL + `)
           AND ((m.kind = 'constructor' AND m.dispatch <> 'static')
               OR (m.kind = 'function' AND ef.language IN ` + languageListSQL(webLanguages) + `)))
-       OR (ed.syntax <> 'new' AND ed.rooted=0 AND m.kind IN ('method','function')
+       OR (ed.syntax <> 'new' AND ed.rooted=0 AND m.kind IN ('method','function') AND m.dispatch NOT GLOB 'explicit:*'
               AND (ed.dst_recv = '' OR m.dispatch <> 'static')
               AND (ed.syntax <> 'type_hint' OR (ef.language = 'csharp' AND m.dispatch = 'extension'))
               AND (ed.syntax <> 'member' OR (m.kind = 'method' AND m.dispatch <> 'associated'))
               AND (ed.syntax <> 'path' OR m.kind = 'function')
-              AND (ef.language NOT IN ('csharp','go','java') OR ed.dst_recv = '' OR m.dispatch = 'extension'
+              AND (ef.language NOT IN ('csharp','go','java','php') OR ed.dst_recv = '' OR m.dispatch = 'extension'
                    OR NOT EXISTS (
                        SELECT 1 FROM recv_types rt
                         WHERE rt.edge_id=ed.id AND rt.type_name <> 'dynamic'))
